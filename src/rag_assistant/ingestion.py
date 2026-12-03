@@ -4,11 +4,12 @@ import hashlib
 import time
 from pathlib import Path
 
+import chromadb
 from chromadb.errors import InternalError
 
 from .chunking import SUPPORTED_SUFFIXES, chunks_for_file, iter_document_files
-from .config import RAW_DATA_DIR
-from .vector_store import embed_texts, get_collection
+from .config import CHROMA_COLLECTION, CHROMA_DIR, RAW_DATA_DIR
+from .vector_store import embed_texts
 
 UPSERT_BATCH_SIZE = 50
 UPSERT_RETRY_DELAYS = (1.0, 2.0, 4.0)
@@ -17,6 +18,19 @@ UPSERT_PAUSE = 0.2
 def _chunk_id(source: str, chunk_index: int) -> str:
     identity = f"{source}:{chunk_index}".encode("utf-8")
     return hashlib.sha256(identity).hexdigest()
+
+
+def _recreate_collection():
+    """Удаляет коллекцию и создаёт её заново, чтобы пересобрать HNSW-индекс."""
+    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    try:
+        client.delete_collection(name=CHROMA_COLLECTION)
+    except ValueError:
+        pass
+    return client.create_collection(
+        name=CHROMA_COLLECTION,
+        metadata={"hnsw:space": "cosine"},
+    )
 
 
 def _upsert_in_batches(
@@ -48,7 +62,7 @@ def _upsert_in_batches(
                         f"(чанки {start + 1}–{end} из {total}): {exc}. "
                         f"До сбоя записано чанков: {start}. "
                         "Индексация остановлена, уже добавленные чанки сохранены. "
-                        "Повторный запуск продолжит индексацию."
+                        "Повторный запуск пересоберёт коллекцию с нуля."
                     ) from exc
                 delay = UPSERT_RETRY_DELAYS[attempt]
                 print(
@@ -63,10 +77,10 @@ def ingest_documents(
     source_dir: Path = RAW_DATA_DIR,
     batch_size: int = 100,
 ) -> int:
-    """Индексирует Markdown- и TXT-файлы; возвращает число сохранённых чанков.
+    """Индексирует поддерживаемые файлы; возвращает число сохранённых чанков.
 
-    При повторном запуске обновляет чанки изменённых документов и удаляет
-    записи для файлов или чанков, которых больше нет в исходных данных.
+    Коллекция ``documents`` каждый раз пересоздаётся целиком: это исключает
+    частичные удаления и гарантирует согласованность HNSW-индекса.
     """
     source_dir = Path(source_dir)
     if batch_size < 1:
@@ -92,32 +106,8 @@ def ingest_documents(
         source_hashes[source] = hashlib.sha256(contents).hexdigest()
         source_paths[source] = path
 
-    collection = get_collection()
-    try:
-        existing = collection.get(include=["metadatas"])
-    except InternalError as exc:
-        raise RuntimeError(
-            "Хранилище ChromaDB повреждено: не удалось прочитать существующие "
-            f"чанки ({exc}). Пересоздайте локальное хранилище storage/chroma "
-            "и повторите индексацию."
-        ) from exc
-    retained_ids: set[str] = set()
-    unchanged_sources: set[str] = set()
-    for existing_id, metadata in zip(existing["ids"], existing["metadatas"]):
-        if metadata is None:
-            continue
-        source = metadata.get("source")
-        if (
-            source in source_hashes
-            and metadata.get("content_hash") == source_hashes[source]
-        ):
-            unchanged_sources.add(source)
-            retained_ids.add(existing_id)
-
     for path in files:
         source = path.relative_to(source_dir).as_posix()
-        if source in unchanged_sources:
-            continue
         for chunk_index, chunk in enumerate(chunks_for_file(path)):
             documents.append(chunk)
             metadatas.append(
@@ -129,7 +119,7 @@ def ingest_documents(
             )
             ids.append(_chunk_id(source, chunk_index))
 
-    if not documents and not retained_ids:
+    if not documents:
         raise ValueError("В исходных файлах не найден текст для индексации.")
 
     embeddings: list[list[float]] = []
@@ -140,17 +130,8 @@ def ingest_documents(
             "Количество полученных эмбеддингов не совпадает с количеством чанков."
         )
 
-    desired_ids = retained_ids.union(ids)
-    stale_ids = [
-        existing_id
-        for existing_id in existing["ids"]
-        if existing_id not in desired_ids
-    ]
-
-    if documents:
-        _upsert_in_batches(collection, ids, documents, metadatas, embeddings)
-    if stale_ids:
-        collection.delete(ids=stale_ids)
+    collection = _recreate_collection()
+    _upsert_in_batches(collection, ids, documents, metadatas, embeddings)
     return len(documents)
 
 

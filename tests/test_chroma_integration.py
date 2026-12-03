@@ -25,11 +25,9 @@ class ChromaIntegrationTests(unittest.TestCase):
 
             try:
                 with (
+                    patch("chromadb.PersistentClient", return_value=client),
+                    patch("rag_assistant.ingestion.CHROMA_DIR", chroma_path),
                     patch("rag_assistant.vector_store.CHROMA_DIR", chroma_path),
-                    patch(
-                        "rag_assistant.vector_store.chromadb.PersistentClient",
-                        return_value=client,
-                    ),
                 ):
                     with patch(
                         "rag_assistant.ingestion.embed_texts",

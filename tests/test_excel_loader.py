@@ -118,7 +118,7 @@ class IngestExcelTests(unittest.TestCase):
 
             with (
                 patch(
-                    "rag_assistant.ingestion.get_collection",
+                    "rag_assistant.ingestion._recreate_collection",
                     return_value=collection,
                 ),
                 patch(
