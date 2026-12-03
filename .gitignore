@@ -12,3 +12,8 @@ storage/chroma/*
 !storage/chroma/.gitkeep
 storage/cache/*
 !storage/cache/.gitkeep
+storage/knowledge/*
+!storage/knowledge/.gitkeep
+storage/registry/*
+storage/demo_output.txt
+storage/demo_security.txt

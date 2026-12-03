@@ -1,0 +1,3 @@
+google/03_База_знаний.xlsx: 649 чанков
+google/brief.md: 49 чанков
+google/system_prompt.md: 62 чанков

@@ -6,10 +6,18 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
-CHROMA_DIR = PROJECT_ROOT / "storage" / "chroma"
-CHROMA_COLLECTION = "documents"
 load_dotenv(PROJECT_ROOT / ".env")
+RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
+DEMO_DATA_DIR = RAW_DATA_DIR / "demo"
+CHROMA_DIR = Path(
+    os.getenv("CHROMA_PATH", str(PROJECT_ROOT / "storage" / "chroma"))
+)
+CHROMA_COLLECTION = "documents"
+KNOWLEDGE_COLLECTION = "knowledge"
+KNOWLEDGE_DIR = PROJECT_ROOT / "storage" / "knowledge"
+SCHEMA_VERSION = 1
+# Папки внутри data/raw, которые не участвуют в индексации демо-документов.
+EXCLUDED_RAW_DIRS = frozenset({"demo"})
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_BASE_URL = os.getenv(
@@ -19,6 +27,32 @@ OPENAI_BASE_URL = os.getenv(
 CHAT_MODEL = os.getenv("CHAT_MODEL", "gpt-4o-mini").strip()
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
 CHAT_TEMPERATURE = float(os.getenv("CHAT_TEMPERATURE", "0"))
+
+DRIVE_PROVIDER = os.getenv("DRIVE_PROVIDER", "public").strip() or "public"
+KNOWLEDGE_SHEET_ID = os.getenv("KNOWLEDGE_SHEET_ID", "").strip()
+BRIEF_DOC_ID = os.getenv("BRIEF_DOC_ID", "").strip()
+PROMPT_DOC_ID = os.getenv("PROMPT_DOC_ID", "").strip()
+MEDIA_FOLDER_ID = os.getenv("MEDIA_FOLDER_ID", "").strip()
+DRIVE_SYNC_ON_START = os.getenv("DRIVE_SYNC_ON_START", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+DRIVE_CACHE_DIR = PROJECT_ROOT / os.getenv(
+    "DRIVE_CACHE_DIR",
+    "data/raw/google",
+).strip().replace("/", os.sep)
+
+PROMPTS_DIR = PROJECT_ROOT / "prompts"
+PROMPT_VERSION = "3"
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_ALLOWED_USER_IDS = tuple(
+    int(value)
+    for value in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").replace(" ", "").split(",")
+    if value.isdigit()
+)
+TELEGRAM_POLL_TIMEOUT = int(os.getenv("TELEGRAM_POLL_TIMEOUT", "25"))
 
 
 def require_api_key() -> str:
@@ -38,3 +72,4 @@ def create_openai_client():
         api_key=require_api_key(),
         base_url=OPENAI_BASE_URL,
     )
+

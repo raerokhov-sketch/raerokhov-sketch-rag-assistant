@@ -1,0 +1,742 @@
+"""Оркестратор контент-ассистента: факты, модель, проверки, статус."""
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from datetime import date
+
+from ..cache import SQLiteAnswerCache
+from ..config import CHAT_MODEL, create_openai_client
+from ..knowledge.manifest import load_manifest
+from .calendar import sanitize_season
+from .duplicates import (
+    EMPTY_REGISTRY_WARNING,
+    PublicationCandidate,
+    find_duplicates,
+    recent_topics,
+)
+from .entities import replace_unknown_entities, sanitize_unknown_products
+from .facts import Facts, assess_request_coverage, collect_facts
+from .modes import (
+    check_request,
+    draft_request,
+    ideas_request,
+    plan_request,
+    post_request,
+    quick_request,
+)
+from .prompts import load_system_prompt, prompt_version
+from .registry import ContentRegistry
+from .safety import FREE_SLOTS_SAFE_PHRASE, Issue, sanitize_text
+from .validators import (
+    KIND_FREE_SLOTS,
+    PlanSlot,
+    build_free_slots,
+    build_schedule,
+    replace_unknown_hashtags,
+    validate_confirmed_promotions,
+    validate_cta,
+    validate_entities,
+    validate_free_slots,
+    validate_free_slots_plan,
+    validate_locations,
+    validate_no_free_services,
+    validate_no_invented_promotions,
+    validate_no_stock_claims,
+    validate_plan,
+    validate_prices,
+    validate_prices_for_entities,
+    validate_soon_services,
+    validate_text_hashtags,
+    validate_visuals,
+)
+
+STATUS_READY = "Готов к проверке"
+STATUS_FIX = "Требует правки"
+CREATE_TEMPERATURE = 0.7
+CHECK_TEMPERATURE = 0.0
+MAX_DRAFT_VARIANTS = 5
+MIN_DRAFT_VARIANTS = 3
+UNAVAILABLE_NOTE = "Требуется уточнение"
+
+_IDEAS_MARKER = "СИЛЬНЫЕ ИДЕИ:"
+_CHECKLIST_MARKER = "ПРОВЕРИТЬ ПЕРЕД ПУБЛИКАЦИЕЙ:"
+_NUMBERED_LINE = re.compile(r"^\s*\d+[.)]\s*")
+
+
+@dataclass(frozen=True)
+class Reply:
+    """Ответ ассистента с результатами проверок."""
+
+    mode: str
+    location_id: str
+    text: str
+    status: str
+    issues: tuple[Issue, ...] = ()
+    fixes: tuple[str, ...] = ()
+    cached: bool = False
+    knowledge_version: str = ""
+    prompt_version: str = ""
+
+    @property
+    def blocked(self) -> bool:
+        return any(issue.critical for issue in self.issues)
+
+    def render(self) -> str:
+        """Готовый текст для консоли."""
+        parts = [self.text.strip(), "", f"Статус: {self.status}"]
+        if self.fixes:
+            parts.append("Автоматические исправления:")
+            parts.extend(f"  - {fix}" for fix in self.fixes)
+        if self.issues:
+            parts.append("Замечания проверки:")
+            parts.extend(
+                f"  - [{issue.severity}] {issue.message}"
+                + (f" ({issue.fragment})" if issue.fragment else "")
+                for issue in self.issues
+            )
+        return "\n".join(parts)
+
+
+def _split_marker(text: str, marker: str) -> tuple[str, str]:
+    index = text.find(marker)
+    if index == -1:
+        return text, ""
+    return text[:index], text[index + len(marker) :]
+
+
+def _parse_plan_rows(block: str, slots: list[PlanSlot]) -> list[PlanSlot]:
+    filled: list[PlanSlot] = []
+    rows = [
+        line.strip()
+        for line in block.splitlines()
+        if "|" in line and _NUMBERED_LINE.match(line)
+    ]
+    for index, slot in enumerate(slots):
+        if index >= len(rows):
+            filled.append(
+                PlanSlot(
+                    date=slot.date,
+                    weekday=slot.weekday,
+                    formation=slot.formation,
+                    kind=slot.kind,
+                    location_id=slot.location_id,
+                    topic=UNAVAILABLE_NOTE,
+                )
+            )
+            continue
+        parts = [part.strip() for part in rows[index].split("|")]
+        topic = parts[1] if len(parts) > 1 else UNAVAILABLE_NOTE
+        idea = parts[2] if len(parts) > 2 else ""
+        cta = parts[3] if len(parts) > 3 else ""
+        filled.append(
+            PlanSlot(
+                date=slot.date,
+                weekday=slot.weekday,
+                formation=slot.formation,
+                kind=slot.kind,
+                location_id=slot.location_id,
+                topic=" · ".join(part for part in (topic, idea, cta) if part),
+            )
+        )
+    return filled
+
+
+def _extract_json(raw: str) -> dict | None:
+    """Достаёт первый JSON-объект из ответа модели."""
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _fill_slots_from_json(
+    data: dict | None,
+    slots: list[PlanSlot],
+) -> tuple[list[PlanSlot], list[str], list[str]]:
+    """Заполняет каркас плана данными модели, сохраняя даты и форматы кода."""
+    rows = data.get("rows") if isinstance(data, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    ideas = data.get("ideas") if isinstance(data, dict) else None
+    checklist = data.get("checklist") if isinstance(data, dict) else None
+    ideas_list = [
+        f"{index + 1}. {str(item).strip()}"
+        for index, item in enumerate(ideas if isinstance(ideas, list) else [])
+        if str(item).strip()
+    ]
+    checklist_list = [
+        f"- {str(item).strip()}"
+        for item in (checklist if isinstance(checklist, list) else [])
+        if str(item).strip()
+    ]
+
+    filled: list[PlanSlot] = []
+    for index, slot in enumerate(slots):
+        row = rows[index] if index < len(rows) and isinstance(rows[index], dict) else {}
+        parts = [
+            str(row.get(key, "")).strip()
+            for key in ("topic", "idea", "cta")
+            if str(row.get(key, "")).strip()
+        ]
+        filled.append(
+            PlanSlot(
+                date=slot.date,
+                weekday=slot.weekday,
+                formation=slot.formation,
+                kind=slot.kind,
+                location_id=slot.location_id,
+                topic=" · ".join(parts) if parts else UNAVAILABLE_NOTE,
+            )
+        )
+    return filled, ideas_list, checklist_list
+
+
+def _bullets(block: str) -> list[str]:
+    return [
+        line.strip()
+        for line in block.splitlines()
+        if _NUMBERED_LINE.match(line) or line.strip().startswith("-")
+    ]
+
+
+def render_plan(
+    facts: Facts,
+    slots: list[PlanSlot],
+    ideas: list[str],
+    checklist: list[str],
+    free_slots: list[PlanSlot] | None = None,
+) -> str:
+    """Формирует markdown-таблицу контент-плана."""
+    content_slots = [slot for slot in slots if slot.kind != KIND_FREE_SLOTS]
+    header = (
+        "| № | Дата | День | Формат | Тема и идея |\n"
+        "| --- | --- | --- | --- | --- |"
+    )
+    rows = [
+        f"| {index + 1} | {slot.date.strftime('%d.%m.%Y')} | {slot.weekday} | "
+        f"{slot.formation} | {slot.topic or UNAVAILABLE_NOTE} |"
+        for index, slot in enumerate(content_slots)
+    ]
+    lines = [f"Контент-план для «{facts.label}»", header, *rows]
+    if free_slots:
+        lines.extend(
+            [
+                "",
+                "Свободные окошки (ежедневно, не заменяют обычные публикации):",
+                "| Дата | День | Публикация |",
+                "| --- | --- | --- |",
+            ]
+        )
+        lines.extend(
+            f"| {slot.date.strftime('%d.%m.%Y')} | {slot.weekday} | {slot.topic} |"
+            for slot in free_slots
+        )
+    if ideas:
+        lines.extend(["", "Сильные идеи:", *ideas])
+    if checklist:
+        lines.extend(["", "Проверить перед публикацией:", *checklist])
+    if facts.warnings:
+        lines.extend(["", "Предупреждения по данным:"])
+        lines.extend(f"- {warning}" for warning in facts.warnings)
+    return "\n".join(lines)
+
+
+class ContentAssistant:
+    """Контент-ассистент: работает только по данным базы знаний."""
+
+    def __init__(
+        self,
+        *,
+        cache: SQLiteAnswerCache | None = None,
+        collection=None,
+        chat=None,
+        system_prompt: str | None = None,
+        platform: str = "Telegram",
+        registry: ContentRegistry | None = None,
+    ) -> None:
+        self._cache = cache if cache is not None else SQLiteAnswerCache()
+        self._collection = collection
+        self._chat = chat
+        self._system_prompt = system_prompt
+        self._platform = platform
+        self._registry = registry if registry is not None else ContentRegistry()
+
+    @property
+    def registry(self) -> ContentRegistry:
+        return self._registry
+
+    # --- публичные режимы -------------------------------------------------
+
+    def plan(
+        self,
+        location_id: str,
+        start: date | None = None,
+        days: int = 7,
+    ) -> Reply:
+        start = start or date.today()
+        slots = build_schedule(location_id, start, days)
+        free_slots = build_free_slots(location_id, start, days)
+        facts = self._facts(location_id)
+        excluded = recent_topics(self._registry)
+        request = plan_request(facts, slots, start, days, excluded)
+        cache_key = f"{start.isoformat()}|{days}|{'|'.join(excluded)}"
+
+        raw, cached = self._generate(
+            "plan", request, location_id, CREATE_TEMPERATURE, cache_key
+        )
+        data = _extract_json(raw)
+        filled, ideas, checklist = _fill_slots_from_json(data, slots)
+        extra: list[Issue] = []
+        if data is None:
+            filled = _parse_plan_rows(raw, slots)
+            extra.append(
+                Issue(
+                    code="plan_parse_failed",
+                    severity="warning",
+                    message=(
+                        "Модель вернула план не в JSON. Темы заполнены частично, "
+                        "проверьте план вручную."
+                    ),
+                )
+            )
+        text = render_plan(facts, filled, ideas, checklist, free_slots)
+
+        issues = validate_plan(filled, location_id, start, days)
+        issues.extend(validate_free_slots_plan(filled + free_slots, location_id, days))
+        issues.extend(self._duplicate_issues(filled, location_id))
+        issues.extend(self._registry_issues())
+        if self._registry.is_empty():
+            text = f"{text}\n\n{EMPTY_REGISTRY_WARNING}"
+        return self._finalize(
+            "plan", location_id, text, facts, cached, extra_issues=[*issues, *extra]
+        )
+
+    def ideas(
+        self,
+        location_id: str,
+        source_plan: str | None = None,
+        goal: str | None = None,
+    ) -> Reply:
+        facts = self._facts(location_id)
+        request = ideas_request(facts, source_plan, goal)
+        raw, cached = self._generate(
+            "ideas",
+            request,
+            location_id,
+            CREATE_TEMPERATURE,
+            f"{source_plan or ''}|{goal or ''}",
+        )
+        return self._finalize(
+            "ideas",
+            location_id,
+            raw,
+            facts,
+            cached,
+            extra_issues=self._registry_issues(),
+            user_request=f"{source_plan or ''} {goal or ''}".strip(),
+        )
+
+    def quick(self, location_id: str, request: str) -> Reply:
+        if not request.strip():
+            raise ValueError("Запрос не должен быть пустым.")
+        facts = self._facts(location_id)
+        coverage = assess_request_coverage(
+            request, location_id, collection=self._collection
+        )
+        if not coverage.covered:
+            return self._clarification(location_id, facts, request, coverage)
+        raw, cached = self._generate(
+            "quick",
+            quick_request(facts, request),
+            location_id,
+            CREATE_TEMPERATURE,
+            request,
+        )
+        return self._finalize(
+            "quick",
+            location_id,
+            raw,
+            facts,
+            cached,
+            extra_issues=self._registry_issues(),
+            user_request=request,
+        )
+
+    def draft(self, location_id: str, idea: str, count: int = 3) -> Reply:
+        if not (MIN_DRAFT_VARIANTS <= count <= MAX_DRAFT_VARIANTS):
+            raise ValueError(
+                f"Количество вариантов должно быть от {MIN_DRAFT_VARIANTS} "
+                f"до {MAX_DRAFT_VARIANTS}."
+            )
+        facts = self._facts(location_id)
+        coverage = assess_request_coverage(
+            idea, location_id, collection=self._collection
+        )
+        if not coverage.covered:
+            return self._clarification(location_id, facts, idea, coverage)
+        raw, cached = self._generate(
+            "draft",
+            draft_request(facts, idea, count),
+            location_id,
+            CREATE_TEMPERATURE,
+            f"{idea}|{count}",
+        )
+        return self._finalize(
+            "draft",
+            location_id,
+            raw,
+            facts,
+            cached,
+            extra_issues=self._registry_issues(),
+            user_request=idea,
+        )
+
+    def check(self, location_id: str, text: str) -> Reply:
+        if not text.strip():
+            raise ValueError("Текст для проверки не должен быть пустым.")
+        facts = self._facts(location_id)
+        request = check_request(facts, text, self._platform)
+        raw, cached = self._generate(
+            "check", request, location_id, CHECK_TEMPERATURE, text
+        )
+        issues = list(self._common_checks(text, facts, location_id, text))
+        issues.extend(self._common_checks(raw, facts, location_id, text))
+        issues.extend(self._registry_issues())
+        status = STATUS_FIX if any(issue.critical for issue in issues) else STATUS_READY
+        return Reply(
+            mode="check",
+            location_id=location_id,
+            text=raw,
+            status=status,
+            issues=tuple(issues),
+            cached=cached,
+            knowledge_version=self._knowledge_version(),
+            prompt_version=self._prompt_version(),
+        )
+
+    def post(
+        self,
+        location_id: str,
+        text: str,
+        visual_description: str = "",
+    ) -> Reply:
+        if not text.strip():
+            raise ValueError("Основа поста не должна быть пустой.")
+        facts = self._facts(location_id)
+        raw, cached = self._generate(
+            "post",
+            post_request(facts, text, self._platform, visual_description),
+            location_id,
+            CREATE_TEMPERATURE,
+            f"{text}|{visual_description}",
+        )
+        reply = self._finalize(
+            "post",
+            location_id,
+            raw,
+            facts,
+            cached,
+            extra_issues=self._registry_issues(),
+            user_request=f"{text} {visual_description}",
+        )
+        return reply
+
+
+
+    # --- внутренняя логика ------------------------------------------------
+
+    def _facts(self, location_id: str) -> Facts:
+        return collect_facts(
+            location_id,
+            platform=self._platform,
+            collection=self._collection,
+        )
+
+    def _knowledge_version(self) -> str:
+        manifest = load_manifest()
+        return manifest.knowledge_version if manifest else "unknown"
+
+    def _system_text(self) -> str:
+        if self._system_prompt is None:
+            self._system_prompt = load_system_prompt()
+        return self._system_prompt
+
+    def _prompt_version(self) -> str:
+        return prompt_version(self._system_text())
+
+    def _namespace(self, mode: str, location_id: str, payload: str) -> str:
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+        return "|".join(
+            (
+                mode,
+                location_id,
+                self._knowledge_version(),
+                self._prompt_version(),
+                digest,
+            )
+        )
+
+    def _generate(
+        self,
+        mode: str,
+        request: str,
+        location_id: str,
+        temperature: float,
+        payload: str,
+    ) -> tuple[str, bool]:
+        namespace = self._namespace(mode, location_id, payload)
+        question = hashlib.sha256(request.encode("utf-8")).hexdigest()
+        cached_answer = self._cache.get(question, namespace=namespace)
+        if cached_answer is not None:
+            return cached_answer, True
+        answer = self._complete(request, temperature)
+        self._cache.put(question, answer, namespace=namespace)
+        return answer, False
+
+    def _complete(self, request: str, temperature: float) -> str:
+        if self._chat is not None:
+            return self._chat(self._system_text(), request, temperature)
+        response = create_openai_client().chat.completions.create(
+            model=CHAT_MODEL,
+            temperature=temperature,
+            messages=[
+                {"role": "system", "content": self._system_text()},
+                {"role": "user", "content": request},
+            ],
+        )
+        if not response.choices:
+            raise RuntimeError("Chat API вернул ответ без вариантов генерации.")
+        content = response.choices[0].message.content
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("Chat API вернул пустой ответ.")
+        return content.strip()
+
+    def _clarification(
+        self,
+        location_id: str,
+        facts: Facts,
+        request: str,
+        coverage,
+    ) -> Reply:
+        nearest = coverage.best_entity or "подходящих позиций нет"
+        text = (
+            "Требуется уточнение: в базе знаний нет подтверждённых данных по запросу "
+            f"«{request.strip()[:120]}».\n"
+            f"Ближайшее подтверждённое в базе: {nearest}.\n"
+            "Уточните товар, услугу или тему — и я подготовлю идеи."
+        )
+        return Reply(
+            mode="clarification",
+            location_id=location_id,
+            text=text,
+            status=STATUS_FIX,
+            issues=(
+                Issue(
+                    code="no_confirmed_data",
+                    severity="critical",
+                    message=(
+                        "В базе знаний нет подтверждённых данных по запросу: "
+                        "нужно уточнение у владельца"
+                    ),
+                ),
+            ),
+            knowledge_version=self._knowledge_version(),
+            prompt_version=self._prompt_version(),
+        )
+
+    def _registry_issues(self) -> list[Issue]:
+        if not self._registry.is_empty():
+            return []
+        return [
+            Issue(
+                code="empty_publication_registry",
+                severity="warning",
+                message=EMPTY_REGISTRY_WARNING,
+            )
+        ]
+
+    def _duplicate_issues(
+        self,
+        slots: list[PlanSlot],
+        location_id: str,
+    ) -> list[Issue]:
+        if self._registry.is_empty():
+            return []
+        candidates = [
+            PublicationCandidate(topic=slot.topic, format=slot.formation)
+            for slot in slots
+            if slot.topic and slot.topic != UNAVAILABLE_NOTE
+        ]
+        issues: list[Issue] = []
+        for match in find_duplicates(candidates, self._registry):
+            issues.append(
+                Issue(
+                    code="duplicate_topic",
+                    severity="warning",
+                    message=(
+                        "Повтор публикации: "
+                        f"{match.reason}. Предложите другой угол или формат."
+                    ),
+                    fragment=match.publication.published_at,
+                )
+            )
+        return issues
+
+    def _common_checks(
+        self,
+        text: str,
+        facts: Facts,
+        location_id: str,
+        user_request: str = "",
+    ) -> list[Issue]:
+        issues: list[Issue] = []
+        issues.extend(validate_locations(text, location_id))
+        issues.extend(validate_prices(text, facts.prices()))
+        issues.extend(
+            validate_prices_for_entities(
+                text, facts.price_map(), facts.entity_names()
+            )
+        )
+        issues.extend(
+            validate_entities(
+                text,
+                [*facts.entity_names(), *facts.protected_names()],
+                facts.categories(),
+            )
+        )
+        issues.extend(
+            validate_text_hashtags(text, location_id, facts.hashtag_geo())
+        )
+        issues.extend(
+            validate_no_invented_promotions(text, facts.has_no_promotions)
+        )
+        issues.extend(
+            validate_confirmed_promotions(text, facts.promotion_names())
+        )
+        issues.extend(validate_no_free_services(text))
+        issues.extend(validate_cta(text, facts.all_cta()))
+        issues.extend(validate_visuals(text))
+        issues.extend(validate_no_stock_claims(text, location_id))
+        issues.extend(validate_free_slots(text, user_request))
+        issues.extend(
+            validate_soon_services(
+                text, facts.soon_services(), user_request
+            )
+        )
+        return issues
+
+    def _finalize(
+        self,
+        mode: str,
+        location_id: str,
+        raw: str,
+        facts: Facts,
+        cached: bool,
+        extra_issues: tuple[Issue, ...] | list[Issue] = (),
+        user_request: str = "",
+    ) -> Reply:
+        protected = [
+            facts.label,
+            "Точка Красоты",
+            "Жидкий хлеб",
+            "Лукьяново",
+            "Скрипово",
+            "Москва",
+            "салон",
+            "магазин",
+            "пост",
+            "сторис",
+            "reels",
+            *facts.all_cta(),
+            *facts.categories(),
+            str(facts.profile.get("address", "")),
+            str(facts.profile.get("telegram", "")),
+            str(facts.profile.get("booking_url", "")),
+            str(facts.profile.get("phone", "")),
+        ]
+        entities = replace_unknown_entities(
+            raw, facts.entity_names(), facts.categories(), protected
+        )
+        products = sanitize_unknown_products(
+            entities.text, facts.entity_names(), facts.categories()
+        )
+        season = sanitize_season(products.text, date.today())
+        sanitized = sanitize_text(season.text, location_id=location_id)
+        fixed_text, hashtag_fixes = replace_unknown_hashtags(
+            sanitized.text, location_id, facts.hashtag_geo()
+        )
+        extra_fixes: list[str] = []
+        if (
+            mode in {"post", "quick", "draft"}
+            and "свободн" in fixed_text.lower()
+            and ("окн" in fixed_text.lower() or "слот" in fixed_text.lower())
+            and FREE_SLOTS_SAFE_PHRASE not in fixed_text
+        ):
+            fixed_text = f"{fixed_text}\n\n{FREE_SLOTS_SAFE_PHRASE}"
+            extra_fixes.append(
+                "добавлена безопасная формулировка «Свободные окна уточняйте "
+                "у администратора»"
+            )
+        issues = list(extra_issues)
+        issues.extend(sanitized.issues)
+        issues.extend(entities.issues)
+        issues.extend(products.issues)
+        issues.extend(season.issues)
+        issues.extend(
+            self._common_checks(fixed_text, facts, location_id, user_request)
+        )
+        if facts.is_empty():
+            issues.append(
+                Issue(
+                    code="no_facts",
+                    severity="critical",
+                    message=(
+                        "В базе знаний нет подтверждённых данных по локации. "
+                        "Требуется уточнение."
+                    ),
+                )
+            )
+        requires_fix = (
+            any(issue.critical for issue in issues)
+            or bool(entities.replaced)
+            or bool(entities.issues)
+            or bool(products.fixes)
+            or bool(products.issues)
+            or season.changed
+            or bool(season.issues)
+            or any(
+                issue.code in {"unknown_entity", "unknown_product"}
+                for issue in issues
+            )
+        )
+        status = STATUS_FIX if requires_fix else STATUS_READY
+        text = fixed_text
+        if mode == "post" and status == STATUS_READY and "Готов к проверке" not in text:
+            text = f"{text}\n\nСтатус: {STATUS_READY}"
+        return Reply(
+            mode=mode,
+            location_id=location_id,
+            text=text,
+            status=status,
+            issues=tuple(issues),
+            fixes=tuple(
+                [
+                    *sanitized.fixes,
+                    *entities.fixes,
+                    *products.fixes,
+                    *season.fixes,
+                    *hashtag_fixes,
+                    *extra_fixes,
+                ]
+            ),
+            cached=cached,
+            knowledge_version=self._knowledge_version(),
+            prompt_version=self._prompt_version(),
+        )
+

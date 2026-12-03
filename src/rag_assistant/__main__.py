@@ -82,6 +82,178 @@ def _run_ingestion() -> None:
     print(f"Проиндексировано чанков: {indexed_count}")
 
 
+def _sync_knowledge_file():
+    """Скачивает Excel-базу знаний по публичной ссылке Google."""
+    from .config import DRIVE_CACHE_DIR, KNOWLEDGE_SHEET_ID
+    from .drive.public_provider import PublicDriveProvider
+    from .drive.sync import DriveSync
+
+    if not KNOWLEDGE_SHEET_ID:
+        raise RuntimeError(
+            "KNOWLEDGE_SHEET_ID не задан. Укажите идентификатор таблицы в .env."
+        )
+    sync = DriveSync(PublicDriveProvider(), DRIVE_CACHE_DIR)
+    return sync.sync_spreadsheet(KNOWLEDGE_SHEET_ID, "03_База_знаний.xlsx")
+
+
+def _run_knowledge_inspect() -> None:
+    """Скачивает базу знаний и печатает фактическую структуру листов."""
+    from .drive.public_provider import DriveError
+    from .knowledge.excel_reader import inspect_workbook
+    from .knowledge.inspection import format_workbook_inspection
+
+    try:
+        result = _sync_knowledge_file()
+    except DriveError as exc:
+        print(f"Не удалось получить файл базы знаний: {exc}")
+        return
+
+    print(f"Источник: {result.message}")
+    print(f"Локальная копия: {result.path}")
+    print(f"SHA-256: {result.sha256}")
+    print()
+    print(format_workbook_inspection(inspect_workbook(result.path)))
+
+
+def _run_knowledge_sync() -> None:
+    """Скачивает базу знаний, системный промпт и бриф, затем индексирует строки."""
+    from .config import BRIEF_DOC_ID, DRIVE_CACHE_DIR, PROMPT_DOC_ID
+    from .drive.public_provider import DriveError, PublicDriveProvider
+    from .drive.sync import DriveSync
+    from .knowledge.indexer import index_knowledge
+
+    try:
+        source = _sync_knowledge_file()
+    except DriveError as exc:
+        print(f"Не удалось получить базу знаний: {exc}")
+        return
+    print(f"База знаний: {source.message}")
+
+    documents = (
+        (PROMPT_DOC_ID, "system_prompt", "Системный промпт"),
+        (BRIEF_DOC_ID, "brief", "Бриф проекта"),
+    )
+    if any(doc_id for doc_id, _name, _label in documents):
+        document_sync = DriveSync(PublicDriveProvider(), DRIVE_CACHE_DIR)
+        for doc_id, name, label in documents:
+            if not doc_id:
+                continue
+            try:
+                document = document_sync.sync_document(doc_id, name)
+            except DriveError as exc:
+                print(f"{label}: не удалось получить ({exc})")
+                continue
+            print(f"{label}: {document.message}")
+
+    info = index_knowledge(source.path)
+    print()
+    print(f"Версия базы: {info.knowledge_version[:16]}…")
+    if info.changed:
+        print(
+            f"Обновлено чанков: {info.embedded}, удалено устаревших: {info.deleted}, "
+            f"без изменений: {info.unchanged}"
+        )
+    else:
+        print("Содержательных изменений нет: новые эмбеддинги не создавались.")
+    print(
+        f"Чанков в базе: {info.total_chunks} "
+        f"(атомарных {info.row_chunks}, агрегированных {info.aggregate_chunks})"
+    )
+    for sheet in info.sheets:
+        print(f"  {sheet.title}: строк {sheet.rows}, чанков {sheet.chunks}")
+    for warning in info.warnings:
+        print(f"  ! {warning}")
+
+
+def _run_knowledge_stats() -> None:
+    """Печатает статистику проиндексированной базы знаний."""
+    from .drive.public_provider import DriveError
+    from .knowledge.indexer import describe_index
+    from .knowledge.stats import compute_stats, format_stats
+
+    try:
+        source = _sync_knowledge_file()
+    except DriveError as exc:
+        print(f"Не удалось получить базу знаний: {exc}")
+        return
+
+    info = describe_index(source.path, "03_База_знаний.xlsx")
+    statistics = compute_stats(info)
+    print(format_stats(statistics, info))
+
+
+
+def _run_registry_import() -> None:
+    """Импортирует реестр публикаций и планы из Excel в локальный SQLite."""
+    from .config import DRIVE_CACHE_DIR
+    from .content.registry import ContentRegistry
+    from .content.registry_import import (
+        import_plans,
+        import_publications,
+        prune_publications,
+    )
+
+    path = DRIVE_CACHE_DIR / "03_База_знаний.xlsx"
+    if not path.is_file():
+        print("Локальной копии базы нет. Сначала выполните knowledge-sync.")
+        return
+
+    registry = ContentRegistry()
+    publications = import_publications(path, registry)
+    plans = import_plans(path, registry)
+    removed = prune_publications(path, registry)
+    print(f"Импортировано публикаций: {publications}")
+    print(f"Импортировано планов: {plans}")
+    print(f"Удалено записей, исчезнувших из листа: {removed}")
+    print(f"Всего публикаций в локальном реестре: {len(registry.publications())}")
+
+
+def _run_registry_check(query: str) -> None:
+    """Проверяет антиповторы по локальному реестру публикаций."""
+    from .content.duplicates import (
+        EMPTY_REGISTRY_WARNING,
+        PublicationCandidate,
+        find_duplicates,
+    )
+    from .content.registry import ContentRegistry
+
+    registry = ContentRegistry()
+    if registry.is_empty():
+        print(EMPTY_REGISTRY_WARNING)
+        return
+    if not query.strip():
+        print("Укажите тему для проверки: registry-check --query \"тема\"")
+        return
+
+    matches = find_duplicates(
+        [PublicationCandidate(topic=query)], registry
+    )
+    if not matches:
+        print(f"Повторов для темы «{query}» за 30 дней не найдено.")
+        return
+    for match in matches:
+        print(
+            f"Повтор: {match.reason} "
+            f"(публикация {match.publication.post_id}, "
+            f"дата {match.publication.published_at}, score={match.score:.2f})"
+        )
+
+
+
+def _run_chat() -> None:
+    """Консольный контент-ассистент с шестью режимами."""
+    from .content.chat import run_chat
+
+    run_chat()
+
+
+def _run_bot() -> None:
+    """Запускает Telegram-бота (long polling)."""
+    from .bot.app import run_bot
+
+    run_bot()
+
+
 def _run_all() -> None:
     actions: dict[str, tuple[str, Callable[[], None]]] = {
         "1": ("Кеш ответов", _run_cache),
@@ -89,10 +261,19 @@ def _run_all() -> None:
         "3": ("RAG-ассистент", _run_assistant),
         "4": ("Оценка RAGAS", _run_ragas),
         "5": ("Индексация документов", _run_ingestion),
+        "6": ("Инспекция базы знаний", _run_knowledge_inspect),
+        "7": ("Синхронизация базы знаний", _run_knowledge_sync),
+        "8": ("Статистика базы знаний", _run_knowledge_stats),
+        "9": ("Контент-ассистент", _run_chat),
+        "10": ("Telegram-бот", _run_bot),
     }
-    print("RAG-ассистент: кеш, чанкинг, ассистент, RAGAS и индексация.")
+    print("RAG-ассистент: кеш, чанкинг, ассистент, RAGAS, индексация и база знаний.")
     while True:
-        print("\n1. Кеш  2. Чанкинг  3. Ассистент  4. RAGAS  5. Индексация  0. Выход")
+        print(
+            "\n1. Кеш  2. Чанкинг  3. Ассистент  4. RAGAS  5. Индексация"
+            "  6. Инспекция  7. Синхронизация  8. Статистика  9. Контент"
+            "  10. Бот  0. Выход"
+        )
         choice = input("Выберите режим: ").strip()
         if choice == "0":
             return
@@ -111,17 +292,45 @@ def main() -> None:
     parser.add_argument(
         "mode",
         nargs="?",
-        choices=("cache", "chunking", "assistant", "ragas", "ingest", "all"),
+        choices=(
+            "cache",
+            "chunking",
+            "assistant",
+            "ragas",
+            "ingest",
+            "knowledge-inspect",
+            "knowledge-sync",
+            "knowledge-stats",
+            "registry-import",
+            "registry-check",
+            "chat",
+            "bot",
+            "all",
+        ),
         default="all",
         help="режим запуска (по умолчанию: all)",
     )
+    parser.add_argument(
+        "--query",
+        default="",
+        help="тема для проверки антиповторов (режим registry-check)",
+    )
     args = parser.parse_args()
+    if args.mode == "registry-check":
+        _run_registry_check(args.query)
+        return
     actions: dict[str, Callable[[], None]] = {
         "cache": _run_cache,
         "chunking": _run_chunking,
         "assistant": _run_assistant,
         "ragas": _run_ragas,
         "ingest": _run_ingestion,
+        "knowledge-inspect": _run_knowledge_inspect,
+        "knowledge-sync": _run_knowledge_sync,
+        "knowledge-stats": _run_knowledge_stats,
+        "registry-import": _run_registry_import,
+        "chat": _run_chat,
+        "bot": _run_bot,
         "all": _run_all,
     }
     actions[args.mode]()

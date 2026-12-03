@@ -1,0 +1,382 @@
+"""Проверки безопасности контента: стоп-слова, дисклеймеры, 18+, адрес."""
+
+import re
+from dataclasses import dataclass
+
+from ..knowledge.locations import LOCATION_TK, ZH_LOCATIONS
+
+DISCLAIMER = (
+    "Предварительная консультация обязательна. Есть противопоказания; "
+    "необходимость и частоту процедур определяет специалист."
+)
+ALCOHOL_MARKER = "18+"
+AVAILABILITY_PHRASE = "Наличие уточняйте перед поездкой"
+PAIRING_WARNING = "нельзя использовать поле «Когда и с чем лучше употреблять»"
+
+SALON_STOP_WORDS = (
+    "самый лучший",
+    "лучший",
+    "№1",
+    "единственный",
+    "гарантируем результат",
+    "100% результат",
+    "лечит",
+    "лечебный эффект",
+    "медицинские услуги",
+    "омоложение",
+    "навсегда уберём",
+    "безопасно для всех",
+)
+SHOP_STOP_WORDS = (
+    "самый лучший",
+    "лучший",
+    "идеальный",
+    "идеально",
+    "новинки",
+    "в магазине доступны",
+    "вечеринка",
+    "отдых с пивом",
+    "самая свежая рыба",
+    "гарантируем",
+    "идеальный вечер",
+    "расслабление гарантировано",
+    "выпейте",
+    "отдохните с пивом",
+    "попробуй и почувствуй",
+    "гарантированное настроение",
+)
+DISCLAIMER_PROCEDURES = (
+    "пилинг",
+    "микронидлинг",
+    "уход для лица",
+    "уход за лицом",
+    "уходы для лица",
+    "уходовой процедур",
+    "массаж лица",
+    "массаж тела",
+    "чистк лица",
+    "чистки лица",
+    "чистк спины",
+    "чистки спины",
+    "аппаратн",
+    "прокол ушей",
+)
+# Депиляция — косметическая услуга: дисклеймер только при медицинских
+# или категоричных формулировках.
+DEPILATION_MARKERS = ("депиляц",)
+DEPILATION_RISK_MARKERS = (
+    "лечит",
+    "лечебный эффект",
+    "восстанавливает здоровье",
+    "оздоравлива",
+    "гарантированный результат",
+    "безопасно для всех",
+    "навсегда уберём волосы",
+    "гарантируем отсутствие раздражения",
+)
+PRESSURE_MARKERS = (
+    "осталось последнее место",
+    "осталось последнее",
+    "успейте записаться",
+    "только сегодня",
+    "срочно",
+    "последний шанс",
+    "успей купить",
+    "осталось мало",
+    "не упустите",
+    "спешите",
+    "торопитесь",
+    "успей",
+)
+STOCK_CLAIM_MARKERS = (
+    "в наличии",
+    "есть в наличии",
+    "успей купить",
+    "осталось мало",
+)
+VISUAL_FORBIDDEN_MARKERS = (
+    "до/после",
+    "до и после",
+    "до—после",
+    "фото клиента",
+    "фото клиентов",
+    "фотографии клиентов",
+    "счастливых клиентов",
+    "довольных клиентов",
+    "отзыв клиента",
+    "отзывы клиентов",
+    "отзывами клиентов",
+    "фото мастера",
+    "фото мастеров",
+    "фотографии мастеров",
+    "фото помещения",
+    "фото интерьера",
+    "фотографии помещения",
+)
+SAFE_VISUAL_NOTE = (
+    "Визуал: нейтральный фон, текстовый макет или подтверждённый материал "
+    "из медиабанка; без фото клиентов и мастеров, без «до/после»."
+)
+FREE_SLOTS_FORMAT = "Свободные окошки"
+FREE_SLOTS_SAFE_PHRASE = "Свободные окна уточняйте у администратора"
+
+ALCOHOL_WORDS = (
+    "пиво",
+    "сидр",
+    "пуаре",
+    "медовуха",
+    "вино",
+    "алкогол",
+    "крепость",
+    "ipa",
+    "лагер",
+    "эль",
+)
+PAIRING_MARKERS = (
+    "когда и с чем лучше употреблять",
+    "лучше употреблять",
+)
+FORBIDDEN_LOCATION_CONTEXT = "серпухов"
+ALLOWED_SERPUKHOV_PHRASE = "рядом с серпуховом"
+
+_SENTENCE_SEPARATOR = re.compile(r"(?<=[.!?…])\s+")
+_PRICE_PATTERN = re.compile(r"\d[\d\s\u00a0]*(?:[.,]\d+)?\s*(?:₽|руб)")
+
+
+@dataclass(frozen=True)
+class Issue:
+    """Найденная проблема в тексте."""
+
+    code: str
+    severity: str
+    message: str
+    fragment: str = ""
+
+    @property
+    def critical(self) -> bool:
+        return self.severity == "critical"
+
+
+def _stop_words(location_id: str) -> tuple[str, ...]:
+    return SALON_STOP_WORDS if location_id == LOCATION_TK else SHOP_STOP_WORDS
+
+
+def _find_word(text: str, word: str) -> str:
+    pattern = re.compile(re.escape(word), re.IGNORECASE)
+    match = pattern.search(text)
+    return match.group(0) if match else ""
+
+
+def requires_disclaimer(text: str) -> bool:
+    """True, если текст требует обязательного дисклеймера.
+
+    Депиляция — косметическая услуга: дисклеймер только при медицинских или
+    категоричных формулировках.
+    """
+    lowered = text.lower()
+    if any(procedure in lowered for procedure in DISCLAIMER_PROCEDURES):
+        return True
+    if any(marker in lowered for marker in DEPILATION_MARKERS) and any(
+        risk in lowered for risk in DEPILATION_RISK_MARKERS
+    ):
+        return True
+    return False
+
+
+def needs_disclaimer(text: str) -> bool:
+    """Совместимый псевдоним ``requires_disclaimer``."""
+    return requires_disclaimer(text)
+
+
+def mentions_alcohol(text: str) -> bool:
+    lowered = text.lower()
+    return any(word in lowered for word in ALCOHOL_WORDS)
+
+
+def extract_prices(text: str) -> set[str]:
+    """Возвращает все числа, рядом с которыми стоит обозначение цены."""
+    prices: set[str] = set()
+    for match in _PRICE_PATTERN.finditer(text):
+        digits = re.sub(r"[^\d]", "", match.group(0))
+        if digits:
+            prices.add(digits)
+    return prices
+
+
+def check_text(text: str, *, location_id: str) -> list[Issue]:
+    """Проверяет текст публикации и возвращает список проблем."""
+    issues: list[Issue] = []
+    lowered = text.lower()
+
+    for word in _stop_words(location_id):
+        fragment = _find_word(text, word)
+        if fragment:
+            issues.append(
+                Issue(
+                    code="stop_word",
+                    severity="critical",
+                    message=f"Запрещённая формулировка «{word}»",
+                    fragment=fragment,
+                )
+            )
+
+    for marker in PAIRING_MARKERS:
+        if marker in lowered:
+            issues.append(
+                Issue(
+                    code="pairing_leak",
+                    severity="critical",
+                    message=PAIRING_WARNING,
+                    fragment=marker,
+                )
+            )
+
+    if location_id in ZH_LOCATIONS:
+        stripped = lowered.replace(ALLOWED_SERPUKHOV_PHRASE, "")
+        if FORBIDDEN_LOCATION_CONTEXT in stripped:
+            issues.append(
+                Issue(
+                    code="forbidden_location",
+                    severity="critical",
+                    message=(
+                        "«Серпухов» нельзя указывать как место расположения магазина. "
+                        "Допустимо только «рядом с Серпуховом, за рекой»."
+                    ),
+                    fragment="Серпухов",
+                )
+            )
+        if mentions_alcohol(text) and ALCOHOL_MARKER not in text:
+            issues.append(
+                Issue(
+                    code="alcohol_marker",
+                    severity="warning",
+                    message="Для алкогольной продукции нужна пометка 18+",
+                )
+            )
+        availability = ("в наличии", "есть в наличии", "есть сегодня")
+        if (
+            any(phrase in lowered for phrase in availability)
+            and "уточня" not in lowered
+        ):
+            issues.append(
+                Issue(
+                    code="unverified_availability",
+                    severity="warning",
+                    message=(
+                        "Наличие товара не подтверждено в базе: нужна формулировка "
+                        f"«{AVAILABILITY_PHRASE}»"
+                    ),
+                )
+            )
+
+    if needs_disclaimer(text) and DISCLAIMER not in text:
+        issues.append(
+            Issue(
+                code="missing_disclaimer",
+                severity="warning",
+                message="Для процедуры из обязательного списка нужен дисклеймер",
+            )
+        )
+
+    return issues
+
+
+@dataclass(frozen=True)
+class SanitizeResult:
+    """Результат автоматической правки текста."""
+
+    text: str
+    fixes: tuple[str, ...] = ()
+    issues: tuple[Issue, ...] = ()
+
+    @property
+    def blocked(self) -> bool:
+        return any(issue.critical for issue in self.issues)
+
+
+def _remove_forbidden_sentences(
+    text: str,
+    location_id: str,
+) -> tuple[str, list[str]]:
+    removed: list[str] = []
+    markers = (
+        *_stop_words(location_id),
+        *PAIRING_MARKERS,
+        *PRESSURE_MARKERS,
+        *VISUAL_FORBIDDEN_MARKERS,
+    )
+    kept: list[str] = []
+    for sentence in _SENTENCE_SEPARATOR.split(text.strip()):
+        lowered = sentence.lower()
+        matched = next((marker for marker in markers if marker in lowered), "")
+        if matched:
+            removed.append(f"удалено предложение «{sentence.strip()}» ({matched})")
+            continue
+        kept.append(sentence)
+    return " ".join(kept).strip(), removed
+
+
+def sanitize_text(text: str, *, location_id: str) -> SanitizeResult:
+    """Автоматически исправляет текст и объясняет каждую правку.
+
+    Удаляются предложения с запрещёнными формулировками, при необходимости
+    добавляются дисклеймер, пометка 18+ и формулировка про наличие.
+    Неустранимые нарушения возвращаются как критические проблемы.
+    """
+    disclaimer_needed = requires_disclaimer(text)
+    cleaned, fixes = _remove_forbidden_sentences(text, location_id)
+    issues: list[Issue] = []
+    had_visual_risk = any(
+        marker in text.lower() for marker in VISUAL_FORBIDDEN_MARKERS
+    )
+
+    if disclaimer_needed and DISCLAIMER not in cleaned:
+        cleaned = f"{cleaned}\n\n{DISCLAIMER}".strip()
+        fixes.append("добавлен обязательный дисклеймер для процедуры")
+
+    if location_id in ZH_LOCATIONS and mentions_alcohol(cleaned):
+        if ALCOHOL_MARKER not in cleaned:
+            cleaned = f"{cleaned}\n\n{ALCOHOL_MARKER}".strip()
+            fixes.append("добавлена пометка 18+ для алкогольной продукции")
+
+    if location_id in ZH_LOCATIONS:
+        availability = re.compile(
+            r"есть в наличии|в наличии|есть сегодня|успей купить|осталось мало",
+            re.IGNORECASE,
+        )
+        if availability.search(cleaned):
+            cleaned = availability.sub(AVAILABILITY_PHRASE, cleaned, count=1)
+            fixes.append(
+                f"формулировка о наличии заменена на «{AVAILABILITY_PHRASE}»"
+            )
+
+    if had_visual_risk:
+        cleaned = f"{cleaned}\n\n{SAFE_VISUAL_NOTE}".strip()
+        fixes.append(
+            "неподтверждённый визуал заменён на безопасный вариант "
+            "(нейтральный фон, макет или материал из медиабанка)"
+        )
+
+    stripped = cleaned.lower().replace(ALLOWED_SERPUKHOV_PHRASE, "")
+    if location_id in ZH_LOCATIONS and FORBIDDEN_LOCATION_CONTEXT in stripped:
+        issues.append(
+            Issue(
+                code="forbidden_location",
+                severity="critical",
+                message=(
+                    "«Серпухов» указан как место магазина. Перепишите адрес "
+                    "или используйте «рядом с Серпуховом, за рекой»."
+                ),
+                fragment="Серпухов",
+            )
+        )
+
+    for issue in check_text(cleaned, location_id=location_id):
+        if issue.code in {"stop_word", "pairing_leak", "missing_disclaimer"}:
+            continue
+        if issue.code == "alcohol_marker":
+            continue
+        issues.append(issue)
+
+    return SanitizeResult(text=cleaned, fixes=tuple(fixes), issues=tuple(issues))
+

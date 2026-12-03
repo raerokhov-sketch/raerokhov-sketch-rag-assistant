@@ -7,11 +7,11 @@ import chromadb
 from .config import CHROMA_COLLECTION, CHROMA_DIR, EMBEDDING_MODEL, create_openai_client
 
 
-def get_collection():
-    """Открывает локальную коллекцию документов, создавая её при необходимости."""
+def get_collection(name: str | None = None):
+    """Открывает локальную коллекцию, создавая её при необходимости."""
     client = chromadb.PersistentClient(path=str(CHROMA_DIR))
     return client.get_or_create_collection(
-        name=CHROMA_COLLECTION,
+        name=name or CHROMA_COLLECTION,
         metadata={"hnsw:space": "cosine"},
     )
 

@@ -1,0 +1,8 @@
+test_retries_transient_error (test_ingestion_batches.UpsertBatchTests.test_retries_transient_error) ... ok
+test_stops_after_three_retries (test_ingestion_batches.UpsertBatchTests.test_stops_after_three_retries) ... ok
+test_writes_in_batches_of_fifty (test_ingestion_batches.UpsertBatchTests.test_writes_in_batches_of_fifty) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.013s
+
+OK

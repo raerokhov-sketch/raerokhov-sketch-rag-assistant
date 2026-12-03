@@ -3,12 +3,13 @@
 import re
 from pathlib import Path
 
-from .config import RAW_DATA_DIR
+from .config import EXCLUDED_RAW_DIRS, RAW_DATA_DIR
+from .excel_loader import SUPPORTED_EXCEL_SUFFIX, excel_to_chunks
 
 MIN_CHUNK_SIZE = 100
 MAX_CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
-SUPPORTED_SUFFIXES = {".md", ".markdown", ".txt"}
+SUPPORTED_SUFFIXES = {".md", ".markdown", ".txt", SUPPORTED_EXCEL_SUFFIX}
 
 _PARAGRAPH_SEPARATOR = re.compile(r"\n\s*\n+")
 _SENTENCE_SEPARATOR = re.compile(r'(?<=[.!?…])["»”)]*\s+')
@@ -125,21 +126,39 @@ def create_chunks(
     return _enforce_minimum(_pack_units(units, max_size, overlap), min_size, max_size)
 
 
-def chunk_documents(
-    source_dir: Path = RAW_DATA_DIR,
-) -> list[tuple[str, list[str]]]:
-    """Разбивает поддерживаемые текстовые документы из папки на чанки."""
+def iter_document_files(source_dir: Path = RAW_DATA_DIR) -> list[Path]:
+    """Возвращает поддерживаемые текстовые файлы, пропуская демо-папки."""
     source_dir = Path(source_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(
             f"Папка с исходными документами не найдена: {source_dir}"
         )
 
-    files = sorted(
-        path
-        for path in source_dir.rglob("*")
-        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
-    )
+    files = []
+    for path in source_dir.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in SUPPORTED_SUFFIXES:
+            continue
+        relative_parts = path.relative_to(source_dir).parts
+        if relative_parts and relative_parts[0].lower() in EXCLUDED_RAW_DIRS:
+            continue
+        files.append(path)
+    return sorted(files)
+
+
+def chunks_for_file(path: Path) -> list[str]:
+    """Возвращает чанки файла: для .xlsx — по строке, для текста — по абзацам."""
+    path = Path(path)
+    if path.suffix.lower() == SUPPORTED_EXCEL_SUFFIX:
+        return excel_to_chunks(path)
+    return create_chunks(path.read_text(encoding="utf-8"))
+
+
+def chunk_documents(
+    source_dir: Path = RAW_DATA_DIR,
+) -> list[tuple[str, list[str]]]:
+    """Разбивает поддерживаемые документы из папки на чанки."""
+    source_dir = Path(source_dir)
+    files = iter_document_files(source_dir)
     if not files:
         raise ValueError(
             f"В {source_dir} нет файлов поддерживаемых форматов: "
@@ -147,9 +166,6 @@ def chunk_documents(
         )
 
     return [
-        (
-            path.relative_to(source_dir).as_posix(),
-            create_chunks(path.read_text(encoding="utf-8")),
-        )
+        (path.relative_to(source_dir).as_posix(), chunks_for_file(path))
         for path in files
     ]

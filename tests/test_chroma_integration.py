@@ -12,7 +12,7 @@ from rag_assistant.vector_store import get_collection
 
 class ChromaIntegrationTests(unittest.TestCase):
     def test_ingests_and_retrieves_document_without_external_api(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary_directory:
             temporary_path = Path(temporary_directory)
             source_dir = temporary_path / "raw"
             source_dir.mkdir()
@@ -46,7 +46,9 @@ class ChromaIntegrationTests(unittest.TestCase):
                     collection = get_collection()
                     stored_count = collection.count()
             finally:
-                client.close()
+                close = getattr(client, "close", None)
+                if close is not None:
+                    close()
 
         self.assertEqual(indexed_count, 1)
         self.assertEqual(stored_count, 1)

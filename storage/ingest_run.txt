@@ -1,0 +1,27 @@
+Traceback (most recent call last):
+  File "C:\Users\╨а╨╛╨╝╨░╨╜ ╨Х╤А╨╛╤Е╨╛╨▓\Desktop\Zerocoder\╨Я╤А╨╛╨╡╨║╤В╤Л\AI_content\src\rag_assistant\ingestion.py", line 97, in ingest_documents
+    existing = collection.get(include=["metadatas"])
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\╨а╨╛╨╝╨░╨╜ ╨Х╤А╨╛╤Е╨╛╨▓\Desktop\Zerocoder\╨Я╤А╨╛╨╡╨║╤В╤Л\AI_content\.venv\Lib\site-packages\chromadb\api\models\Collection.py", line 161, in get
+    get_results = self._client._get(
+                  ^^^^^^^^^^^^^^^^^^
+  File "C:\Users\╨а╨╛╨╝╨░╨╜ ╨Х╤А╨╛╤Е╨╛╨▓\Desktop\Zerocoder\╨Я╤А╨╛╨╡╨║╤В╤Л\AI_content\.venv\Lib\site-packages\chromadb\api\rust.py", line 440, in _get
+    rust_response = self.bindings.get(
+                    ^^^^^^^^^^^^^^^^^^
+chromadb.errors.InternalError: Error executing plan: Error sending backfill request to compactor: Error constructing hnsw segment reader: Error creating hnsw segment reader: Error loading hnsw index
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "C:\Users\╨а╨╛╨╝╨░╨╜ ╨Х╤А╨╛╤Е╨╛╨▓\Desktop\Zerocoder\╨Я╤А╨╛╨╡╨║╤В╤Л\AI_content\src\rag_assistant\__main__.py", line 340, in <module>
+    main()
+  File "C:\Users\╨а╨╛╨╝╨░╨╜ ╨Х╤А╨╛╤Е╨╛╨▓\Desktop\Zerocoder\╨Я╤А╨╛╨╡╨║╤В╤Л\AI_content\src\rag_assistant\__main__.py", line 336, in main
+    actions[args.mode]()
+  File "C:\Users\╨а╨╛╨╝╨░╨╜ ╨Х╤А╨╛╤Е╨╛╨▓\Desktop\Zerocoder\╨Я╤А╨╛╨╡╨║╤В╤Л\AI_content\src\rag_assistant\__main__.py", line 81, in _run_ingestion
+    indexed_count = ingest_documents()
+                    ^^^^^^^^^^^^^^^^^^
+  File "C:\Users\╨а╨╛╨╝╨░╨╜ ╨Х╤А╨╛╤Е╨╛╨▓\Desktop\Zerocoder\╨Я╤А╨╛╨╡╨║╤В╤Л\AI_content\src\rag_assistant\ingestion.py", line 99, in ingest_documents
+    raise RuntimeError(
+RuntimeError: ╨е╤А╨░╨╜╨╕╨╗╨╕╤Й╨╡ ChromaDB ╨┐╨╛╨▓╤А╨╡╨╢╨┤╨╡╨╜╨╛: ╨╜╨╡ ╤Г╨┤╨░╨╗╨╛╤Б╤М ╨┐╤А╨╛╤З╨╕╤В╨░╤В╤М ╤Б╤Г╤Й╨╡╤Б╤В╨▓╤Г╤О╤Й╨╕╨╡ ╤З╨░╨╜╨║╨╕ (Error executing plan: Error sending backfill request to compactor: Error constructing hnsw segment reader: Error creating hnsw segment reader: Error loading hnsw index). ╨Я╨╡╤А╨╡╤Б╨╛╨╖╨┤╨░╨╣╤В╨╡ ╨╗╨╛╨║╨░╨╗╤М╨╜╨╛╨╡ ╤Е╤А╨░╨╜╨╕╨╗╨╕╤Й╨╡ storage/chroma ╨╕ ╨┐╨╛╨▓╤В╨╛╤А╨╕╤В╨╡ ╨╕╨╜╨┤╨╡╨║╤Б╨░╤Ж╨╕╤О.

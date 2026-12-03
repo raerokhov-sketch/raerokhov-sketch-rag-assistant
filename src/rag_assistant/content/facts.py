@@ -1,0 +1,375 @@
+"""Детерминированная выборка фактов из базы знаний."""
+
+from dataclasses import dataclass, field
+from datetime import date
+
+from ..knowledge.locations import (
+    LOCATION_TK,
+    ZH_LOCATIONS,
+    expand_location_filter,
+    hashtag_allowed_for,
+    location_label,
+)
+from ..knowledge.search import KnowledgeHit, find_by_metadata, search_knowledge
+from .calendar import season_context
+
+MAX_ROWS_PER_SHEET = 400
+AVAILABILITY_PHRASE = "Наличие уточняйте перед поездкой"
+
+
+@dataclass(frozen=True)
+class Facts:
+    """Подтверждённые данные локации для генерации контента."""
+
+    location_id: str
+    profile: dict = field(default_factory=dict)
+    services: tuple[dict, ...] = ()
+    products: tuple[dict, ...] = ()
+    promotions: tuple[dict, ...] = ()
+    topics: tuple[dict, ...] = ()
+    cta: tuple[str, ...] = ()
+    hashtags: tuple[tuple[str, str], ...] = ()
+    season_note: str = ""
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def label(self) -> str:
+        return location_label(self.location_id)
+
+    @property
+    def promotions_available(self) -> tuple[dict, ...]:
+        return tuple(
+            promo for promo in self.promotions if promo.get("promo_available") is True
+        )
+
+    @property
+    def has_no_promotions(self) -> bool:
+        return bool(self.promotions) and not self.promotions_available
+
+    def prices(self) -> set[str]:
+        """Все подтверждённые цены (для проверки выдуманных чисел)."""
+        values: set[str] = set()
+        for row in (*self.services, *self.products, *self.promotions):
+            for key in ("price_value", "price_senior"):
+                value = row.get(key)
+                if value is None:
+                    continue
+                values.add(str(value).split(".")[0])
+        return values
+
+    def entity_names(self) -> list[str]:
+        names: list[str] = []
+        for row in (*self.services, *self.products, *self.promotions, *self.topics):
+            name = str(row.get("entity_name", "")).strip()
+            if name:
+                names.append(name)
+        return names
+
+    def hashtag_geo(self) -> dict[str, str]:
+        return {tag: geo for tag, geo in self.hashtags}
+
+    def categories(self) -> list[str]:
+        """Подтверждённые категории и подкатегории для безопасных замен."""
+        values: list[str] = []
+        for row in (*self.services, *self.products):
+            for key in ("category", "subcategory"):
+                value = str(row.get(key, "")).strip()
+                if value and value not in values:
+                    values.append(value)
+        return values
+
+    def price_map(self) -> dict[str, set[str]]:
+        """Цены по конкретным позициям: название → допустимые значения."""
+        mapping: dict[str, set[str]] = {}
+        for row in (*self.services, *self.products, *self.promotions):
+            name = str(row.get("entity_name", "")).strip()
+            if not name:
+                continue
+            allowed = mapping.setdefault(name, set())
+            for key in ("price_value", "price_senior"):
+                value = row.get(key)
+                if value is None:
+                    continue
+                allowed.add(str(value).split(".")[0])
+        return mapping
+
+    def soon_services(self) -> list[str]:
+        """Услуги со статусом «Скоро» — их нельзя рекламировать как доступные."""
+        return [
+            str(row.get("entity_name", ""))
+            for row in self.services
+            if row.get("is_active") is False
+        ]
+
+    def promotion_names(self) -> list[str]:
+        """Подтверждённые названия акций (для проверки акционных формулировок)."""
+        return [
+            str(row.get("entity_name", ""))
+            for row in self.promotions_available
+            if row.get("entity_name")
+        ]
+
+    @property
+    def neutral_cta(self) -> str:
+        """Безопасный CTA, если в листе 05 нет подходящего."""
+        if self.location_id == LOCATION_TK:
+            return "Свободные окна уточняйте у администратора."
+        return "Наличие уточняйте перед поездкой."
+
+    def all_cta(self) -> list[str]:
+        """Разрешённые CTA: из листа 05 плюс нейтральный вариант."""
+        values = [cta for cta in self.cta if cta]
+        if self.neutral_cta not in values:
+            values.append(self.neutral_cta)
+        return values
+
+    def protected_names(self) -> list[str]:
+        """Названия локаций и CTA: они не являются товарами или услугами."""
+        return [
+            self.label,
+            "Точка Красоты",
+            "Жидкий хлеб",
+            "Лукьяново",
+            "Скрипово",
+            "Москва",
+            *self.all_cta(),
+        ]
+
+    def is_empty(self) -> bool:
+        return not (self.profile or self.services or self.products)
+
+
+    def context(self, max_chars: int = 7000) -> str:
+        """Собирает текстовый контекст только из подтверждённых полей."""
+        blocks: list[str] = []
+        if self.season_note:
+            blocks.append(self.season_note)
+        profile = self.profile
+        if profile:
+            lines = [f"Профиль локации «{self.label}»:"]
+            for key, label in (
+                ("address", "адрес"),
+                ("hours", "часы"),
+                ("phone", "телефон"),
+                ("telegram", "Telegram"),
+                ("booking_url", "онлайн-запись"),
+            ):
+                if profile.get(key):
+                    lines.append(f"— {label}: {profile[key]}")
+            blocks.append("\n".join(lines))
+
+        if self.services:
+            lines = ["Услуги и цены (только подтверждённые позиции):"]
+            for row in self.services:
+                parts = []
+                if row.get("price_value") is not None:
+                    parts.append(f"мастер {row['price_value']} ₽")
+                if row.get("price_senior") is not None:
+                    parts.append(f"старший мастер {row['price_senior']} ₽")
+                price_text = ", ".join(parts) if parts else "цена не указана"
+                status = row.get("service_status", "")
+                status_text = f", статус: {status}" if status else ""
+                lines.append(
+                    f"— {row.get('entity_name', '')}: {price_text}{status_text}"
+                )
+            blocks.append("\n".join(lines))
+
+        if self.products:
+            lines = [
+                "Товары (общий ассортимент; наличие не подтверждено, используйте "
+                f"формулировку «{AVAILABILITY_PHRASE}»):"
+            ]
+            for row in self.products:
+                price = row.get("price_value")
+                unit = row.get("unit", "")
+                if price is not None:
+                    price_text = f"{price} ₽" + (f"/{unit}" if unit else "")
+                else:
+                    price_text = "цена не указана"
+                lines.append(
+                    f"— [{row.get('category', '')}] "
+                    f"{row.get('entity_name', '')}: {price_text}"
+                )
+            blocks.append("\n".join(lines))
+
+        if self.promotions_available:
+            lines = ["Действующие акции (подтверждены в базе):"]
+            for row in self.promotions_available:
+                until = row.get("valid_until", "")
+                lines.append(
+                    f"— {row.get('entity_name', '')}"
+                    + (f" (до {until})" if until else "")
+                )
+            blocks.append("\n".join(lines))
+        elif self.has_no_promotions:
+            blocks.append(
+                "Акции: в базе знаний указано «Акции отсутствуют». "
+                "Акционные посты создавать нельзя."
+            )
+
+        if self.topics:
+            lines = ["Темы и рубрики из базы знаний:"]
+            for row in self.topics:
+                lines.append(
+                    f"— {row.get('entity_id', '')} / {row.get('category', '')}: "
+                    f"{row.get('entity_name', '')}"
+                )
+            blocks.append("\n".join(lines))
+
+        if self.cta or self.neutral_cta:
+            blocks.append(
+                "Разрешённые CTA (только из этого списка):\n"
+                + "\n".join(f"— {item}" for item in self.all_cta())
+            )
+
+        if self.hashtags:
+            tags = ", ".join(tag for tag, _geo in self.hashtags)
+            blocks.append(f"Разрешённые хештеги (только из этого списка): {tags}")
+
+        return "\n\n".join(blocks)[:max_chars]
+
+
+def _metadata_rows(hits: list[KnowledgeHit]) -> tuple[dict, ...]:
+    return tuple(hit.metadata for hit in hits)
+
+
+@dataclass(frozen=True)
+class Coverage:
+    """Оценка того, есть ли в базе данные по свободному запросу."""
+
+    covered: bool
+    best_entity: str = ""
+    distance: float = 1.0
+
+
+def assess_request_coverage(
+    request: str,
+    location_id: str,
+    *,
+    collection=None,
+    threshold: float = 0.66,
+) -> Coverage:
+    """Проверяет, подтверждён ли запрос данными базы знаний.
+
+    Если ближайшая позиция далеко по эмбеддингам, ассистент обязан
+    запросить уточнение, а не придумывать товар или услугу.
+    """
+    sheet_key = "price" if location_id == LOCATION_TK else "products"
+    hits = search_knowledge(
+        request,
+        top_k=1,
+        collection=collection,
+        location_id=location_id,
+        sheet_key=sheet_key,
+        chunk_kind="row",
+    )
+    if not hits:
+        return Coverage(covered=False)
+    best = hits[0]
+    return Coverage(
+        covered=best.distance <= threshold,
+        best_entity=str(best.metadata.get("entity_name", "")),
+        distance=best.distance,
+    )
+
+
+
+def collect_facts(
+    location_id: str,
+    *,
+    platform: str = "Telegram",
+    collection=None,
+    limit: int = MAX_ROWS_PER_SHEET,
+    today: date | None = None,
+) -> Facts:
+    """Собирает факты локации из коллекции ``knowledge`` без выдумывания."""
+    warnings: list[str] = []
+    expand_location_filter(location_id)
+
+    profile_hits = find_by_metadata(
+        sheet_key="profile",
+        location_id=location_id,
+        chunk_kind="row",
+        collection=collection,
+        top_k=limit,
+    )
+    profile = profile_hits[0].metadata if profile_hits else {}
+    if not profile:
+        warnings.append("Профиль локации не найден в базе знаний")
+
+    service_hits = (
+        find_by_metadata(
+            sheet_key="price",
+            location_id=location_id,
+            chunk_kind="row",
+            collection=collection,
+            top_k=limit,
+        )
+        if location_id == LOCATION_TK
+        else []
+    )
+    product_hits = (
+        find_by_metadata(
+            sheet_key="products",
+            chunk_kind="row",
+            collection=collection,
+            top_k=limit,
+        )
+        if location_id in ZH_LOCATIONS
+        else []
+    )
+    promotion_hits = find_by_metadata(
+        sheet_key="promotions",
+        location_id=location_id,
+        chunk_kind="row",
+        collection=collection,
+        top_k=limit,
+    )
+    topic_hits = find_by_metadata(
+        sheet_key="topics",
+        location_id=location_id,
+        chunk_kind="row",
+        collection=collection,
+        top_k=limit,
+    )
+    cta_hits = find_by_metadata(
+        sheet_key="cta",
+        location_id=location_id,
+        chunk_kind="row",
+        collection=collection,
+        top_k=limit,
+    )
+    hashtag_hits = find_by_metadata(
+        sheet_key="hashtags",
+        platform=platform,
+        chunk_kind="row",
+        collection=collection,
+        top_k=limit,
+    )
+    hashtags = tuple(
+        (
+            str(hit.metadata.get("entity_name", "")),
+            str(hit.metadata.get("geo_hint", "")),
+        )
+        for hit in hashtag_hits
+        if hit.metadata.get("entity_name")
+        and hashtag_allowed_for(str(hit.metadata.get("geo_hint", "")), location_id)
+    )
+    if not hashtags:
+        warnings.append(f"В банке хештегов нет подходящих тегов для {platform}")
+    if location_id in ZH_LOCATIONS and not product_hits:
+        warnings.append("Ассортимент магазина не найден в базе знаний")
+
+    return Facts(
+        location_id=location_id,
+        profile=dict(profile),
+        services=_metadata_rows(service_hits),
+        products=_metadata_rows(product_hits),
+        promotions=_metadata_rows(promotion_hits),
+        topics=_metadata_rows(topic_hits),
+        cta=tuple(str(hit.metadata.get("entity_name", "")) for hit in cta_hits),
+        hashtags=hashtags,
+        season_note=season_context(today or date.today()),
+        warnings=tuple(warnings),
+    )
+
