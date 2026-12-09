@@ -25,6 +25,8 @@ class Session:
     pending_period_start: object | None = None
     pending_period_end: object | None = None
     awaiting_plan_confirmation: bool = False
+    awaiting_plan_edit: bool = False
+    pending_plan_issues: tuple = ()
     pending_conflicts: tuple = ()
     pending_post: object | None = None
     pending_post_plan: dict | None = None
@@ -40,6 +42,8 @@ class Session:
         self.pending_period_start = None
         self.pending_period_end = None
         self.awaiting_plan_confirmation = False
+        self.awaiting_plan_edit = False
+        self.pending_plan_issues = ()
         self.pending_conflicts = ()
         self.pending_post = None
         self.pending_post_plan = None

@@ -90,10 +90,14 @@ def plan_retry_actions() -> dict:
     """Кнопки при заблокированном/несохранённом плане."""
     return _keyboard(
         [
+            [("✏️ Исправить", "plan:edit")],
             [("🔄 Перегенерировать план", "plan:regen")],
             [("❌ Отмена", "plan:cancel")],
         ]
     )
+
+
+def post_actions(*, allow_approve: bool = True) -> dict:
     """Кнопки после показа черновика поста."""
     buttons: list[list[tuple[str, str]]] = []
     if allow_approve:

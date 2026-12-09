@@ -1,8 +1,12 @@
 import unittest
+from datetime import date, timedelta
+from unittest.mock import patch
 
 from rag_assistant.bot.handlers import ACCESS_DENIED_TEXT, TelegramBot
 from rag_assistant.content.drafts import ContentPlanDraft
+from rag_assistant.content.plan_editor import PlanEditError, apply_plan_edit
 from rag_assistant.content.safety import Issue
+from rag_assistant.content.validators import WEEKDAY_NAMES, build_schedule
 from rag_assistant.sheets.errors import PlanDateConflict, PlanDateConflictError
 from rag_assistant.sheets.writer import WriteOutcome
 
@@ -31,21 +35,26 @@ def callback_update(data: str, user_id: int = USER_ID) -> dict:
     }
 
 
-def _drafts() -> tuple[ContentPlanDraft, ...]:
-    return tuple(
-        ContentPlanDraft(
-            location_id="TK",
-            period_start="2026-12-04",
-            period_end="2026-12-10",
-            date=f"2026-12-{4 + index:02d}",
-            day_of_week="Пятница",
-            format="Пост" if index % 2 == 0 else "Сторис-серия",
-            topic=f"Тема {index}",
-            idea="Идея",
-            free_slots="Свободные окна уточняйте у администратора",
+def _drafts(start: date | None = None, days: int = 7) -> tuple[ContentPlanDraft, ...]:
+    start = start or date(2026, 12, 4)
+    schedule = {slot.date: slot.formation for slot in build_schedule("TK", start, days)}
+    drafts = []
+    for offset in range(days):
+        current = start + timedelta(days=offset)
+        drafts.append(
+            ContentPlanDraft(
+                location_id="TK",
+                period_start=start.isoformat(),
+                period_end=(start + timedelta(days=days - 1)).isoformat(),
+                date=current.isoformat(),
+                day_of_week=WEEKDAY_NAMES[current.weekday()],
+                format=schedule[current],
+                topic=f"Тема {offset}",
+                idea="Идея",
+                free_slots="Свободные окна уточняйте у администратора",
+            )
         )
-        for index in range(7)
-    )
+    return tuple(drafts)
 
 
 class FakeAssistant:
@@ -72,6 +81,7 @@ class FakeAssistant:
                     code=self.issue_code,
                     severity="critical",
                     message="Критическое замечание плана",
+                    fragment="Скидка 20% на всё",
                 )
             )
         if self.warning:
@@ -88,7 +98,7 @@ class FakeAssistant:
             text="Контент-план",
             status="Готов к проверке",
             issues=tuple(issues),
-            plan_drafts=_drafts(),
+            plan_drafts=_drafts(start, days),
         )
 
 
@@ -261,6 +271,192 @@ class PlanSaveFlowTests(unittest.TestCase):
         self.assertEqual(writer.deleted, ["old-plan"])
         self.assertTrue(writer.appended)
         self.assertIn("План сохранён", replaced[0].text)
+
+
+class FakeFacts:
+    """Минимальный объект фактов для повторной валидации плана."""
+
+    has_no_promotions = False
+
+    def promotion_names(self) -> list[str]:
+        return ["Акция на уход за волосами"]
+
+
+class PlanSessionAndEditTests(unittest.TestCase):
+    def _bot(self, writer=None, *, allowed=(USER_ID,), issue_code=None, warning=False, llm=None):
+        self.assistant = FakeAssistant(issue_code=issue_code, warning=warning)
+        self.writer = writer or FakeWriter()
+        factory = (lambda: llm) if llm is not None else None
+        return TelegramBot(
+            self.assistant,
+            writer_factory=lambda: self.writer,
+            facts_factory=lambda location_id, platform="Telegram": FakeFacts(),
+            plan_edit_llm_factory=factory,
+            allowed_user_ids=allowed,
+        )
+
+    def _preview(self, bot):
+        bot.handle(callback_update("mode:plan"))
+        bot.handle(callback_update("loc:TK"))
+        return bot.handle(callback_update("period:7"))
+
+    def test_blocked_plan_keeps_session_and_drafts(self) -> None:
+        bot = self._bot(issue_code="pressure_language")
+        self._preview(bot)
+
+        session = bot._sessions.get(CHAT_ID)
+
+        self.assertEqual(session.mode, "plan")
+        self.assertEqual(session.location_id, "TK")
+        self.assertTrue(session.pending_plans)
+        self.assertEqual(len(session.pending_plans), 7)
+        self.assertIsNotNone(session.pending_period_start)
+        self.assertIsNotNone(session.pending_period_end)
+        self.assertFalse(session.awaiting_plan_confirmation)
+        self.assertTrue(session.pending_plan_issues)
+
+    def test_blocked_plan_has_edit_regenerate_cancel(self) -> None:
+        bot = self._bot(issue_code="pressure_language")
+        preview = self._preview(bot)
+
+        markup = str(preview[-1].reply_markup)
+        self.assertIn("plan:edit", markup)
+        self.assertIn("plan:regen", markup)
+        self.assertIn("plan:cancel", markup)
+        self.assertIn("Исправить", markup)
+
+    def test_plan_edit_swaps_rows(self) -> None:
+        bot = self._bot(issue_code="pressure_language")
+        self._preview(bot)
+        before = bot._sessions.get(CHAT_ID).pending_plans
+
+        result = bot.handle(message_update("Поменяй местами 3 и 4"))
+        after = bot._sessions.get(CHAT_ID).pending_plans
+
+        self.assertEqual(after[2].topic, before[3].topic)
+        self.assertEqual(after[3].topic, before[2].topic)
+        self.assertEqual(after[2].date, before[2].date)
+        self.assertIn("Правка применена", result[0].text)
+
+    def test_plan_edit_removes_promotion_in_row(self) -> None:
+        bot = self._bot(issue_code="pressure_language")
+        self._preview(bot)
+        session = bot._sessions.get(CHAT_ID)
+        drafts = list(session.pending_plans)
+        drafts[4] = ContentPlanDraft.from_dict(
+            {**drafts[4].to_dict(), "idea": "Акция -20% на уход. Мастер подберёт."}
+        )
+        session.pending_plans = tuple(drafts)
+
+        bot.handle(message_update("Убери акцию в пункте 5"))
+        updated = bot._sessions.get(CHAT_ID).pending_plans
+
+        self.assertNotIn("акция", updated[4].idea.lower())
+        self.assertTrue(self.writer.appended == [])
+
+    def test_plan_edit_revalidates_promotion(self) -> None:
+        bot = self._bot()
+        self._preview(bot)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertTrue(session.awaiting_plan_confirmation)
+
+        session.pending_plans = tuple(
+            ContentPlanDraft.from_dict(
+                {
+                    **draft.to_dict(),
+                    "idea": "Скидка на уход 30%" if index == 0 else draft.idea,
+                }
+            )
+            for index, draft in enumerate(session.pending_plans)
+        )
+        result = bot.handle(message_update("Поменяй местами 1 и 2"))
+        session = bot._sessions.get(CHAT_ID)
+        text = "\n".join(item.text for item in result)
+
+        self.assertIn("unconfirmed_promotion", text)
+        self.assertFalse(session.awaiting_plan_confirmation)
+        self.assertTrue(session.pending_plans)
+        self.assertEqual(self.writer.appended, [])
+
+    def test_plan_edit_llm_cannot_bypass_promotion_check(self) -> None:
+        def llm(system: str, user: str, temperature: float) -> str:
+            return '{"rows": [{"index": 1, "idea": "Скидка на уход 50%"}]}'
+
+        bot = self._bot(llm=llm)
+        self._preview(bot)
+
+        result = bot.handle(message_update("Перепиши первый пункт"))
+        text = "\n".join(item.text for item in result)
+        session = bot._sessions.get(CHAT_ID)
+
+        self.assertIn("unconfirmed_promotion", text)
+        self.assertFalse(session.awaiting_plan_confirmation)
+        self.assertTrue(session.pending_plans)
+        self.assertEqual(self.writer.appended, [])
+
+    def test_plan_cancel_resets_session(self) -> None:
+        bot = self._bot(issue_code="pressure_language")
+        self._preview(bot)
+
+        bot.handle(callback_update("plan:cancel"))
+        session = bot._sessions.get(CHAT_ID)
+
+        self.assertIsNone(session.mode)
+        self.assertEqual(session.pending_plans, ())
+        self.assertFalse(session.awaiting_plan_edit)
+
+    def test_successful_save_resets_session(self) -> None:
+        bot = self._bot()
+        self._preview(bot)
+
+        saved = bot.handle(callback_update("plan:save"))
+        session = bot._sessions.get(CHAT_ID)
+
+        self.assertIn("План сохранён", saved[0].text)
+        self.assertIsNone(session.mode)
+        self.assertEqual(session.pending_plans, ())
+
+    def test_plan_edit_valid_returns_save_button(self) -> None:
+        bot = self._bot()
+        self._preview(bot)
+        self.assertTrue(bot._sessions.get(CHAT_ID).awaiting_plan_confirmation)
+
+        result = bot.handle(message_update("Поменяй местами 1 и 2"))
+        session = bot._sessions.get(CHAT_ID)
+        markup = str(result[-1].reply_markup)
+
+        self.assertIn("plan:save", markup)
+        self.assertIn("Сохранить план", markup)
+        self.assertTrue(session.awaiting_plan_confirmation)
+        self.assertEqual(session.pending_plans[0].topic, "Тема 1")
+        self.assertEqual(session.pending_plans[1].topic, "Тема 0")
+
+    def test_plan_edit_with_promo_blocks_save_with_fragment(self) -> None:
+        def llm(system: str, user: str, temperature: float) -> str:
+            return '{"rows": [{"index": 1, "idea": "Скидка на уход 50%"}]}'
+
+        bot = self._bot(llm=llm)
+        self._preview(bot)
+
+        result = bot.handle(message_update("Добавь акцию в первый пункт"))
+        session = bot._sessions.get(CHAT_ID)
+        text = "\n".join(item.text for item in result)
+        markup = str(result[-1].reply_markup)
+
+        self.assertIn("unconfirmed_promotion", text)
+        self.assertIn("фраза:", text)
+        self.assertIn("Скидка на уход 50%", text)
+        self.assertFalse(session.awaiting_plan_confirmation)
+        self.assertNotIn("plan:save", markup)
+        self.assertEqual(self.writer.appended, [])
+
+    def test_preview_shows_promotion_fragment(self) -> None:
+        bot = self._bot(issue_code="unconfirmed_promotion")
+        preview = self._preview(bot)
+        text = "\n".join(item.text for item in preview)
+
+        self.assertIn("unconfirmed_promotion", text)
+        self.assertIn("фраза: «Скидка 20% на всё»", text)
 
 
 if __name__ == "__main__":

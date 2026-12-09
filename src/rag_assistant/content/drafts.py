@@ -8,7 +8,7 @@
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -69,10 +69,16 @@ class ContentPlanDraft:
     free_slots: str = ""
     notes: str = ""
     status: str = PLAN_STATUS_DRAFT
+    plan_id_override: str = ""
 
     @property
     def plan_id(self) -> str:
         """Идентификатор уникален внутри периода: зависит от темы и идеи."""
+        if self.plan_id_override:
+            return self.plan_id_override
+        return self._computed_plan_id()
+
+    def _computed_plan_id(self) -> str:
         digest = _digest(_normalize(self.topic), _normalize(self.idea))[:8]
         return f"plan-{self.location_id}-{self.date}-{digest}"
 
@@ -109,7 +115,7 @@ class ContentPlanDraft:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> "ContentPlanDraft":
-        return cls(
+        draft = cls(
             location_id=str(data.get("location_id", "")),
             period_start=str(data.get("period_start", "")),
             period_end=str(data.get("period_end", "")),
@@ -122,6 +128,10 @@ class ContentPlanDraft:
             notes=str(data.get("notes", "")),
             status=str(data.get("status", "")) or PLAN_STATUS_DRAFT,
         )
+        saved_plan_id = str(data.get("plan_id", "")).strip()
+        if saved_plan_id and saved_plan_id != draft._computed_plan_id():
+            draft = replace(draft, plan_id_override=saved_plan_id)
+        return draft
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,11 @@ from datetime import date, timedelta
 from ..knowledge.locations import LOCATION_NAMES
 from ..content.facts import collect_facts
 from ..content.drafts import POST_DRAFTS_DIR
+from ..content.plan_editor import (
+    PlanEditError,
+    apply_plan_edit,
+    validate_plan_drafts,
+)
 from ..content.plan_parser import parse_plan_reply
 from ..content.post_generator import (
     PostGenerationError,
@@ -125,6 +130,7 @@ class TelegramBot:
         writer_factory=None,
         post_generator_factory=None,
         facts_factory=None,
+        plan_edit_llm_factory=None,
         allowed_user_ids=(),
         sessions: SessionStore | None = None,
     ) -> None:
@@ -133,6 +139,7 @@ class TelegramBot:
         self._writer_factory = writer_factory
         self._post_generator_factory = post_generator_factory or (lambda: generate_post)
         self._facts_factory = facts_factory or collect_facts
+        self._plan_edit_llm_factory = plan_edit_llm_factory
         self._allowed = set(allowed_user_ids)
         self._sessions = sessions if sessions is not None else SessionStore()
 
@@ -201,18 +208,21 @@ class TelegramBot:
 
         session = self._sessions.get(int(chat_id))
         lowered = " ".join(text.lower().replace("ё", "е").split())
-        if session.awaiting_plan_confirmation:
-            if lowered in SAVE_PLAN_COMMANDS:
-                return self._save_pending_plan(int(chat_id), session)
-            if lowered in CANCEL_PLAN_COMMANDS:
-                session.reset()
-                return [
-                    OutgoingMessage(
-                        int(chat_id),
-                        "Сохранение отменено. В таблицу ничего не записано.",
-                        keyboards.main_menu(),
-                    )
-                ]
+        if lowered in SAVE_PLAN_COMMANDS:
+            return self._save_pending_plan(int(chat_id), session)
+        if lowered in CANCEL_PLAN_COMMANDS:
+            session.reset()
+            return [
+                OutgoingMessage(
+                    int(chat_id),
+                    "Сохранение отменено. В таблицу ничего не записано.",
+                    keyboards.main_menu(),
+                )
+            ]
+        if session.awaiting_plan_edit or (
+            session.mode == "plan" and session.pending_plans
+        ):
+            return self._edit_pending_plan(int(chat_id), session, text)
         if session.awaiting_text and session.mode and session.location_id:
             return self._dispatch(int(chat_id), session.mode, session.location_id, text)
 
@@ -307,6 +317,18 @@ class TelegramBot:
                     + 1,
                 )
             return self._run_plan(int(chat_id), session, days)
+        if data == "plan:edit":
+            if not session.pending_plans:
+                return [OutgoingMessage(chat_id, "Нет плана для правки.")]
+            session.awaiting_plan_edit = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Опишите правку плана: например «Поменяй местами 3 и 4» "
+                    "или «Убери акцию в пункте 5».",
+                    keyboards.plan_retry_actions(),
+                )
+            ]
         if data in {
             "plan:conflict_replace",
             "plan:conflict_skip",
@@ -410,7 +432,8 @@ class TelegramBot:
             plan_row = writer.find_plan_row(plan_id)
             if plan_row is None:
                 return [OutgoingMessage(chat_id, f"План {plan_id} не найден.")]
-            facts = self._facts_factory(
+            facts_factory = self._facts_factory or collect_facts
+            facts = facts_factory(
                 plan_row.get("location_id", ""), platform="Telegram"
             )
             try:
@@ -539,7 +562,8 @@ class TelegramBot:
         try:
             writer = self._writer_factory()
             plan_row = session.pending_post_plan or {}
-            facts = self._facts_factory(
+            facts_factory = self._facts_factory or collect_facts
+            facts = facts_factory(
                 plan_row.get("location_id", ""), platform="Telegram"
             )
             record = approve_post(
@@ -581,15 +605,16 @@ class TelegramBot:
     def _run_plan(self, chat_id: int, session, days: int) -> list[OutgoingMessage]:
         """Показывает план и предлагает сохранить его в лист 12."""
         start = date.today()
+        session.pending_period_start = start
+        session.pending_period_end = start + timedelta(days=days - 1)
         try:
             reply = self.assistant.plan(session.location_id, start, days)
         except Exception as exc:
-            session.reset()
             return [
                 OutgoingMessage(
                     chat_id,
                     f"{STATUS_FIX}: не удалось получить план.\n{exc}",
-                    keyboards.after_reply_menu(),
+                    keyboards.plan_retry_actions(),
                 )
             ]
 
@@ -627,21 +652,22 @@ class TelegramBot:
             )
             if fact_issues:
                 text += (
-                    "\nВ базе знаний нет профиля локации или подтверждённых "
-                    "фактов."
+                    "\nСохранение недоступно: в базе знаний нет профиля локации "
+                    "или подтверждённых фактов."
                 )
             text += "\n\nКритические замечания:\n" + "\n".join(
-                f"- {issue.code}: {issue.message}"
-                for issue in critical_issues[:10]
+                self._issue_line(issue) for issue in critical_issues[:10]
             )
             if warning_issues:
                 text += "\n\nПредупреждения:\n" + "\n".join(
-                    f"- {issue.code}: {issue.message}"
-                    for issue in warning_issues[:10]
+                    self._issue_line(issue) for issue in warning_issues[:10]
                 )
             session.awaiting_plan_confirmation = False
+            session.awaiting_plan_edit = False
             session.pending_conflicts = ()
-            session.pending_plans = ()
+            session.pending_plan_issues = tuple(critical_issues) + tuple(
+                warning_issues
+            )
             return [
                 OutgoingMessage(
                     chat_id, text, keyboards.plan_retry_actions()
@@ -654,8 +680,9 @@ class TelegramBot:
                 f"{parse_error}".rstrip()
             )
             session.awaiting_plan_confirmation = False
+            session.awaiting_plan_edit = False
             session.pending_conflicts = ()
-            session.pending_plans = ()
+            session.pending_plan_issues = tuple(warning_issues)
             return [
                 OutgoingMessage(
                     chat_id, text, keyboards.plan_retry_actions()
@@ -663,15 +690,16 @@ class TelegramBot:
             ]
 
         session.awaiting_plan_confirmation = True
+        session.awaiting_plan_edit = False
         session.pending_conflicts = ()
+        session.pending_plan_issues = tuple(warning_issues)
         text += (
             f"\n\nГотово к сохранению: {len(drafts)} строк. "
             "Нажмите «Сохранить план» или напишите «сохрани план»."
         )
         if warning_issues:
             text += "\n\nПредупреждения:\n" + "\n".join(
-                f"- {issue.code}: {issue.message}"
-                for issue in warning_issues[:10]
+                self._issue_line(issue) for issue in warning_issues[:10]
             )
         keyboard = keyboards.plan_actions()
 
@@ -679,6 +707,94 @@ class TelegramBot:
         messages = [OutgoingMessage(chat_id, part) for part in parts]
         messages[-1] = OutgoingMessage(chat_id, messages[-1].text, keyboard)
         return messages
+
+    def _issue_line(self, issue) -> str:
+        fragment = getattr(issue, "fragment", "") or getattr(issue, "evidence", "")
+        line = f"- {issue.code}: {issue.message}"
+        if fragment:
+            line += f" — фраза: «{fragment}»"
+        return line
+
+    def _format_plan_drafts(self, drafts) -> str:
+        lines = ["Контент-план:"]
+        for index, draft in enumerate(drafts, start=1):
+            lines.append(
+                f"{index}. {draft.date} · {draft.day_of_week} · "
+                f"{draft.format} · {draft.topic} — {draft.idea}"
+            )
+        return "\n".join(lines)
+
+    def _edit_pending_plan(
+        self, chat_id: int, session, instruction: str
+    ) -> list[OutgoingMessage]:
+        if not session.pending_plans:
+            return [
+                OutgoingMessage(chat_id, "Нет плана для правки.", keyboards.main_menu())
+            ]
+        llm = (
+            self._plan_edit_llm_factory()
+            if self._plan_edit_llm_factory is not None
+            else None
+        )
+        try:
+            edited = apply_plan_edit(
+                session.pending_plans, instruction, llm=llm
+            )
+        except PlanEditError as exc:
+            session.awaiting_plan_edit = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    f"Правка не применена: {exc}",
+                    keyboards.plan_retry_actions(),
+                )
+            ]
+
+        start = session.pending_period_start or date.today()
+        end = session.pending_period_end or start
+        days = max(1, (end - start).days + 1)
+        facts = None
+        try:
+            facts_factory = self._facts_factory or collect_facts
+            facts = facts_factory(
+                session.location_id or "", platform="Telegram"
+            )
+        except Exception:
+            facts = None
+        issues = validate_plan_drafts(
+            edited,
+            location_id=session.location_id or "",
+            start=start,
+            days=days,
+            facts=facts,
+        )
+        critical = [issue for issue in issues if issue.critical]
+        warnings = [issue for issue in issues if issue.severity == "warning"]
+        session.pending_plans = tuple(edited)
+        session.pending_plan_issues = tuple(issues)
+        session.pending_conflicts = ()
+        session.awaiting_plan_edit = False
+        text = self._format_plan_drafts(edited)
+        if critical:
+            session.awaiting_plan_confirmation = False
+            text += "\n\nПлан не записан: есть критические замечания.\n"
+            text += "\n".join(self._issue_line(issue) for issue in critical[:10])
+            if warnings:
+                text += "\n\nПредупреждения:\n" + "\n".join(
+                    self._issue_line(issue) for issue in warnings[:10]
+                )
+            return [
+                OutgoingMessage(
+                    chat_id, text, keyboards.plan_retry_actions()
+                )
+            ]
+        session.awaiting_plan_confirmation = True
+        text += "\n\nПравка применена. Готово к сохранению."
+        if warnings:
+            text += "\n\nПредупреждения:\n" + "\n".join(
+                self._issue_line(issue) for issue in warnings[:10]
+            )
+        return [OutgoingMessage(chat_id, text, keyboards.plan_actions())]
 
     def _save_pending_plan(
         self, chat_id: int, session

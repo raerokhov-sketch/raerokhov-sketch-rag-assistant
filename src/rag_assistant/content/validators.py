@@ -411,10 +411,19 @@ def validate_confirmed_promotions(
     if not names:
         return []
     lowered = text.lower()
-    if not any(phrase in lowered for phrase in PROMO_PHRASES):
+    matched_phrase = next(
+        (phrase for phrase in PROMO_PHRASES if phrase in lowered),
+        "",
+    )
+    if not matched_phrase:
         return []
     if any(name.lower() in lowered for name in names):
         return []
+    fragment = ""
+    for sentence in re.split(r"(?<=[.!?\u2026])\s+", text):
+        if matched_phrase in sentence.lower():
+            fragment = sentence.strip()[:150]
+            break
     return [
         Issue(
             code="unconfirmed_promotion",
@@ -423,6 +432,7 @@ def validate_confirmed_promotions(
                 "В базе знаний нет подтверждённой акции с такими условиями: "
                 "уберите акционную формулировку или уточните её у владельца"
             ),
+            fragment=fragment or matched_phrase,
         )
     ]
 
