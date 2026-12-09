@@ -359,6 +359,9 @@ def _build_policy(
         claim_severity=claim_severity,
         service_markers=_string_list(config, "service_markers"),
         product_markers=_string_list(config, "product_markers"),
+        specific_product_markers=_string_list(
+            config, "specific_product_markers"
+        ),
         bureaucratic_words=_string_list(config, "bureaucratic_words"),
         aggressive_cta=_string_list(config, "aggressive_cta"),
         required_fields=_string_list(

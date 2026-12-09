@@ -46,6 +46,7 @@ from .validators import (
     validate_no_invented_promotions,
     validate_no_stock_claims,
     validate_plan,
+    validate_plan_ideas,
     validate_prices,
     validate_prices_for_entities,
     validate_soon_services,
@@ -316,6 +317,11 @@ class ContentAssistant:
         if self._registry.is_empty():
             text = f"{text}\n\n{EMPTY_REGISTRY_WARNING}"
         drafts = drafts_from_slots(location_id, start, days, filled, free_slots)
+        issues.extend(
+            validate_plan_ideas(
+                [(draft.date, draft.topic, draft.idea) for draft in drafts]
+            )
+        )
         reply = self._finalize(
             "plan", location_id, text, facts, cached, extra_issues=[*issues, *extra]
         )

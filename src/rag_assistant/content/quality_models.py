@@ -159,6 +159,7 @@ class ContentPolicy:
     rubric: tuple[str, ...] = ()
     source_paths: tuple[str, ...] = ()
     raw: dict[str, object] = field(default_factory=dict, repr=False)
+    specific_product_markers: tuple[str, ...] = ()
 
 
 @dataclass

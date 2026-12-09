@@ -663,7 +663,11 @@ class TelegramBot:
         session.pending_period_end = start + timedelta(days=days - 1)
         session.pending_plans = tuple(drafts)
 
-        text = format_reply(reply, include_issues=False)
+        text = (
+            self._format_plan_drafts(drafts)
+            if drafts
+            else format_reply(reply, include_issues=False)
+        )
 
         if critical_issues:
             text += (
@@ -738,10 +742,18 @@ class TelegramBot:
     def _format_plan_drafts(self, drafts) -> str:
         lines = ["Контент-план:"]
         for index, draft in enumerate(drafts, start=1):
-            lines.append(
+            topic = " ".join(str(draft.topic).split()) or "—"
+            idea = " ".join(str(draft.idea).split())
+            line = (
                 f"{index}. {draft.date} · {draft.day_of_week} · "
-                f"{draft.format} · {draft.topic} — {draft.idea}"
+                f"{draft.format} · {topic}"
             )
+            if idea:
+                line += f" — {idea}"
+            free_slots = " ".join(str(getattr(draft, "free_slots", "")).split())
+            if free_slots:
+                line += f" (свободные окошки: {free_slots})"
+            lines.append(line)
         return "\n".join(lines)
 
     def _edit_pending_plan(

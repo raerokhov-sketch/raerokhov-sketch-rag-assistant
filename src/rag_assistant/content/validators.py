@@ -1,6 +1,7 @@
 """Валидаторы контента: контент-план, цены, сущности, хештеги, локации."""
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from difflib import SequenceMatcher
@@ -185,6 +186,45 @@ def validate_plan(
                     code="plan_date_out_of_range",
                     severity="critical",
                     message=f"Дата {slot.date} вне периода плана",
+                )
+            )
+    return issues
+
+
+def has_meaningful_text(value: object) -> bool:
+    """True, если после удаления эмодзи и пунктуации остались буквы/цифры."""
+    return bool(re.search(r"[0-9A-Za-zА-Яа-яЁё]", str(value or "")))
+
+
+def validate_plan_ideas(
+    rows: Sequence[tuple[str, str, str]],
+) -> list[Issue]:
+    """Пустые темы и идеи плана (только эмодзи/знаки) недопустимы."""
+    issues: list[Issue] = []
+    for date_value, topic, idea in rows:
+        if not has_meaningful_text(topic):
+            issues.append(
+                Issue(
+                    code="empty_plan_topic",
+                    severity="critical",
+                    message=(
+                        f"Пункт {date_value}: пустая тема публикации, "
+                        "нужна перегенерация пункта"
+                    ),
+                    fragment=str(idea)[:150],
+                )
+            )
+            continue
+        if not has_meaningful_text(idea):
+            issues.append(
+                Issue(
+                    code="empty_plan_idea",
+                    severity="critical",
+                    message=(
+                        f"Пункт {date_value}: пустая идея (только эмодзи или "
+                        "знаки), нужна перегенерация пункта"
+                    ),
+                    fragment=str(topic)[:150],
                 )
             )
     return issues

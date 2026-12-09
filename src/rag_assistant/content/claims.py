@@ -91,18 +91,24 @@ def _product_claims(
     normalized: str,
     facts: Facts,
     markers: tuple[str, ...],
+    specific: tuple[str, ...] = (),
 ) -> list[ClaimCheck]:
     claims: list[ClaimCheck] = []
     used: set[str] = set()
+    specific_norm = {_norm(marker) for marker in specific if _norm(marker)}
     candidates = [
         (marker, marker_norm, _entity_for_marker(facts.products, marker_norm))
-        for marker in markers
+        for marker in (*markers, *specific)
         for marker_norm in (_norm(marker),)
         if marker_norm and marker_norm in normalized
     ]
-    has_entity = any(entity for _marker, _norm_, entity in candidates)
+    has_entity = any(
+        entity
+        for _marker, marker_norm, entity in candidates
+        if marker_norm not in specific_norm
+    )
     for marker, marker_norm, entity in candidates:
-        if not entity and has_entity:
+        if not entity and has_entity and marker_norm not in specific_norm:
             continue
         key = entity or marker_norm
         if key in used:
@@ -332,7 +338,15 @@ def extract_claims(
         )
     )
     claims.extend(_service_claims(text, normalized, facts, policy.service_markers))
-    claims.extend(_product_claims(text, normalized, facts, policy.product_markers))
+    claims.extend(
+        _product_claims(
+            text,
+            normalized,
+            facts,
+            policy.product_markers,
+            policy.specific_product_markers,
+        )
+    )
     address = _address_claim(
         normalized,
         facts,

@@ -16,11 +16,13 @@ from .validators import (
     PlanSlot,
     PROMO_MARKERS,
     PROMO_PHRASES,
+    has_meaningful_text,
     validate_confirmed_promotions,
     validate_free_slots_plan,
     validate_locations,
     validate_no_invented_promotions,
     validate_plan,
+    validate_plan_ideas,
 )
 
 LLMCallable = Callable[[str, str, float], str]
@@ -33,11 +35,6 @@ class PlanEditError(RuntimeError):
 
 class PlanNoChangeError(PlanEditError):
     """Правка распознана, но план не изменился."""
-
-
-def has_meaningful_text(value: str) -> bool:
-    """True, если после удаления эмодзи/пунктуации остались буквы или цифры."""
-    return bool(_EMPTY.search(str(value or "")))
 
 
 def _index(value: str, total: int) -> int:
@@ -332,20 +329,14 @@ def validate_plan_drafts(
     issues = validate_plan(slots, location_id, start, days)
     if not any(draft.free_slots.strip() for draft in drafts):
         issues.extend(validate_free_slots_plan(slots, location_id, days))
+    issues.extend(
+        validate_plan_ideas([(draft.date, draft.topic, draft.idea) for draft in drafts])
+    )
     promo_names = facts.promotion_names() if facts is not None else []
     promotions_absent = facts.has_no_promotions if facts is not None else False
     for draft in drafts:
         text = f"{draft.topic} {draft.idea}"
         issues.extend(validate_locations(text, location_id))
-        if not has_meaningful_text(draft.idea):
-            issues.append(
-                Issue(
-                    code="empty_plan_idea",
-                    severity="critical",
-                    message=f"Пункт {draft.date}: пустая идея, нужна перегенерация.",
-                    fragment=draft.topic,
-                )
-            )
         issues.extend(validate_no_invented_promotions(text, promotions_absent))
         issues.extend(validate_confirmed_promotions(text, promo_names))
     return issues
