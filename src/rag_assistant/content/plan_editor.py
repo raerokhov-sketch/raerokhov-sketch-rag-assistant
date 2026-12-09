@@ -31,6 +31,10 @@ class PlanEditError(RuntimeError):
     """Не удалось применить правку к плану."""
 
 
+class PlanNoChangeError(PlanEditError):
+    """Правка распознана, но план не изменился."""
+
+
 def has_meaningful_text(value: str) -> bool:
     """True, если после удаления эмодзи/пунктуации остались буквы или цифры."""
     return bool(_EMPTY.search(str(value or "")))
@@ -46,6 +50,10 @@ def _index(value: str, total: int) -> int:
     return number - 1
 
 
+def _same_text(left: str, right: str) -> bool:
+    return " ".join(str(left).split()) == " ".join(str(right).split())
+
+
 def _remove_promo(text: str) -> str:
     """Удаляет только предложения с акционными маркерами."""
     sentences = re.split(r"(?<=[.!?])\s+", str(text or ""))
@@ -56,6 +64,92 @@ def _remove_promo(text: str) -> str:
             continue
         kept.append(sentence)
     return " ".join(part.strip() for part in kept if part.strip())
+
+
+_PROMO_WORD_PREFIXES = (
+    "акци",
+    "скидк",
+    "распродаж",
+    "спецпредлож",
+    "специальн",
+    "предложен",
+    "подарок",
+)
+_WORD = re.compile(r"[0-9A-Za-zА-Яа-яЁё\-]+")
+
+
+def _neutralize(value: str) -> str:
+    """Убирает акционные слова из темы, оставляя нейтральную суть."""
+    words = _WORD.findall(str(value or ""))
+    kept = [
+        word
+        for word in words
+        if not any(
+            word.lower().startswith(prefix) for prefix in _PROMO_WORD_PREFIXES
+        )
+    ]
+    while kept and kept[0].lower() in {"на", "для", "по"}:
+        kept.pop(0)
+    text = " ".join(kept).strip()
+    return text[:1].upper() + text[1:] if text else ""
+
+
+def _regenerate_slot(
+    drafts: Sequence[ContentPlanDraft],
+    index: int,
+    *,
+    llm: LLMCallable,
+    facts=None,
+    location_id: str = "",
+) -> list[ContentPlanDraft]:
+    """Перегенерирует один слот: дата и формат сохраняются."""
+    draft = drafts[index]
+    promo_names = facts.promotion_names() if facts is not None else []
+    context = ""
+    if facts is not None and hasattr(facts, "context"):
+        try:
+            context = facts.context(4000)
+        except Exception:
+            context = ""
+    promotions_rule = (
+        "Акции можно упоминать только такие: " + "; ".join(promo_names)
+        if promo_names
+        else "Акции использовать нельзя: подтверждённых акций нет."
+    )
+    system = (
+        "Ты пишешь одну строку контент-плана для соцсетей. "
+        "Верни строго JSON {\"topic\": \"...\", \"idea\": \"...\"}. "
+        "Используй только подтверждённые факты. "
+        "Не придумывай цены, услуги, товары, адреса и часы. "
+        + promotions_rule
+    )
+    user = (
+        f"Локация: {location_id}\n"
+        f"Дата: {draft.date} ({draft.day_of_week})\n"
+        f"Формат: {draft.format}\n"
+        f"Подтверждённые факты:\n{context or 'нет данных'}\n"
+        "Придумай новую тему и идею публикации без акционных формулировок."
+    )
+    try:
+        raw = llm(system, user, 0.6)
+        start, end = raw.find("{"), raw.rfind("}")
+        data = json.loads(raw[start : end + 1])
+    except Exception as exc:
+        raise PlanEditError(f"LLM не вернула корректную тему: {exc}") from exc
+    topic = str(data.get("topic", "")).strip() if isinstance(data, dict) else ""
+    idea = str(data.get("idea", "")).strip() if isinstance(data, dict) else ""
+    if not has_meaningful_text(topic):
+        raise PlanEditError("LLM вернула пустую тему для пункта.")
+    notes = (draft.notes + "\nслот перегенерирован").strip()
+    result = list(drafts)
+    result[index] = replace(
+        draft,
+        topic=topic,
+        idea=idea,
+        notes=notes,
+        plan_id_override=draft.plan_id,
+    )
+    return result
 
 
 def _apply_free_edit(
@@ -113,6 +207,8 @@ def apply_plan_edit(
     instruction: str,
     *,
     llm: LLMCallable | None = None,
+    facts=None,
+    location_id: str = "",
 ) -> list[ContentPlanDraft]:
     """Применяет правку, не меняя даты и вычисляемые plan_id."""
     drafts = list(drafts)
@@ -146,15 +242,45 @@ def apply_plan_edit(
         text,
     )
     if remove_promo:
-        index = _index(remove_promo.group(1), len(drafts))
+        number = remove_promo.group(1)
+        index = _index(number, len(drafts))
         draft = drafts[index]
         idea = _remove_promo(draft.idea)
-        topic = _remove_promo(draft.topic) or draft.topic
+        topic_removed = _remove_promo(draft.topic)
+        topic = (
+            topic_removed
+            if has_meaningful_text(topic_removed)
+            else _neutralize(draft.topic)
+        )
         notes = draft.notes
         if not has_meaningful_text(idea):
             notes = (notes + "\n! пункт требует перегенерации: идея пустая").strip()
+        if not has_meaningful_text(topic):
+            topic = "Уточнить тему"
+            notes = (notes + "\n! пункт требует перегенерации: тема пустая").strip()
+        if _same_text(topic, draft.topic) and _same_text(idea, draft.idea):
+            raise PlanNoChangeError(
+                f"Акционная формулировка в пункте {number} не найдена. "
+                "Нужна замена пункта."
+            )
         drafts[index] = replace(draft, topic=topic, idea=idea, notes=notes)
         return drafts
+
+    regenerate = re.search(
+        r"(?:замени(?:те)?\s+пункт\s+(\d+))"
+        r"|(?:придумай(?:те)?\s+(?:другую\s+)?тему\s+(?:для\s+)?пункта?\s+(\d+))",
+        text,
+    )
+    if regenerate:
+        number = regenerate.group(1) or regenerate.group(2)
+        index = _index(number, len(drafts))
+        if llm is None:
+            raise PlanEditError(
+                "Перегенерация пункта недоступна: LLM не подключена."
+            )
+        return _regenerate_slot(
+            drafts, index, llm=llm, facts=facts, location_id=location_id
+        )
 
     remove_item = re.search(
         r"(?:убери(?:те)?|удали(?:те)?)\s+пункт\s+(\d+)",

@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from rag_assistant.content.drafts import ContentPlanDraft
 from rag_assistant.content.plan_editor import (
     PlanEditError,
+    PlanNoChangeError,
     apply_plan_edit,
     has_meaningful_text,
     validate_plan_drafts,
@@ -131,6 +132,84 @@ class PlanEditorTests(unittest.TestCase):
         )
 
         self.assertIn("empty_plan_idea", [issue.code for issue in issues])
+
+    def test_remove_promotion_neutralizes_topic(self) -> None:
+        drafts = _drafts()
+        drafts[4] = ContentPlanDraft.from_dict(
+            {
+                **drafts[4].to_dict(),
+                "topic": "Специальные предложения на снеки",
+                "idea": "Расскажите о снеках к напитку",
+            }
+        )
+        before = validate_plan_drafts(
+            drafts, location_id="TK", start=START, days=7, facts=_FactsStub()
+        )
+        self.assertIn("unconfirmed_promotion", [issue.code for issue in before])
+
+        edited = apply_plan_edit(drafts, "Убери акцию в пункте 5")
+
+        self.assertEqual(edited[4].topic.lower(), "снеки")
+        after = validate_plan_drafts(
+            edited, location_id="TK", start=START, days=7, facts=_FactsStub()
+        )
+        self.assertNotIn("unconfirmed_promotion", [issue.code for issue in after])
+
+    def test_remove_promotion_without_promo_raises_no_change(self) -> None:
+        drafts = _drafts()
+        drafts[4] = ContentPlanDraft.from_dict(
+            {**drafts[4].to_dict(), "topic": "Снеки", "idea": "Снеки к напитку"}
+        )
+
+        with self.assertRaises(PlanNoChangeError) as ctx:
+            apply_plan_edit(drafts, "Убери акцию в пункте 5")
+
+        self.assertIn("пункте 5 не найдена. Нужна замена пункта", str(ctx.exception))
+
+    def test_regenerate_slot_keeps_date_and_format(self) -> None:
+        def llm(system: str, user: str, temperature: float) -> str:
+            return '{"topic": "Снеки к напитку", "idea": "Подборка снеков"}'
+
+        drafts = _drafts()
+        edited = apply_plan_edit(
+            drafts,
+            "Замени пункт 3",
+            llm=llm,
+            facts=_FactsStub(),
+            location_id="TK",
+        )
+
+        self.assertEqual(edited[2].topic, "Снеки к напитку")
+        self.assertEqual(edited[2].date, drafts[2].date)
+        self.assertEqual(edited[2].format, drafts[2].format)
+        self.assertIn("перегенерирован", edited[2].notes)
+
+    def test_regenerate_slot_alternative_phrasing(self) -> None:
+        def llm(system: str, user: str, temperature: float) -> str:
+            return '{"topic": "Напитки для вечера", "idea": "Идея вечера"}'
+
+        edited = apply_plan_edit(
+            _drafts(),
+            "Придумай другую тему для пункта 2",
+            llm=llm,
+            facts=_FactsStub(),
+            location_id="TK",
+        )
+
+        self.assertEqual(edited[1].topic, "Напитки для вечера")
+
+    def test_regenerate_slot_without_llm_raises(self) -> None:
+        with self.assertRaises(PlanEditError):
+            apply_plan_edit(_drafts(), "Замени пункт 3")
+
+    def test_regenerate_slot_llm_error_raises(self) -> None:
+        def llm(system: str, user: str, temperature: float) -> str:
+            raise RuntimeError("no network")
+
+        with self.assertRaises(PlanEditError) as ctx:
+            apply_plan_edit(_drafts(), "Замени пункт 3", llm=llm)
+
+        self.assertIn("LLM", str(ctx.exception))
 
     def test_unconfirmed_promotion_has_fragment(self) -> None:
         issues = validate_confirmed_promotions(

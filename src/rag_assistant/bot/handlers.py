@@ -11,6 +11,7 @@ from ..content.facts import collect_facts
 from ..content.drafts import POST_DRAFTS_DIR
 from ..content.plan_editor import (
     PlanEditError,
+    PlanNoChangeError,
     apply_plan_edit,
     validate_plan_drafts,
 )
@@ -73,6 +74,25 @@ def _default_assistant():
     from ..content.assistant import ContentAssistant
 
     return ContentAssistant()
+
+
+def _default_plan_edit_llm():
+    """LLM для правки плана: ленивый OpenAI-клиент из .env."""
+
+    def chat(system: str, user: str, temperature: float) -> str:
+        from ..config import CHAT_MODEL, create_openai_client
+
+        response = create_openai_client().chat.completions.create(
+            model=CHAT_MODEL,
+            temperature=temperature,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        )
+        return response.choices[0].message.content or ""
+
+    return chat
 
 
 def _default_writer():
@@ -736,20 +756,6 @@ class TelegramBot:
             if self._plan_edit_llm_factory is not None
             else None
         )
-        try:
-            edited = apply_plan_edit(
-                session.pending_plans, instruction, llm=llm
-            )
-        except PlanEditError as exc:
-            session.awaiting_plan_edit = True
-            return [
-                OutgoingMessage(
-                    chat_id,
-                    f"Правка не применена: {exc}",
-                    keyboards.plan_retry_actions(),
-                )
-            ]
-
         start = session.pending_period_start or date.today()
         end = session.pending_period_end or start
         days = max(1, (end - start).days + 1)
@@ -761,6 +767,32 @@ class TelegramBot:
             )
         except Exception:
             facts = None
+        try:
+            edited = apply_plan_edit(
+                session.pending_plans,
+                instruction,
+                llm=llm,
+                facts=facts,
+                location_id=session.location_id or "",
+            )
+        except PlanNoChangeError as exc:
+            session.awaiting_plan_edit = False
+            keyboard = (
+                keyboards.plan_actions()
+                if session.awaiting_plan_confirmation
+                else keyboards.plan_retry_actions()
+            )
+            return [OutgoingMessage(chat_id, str(exc), keyboard)]
+        except PlanEditError as exc:
+            session.awaiting_plan_edit = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    f"Правка не применена: {exc}",
+                    keyboards.plan_retry_actions(),
+                )
+            ]
+
         issues = validate_plan_drafts(
             edited,
             location_id=session.location_id or "",

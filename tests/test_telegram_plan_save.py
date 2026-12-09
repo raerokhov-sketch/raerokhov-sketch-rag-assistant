@@ -450,6 +450,80 @@ class PlanSessionAndEditTests(unittest.TestCase):
         self.assertNotIn("plan:save", markup)
         self.assertEqual(self.writer.appended, [])
 
+    def test_plan_edit_promo_in_topic_clears_issue(self) -> None:
+        bot = self._bot()
+        self._preview(bot)
+        session = bot._sessions.get(CHAT_ID)
+        drafts = list(session.pending_plans)
+        drafts[4] = ContentPlanDraft.from_dict(
+            {
+                **drafts[4].to_dict(),
+                "topic": "Специальные предложения на снеки",
+                "idea": "Расскажите о снеках к напитку",
+            }
+        )
+        session.pending_plans = tuple(drafts)
+
+        result = bot.handle(message_update("Убери акцию в пункте 5"))
+        session = bot._sessions.get(CHAT_ID)
+        text = "\n".join(item.text for item in result)
+
+        self.assertNotIn("unconfirmed_promotion", text)
+        self.assertIn("Правка применена", text)
+        self.assertEqual(session.pending_plans[4].topic.lower(), "снеки")
+        self.assertTrue(session.awaiting_plan_confirmation)
+        self.assertIn("plan:save", str(result[-1].reply_markup))
+
+    def test_plan_edit_no_promo_reports_no_change(self) -> None:
+        bot = self._bot()
+        self._preview(bot)
+        before = bot._sessions.get(CHAT_ID).pending_plans
+
+        result = bot.handle(message_update("Убери акцию в пункте 5"))
+        session = bot._sessions.get(CHAT_ID)
+        text = "\n".join(item.text for item in result)
+
+        self.assertIn("пункте 5 не найдена. Нужна замена пункта", text)
+        self.assertNotIn("Правка применена", text)
+        self.assertEqual(session.pending_plans, before)
+        self.assertEqual(self.writer.appended, [])
+
+    def test_plan_edit_llm_error_keeps_session(self) -> None:
+        def llm(system: str, user: str, temperature: float) -> str:
+            raise RuntimeError("no network")
+
+        bot = self._bot(llm=llm)
+        self._preview(bot)
+        before = bot._sessions.get(CHAT_ID).pending_plans
+
+        result = bot.handle(message_update("Замени пункт 3"))
+        session = bot._sessions.get(CHAT_ID)
+        text = "\n".join(item.text for item in result)
+
+        self.assertIn("Правка не применена", text)
+        self.assertIn("LLM", text)
+        self.assertEqual(session.pending_plans, before)
+        self.assertEqual(session.mode, "plan")
+        self.assertEqual(self.writer.appended, [])
+
+    def test_regenerate_slot_via_bot(self) -> None:
+        def llm(system: str, user: str, temperature: float) -> str:
+            return '{"topic": "Снеки к напитку", "idea": "Подборка снеков"}'
+
+        bot = self._bot(llm=llm)
+        self._preview(bot)
+        before = bot._sessions.get(CHAT_ID).pending_plans
+
+        result = bot.handle(message_update("Замени пункт 3"))
+        session = bot._sessions.get(CHAT_ID)
+        text = "\n".join(item.text for item in result)
+
+        self.assertIn("Правка применена", text)
+        self.assertEqual(session.pending_plans[2].topic, "Снеки к напитку")
+        self.assertEqual(session.pending_plans[2].date, before[2].date)
+        self.assertEqual(session.pending_plans[2].format, before[2].format)
+        self.assertTrue(session.awaiting_plan_confirmation)
+
     def test_preview_shows_promotion_fragment(self) -> None:
         bot = self._bot(issue_code="unconfirmed_promotion")
         preview = self._preview(bot)
