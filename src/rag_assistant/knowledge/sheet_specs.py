@@ -34,6 +34,7 @@ class SheetSpec:
     active_statuses: tuple[str, ...] = ()
     split_multiple_locations: bool = False
     max_group_rows: int = 12
+    index_for_knowledge: bool = True
 
     def __post_init__(self) -> None:
         if self.location_mode not in LOCATION_MODES:
@@ -125,6 +126,32 @@ SHEET_SPECS: tuple[SheetSpec, ...] = (
         aggregate_columns=("Направление ТГ",),
     ),
     SheetSpec(
+        key="templates",
+        title_hint="Шаблоны постов",
+        required_columns=("ID", "Формат", "Структура"),
+        name_column="Структура",
+        location_mode="none",
+        status_column="Статус",
+        id_column="ID",
+        category_column="Формат",
+        niche_column="Ниша",
+        aggregate_columns=("Формат",),
+        active_statuses=("активно", "активен"),
+    ),
+    SheetSpec(
+        key="examples",
+        title_hint="Примеры постов",
+        required_columns=("ID", "Текст"),
+        name_column="Текст",
+        location_mode="from_column",
+        status_column="Статус",
+        id_column="ID",
+        category_column="Формат",
+        niche_column="Ниша",
+        aggregate_columns=("Формат",),
+        active_statuses=("активен", "активно"),
+    ),
+    SheetSpec(
         key="publications",
         title_hint="Реестр публикаций",
         required_columns=("publication_id", "date", "location_id"),
@@ -135,6 +162,8 @@ SHEET_SPECS: tuple[SheetSpec, ...] = (
         platform_column="platform",
         split_multiple_locations=True,
         aggregate_columns=(),
+        # Операционная таблица публикаций: не источник знаний для RAG.
+        index_for_knowledge=False,
     ),
     SheetSpec(
         key="plans",
@@ -152,7 +181,7 @@ SHEET_SPECS: tuple[SheetSpec, ...] = (
 
 # Листы, которые пока не содержат данных. Их можно включить позже,
 # добавив описание в SHEET_SPECS: архитектура индексатора не изменится.
-PENDING_SHEET_HINTS: tuple[str, ...] = ("Шаблоны постов", "Примеры постов")
+PENDING_SHEET_HINTS: tuple[str, ...] = ()
 
 
 def find_spec(sheet_title: str) -> SheetSpec | None:

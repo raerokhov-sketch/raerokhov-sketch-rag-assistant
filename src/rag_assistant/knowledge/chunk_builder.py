@@ -805,6 +805,93 @@ def _build_products(
 
 
 
+def _build_text_rows(
+    table: SheetTable,
+    spec: SheetSpec,
+    source_file: str,
+    revision: str,
+) -> tuple[list[ChunkRecord], list[str]]:
+    """Универсальные row-чанки для 06_Шаблоны и 08_Примеры."""
+    chunks: list[ChunkRecord] = []
+    warnings: list[str] = []
+    active = {item.casefold() for item in spec.active_statuses}
+    for offset, row in enumerate(table.rows):
+        row_number = _row_number(row, table, offset)
+        status = normalize.balance_quotes(row.get(spec.status_column or "", ""))
+        if active and status.casefold() not in active:
+            warnings.append(
+                f"Строка {row_number}: статус «{status}», пропуск."
+            )
+            continue
+        name = normalize.balance_quotes(row.get(spec.name_column, "")).strip()
+        if not name:
+            warnings.append(
+                f"Строка {row_number}: пустое поле «{spec.name_column}», пропуск."
+            )
+            continue
+        locations = (
+            parse_locations(row.get("location_id", ""))
+            if spec.location_mode == "from_column"
+            else []
+        )
+        if not locations:
+            locations = [""]
+        entity_id = row.get(spec.id_column or "", "").strip() or str(row_number)
+        category = (
+            normalize.balance_quotes(row.get(spec.category_column, ""))
+            if spec.category_column
+            else ""
+        )
+        niche = (
+            normalize.balance_quotes(row.get(spec.niche_column, ""))
+            if spec.niche_column
+            else ""
+        )
+        row_hash = _hash(*(row.get(column, "") for column in table.headers))
+        lines = [f"{spec.name_column}: {name}"]
+        for column in table.headers:
+            if column in {"__row__", spec.name_column}:
+                continue
+            if column in spec.exclude_from_text:
+                continue
+            value = row.get(column, "")
+            if value:
+                lines.append(f"{column}: {value}")
+        for location in locations:
+            metadata = _base_metadata(
+                spec, table, source_file, revision, row_number, row_hash, ROW_CHUNK
+            )
+            metadata.update(
+                {
+                    "location_id": location,
+                    "entity_id": entity_id,
+                    "entity_name": name,
+                    "category": category,
+                    "niche": niche,
+                    "status": status,
+                }
+            )
+            chunks.append(
+                ChunkRecord(
+                    id=_chunk_id(
+                        spec.key,
+                        ROW_CHUNK,
+                        f"{location}|{entity_id}|{row_number}",
+                    ),
+                    text=_prefix(
+                        location,
+                        table.title,
+                        ID=entity_id,
+                        Формат=category,
+                    )
+                    + "\n"
+                    + "\n".join(lines),
+                    metadata=_clean_metadata(metadata),
+                )
+            )
+    return chunks, warnings
+
+
 PUBLICATION_TEXT_LIMIT = 600
 
 
@@ -894,6 +981,8 @@ def _dispatch_builders() -> dict[str, Callable[..., tuple[list[ChunkRecord], lis
         "promotions": _build_promotions,
         "price": _build_price,
         "products": _build_products,
+        "templates": _build_text_rows,
+        "examples": _build_text_rows,
         "publications": _build_publications,
         "plans": _build_plans,
     }

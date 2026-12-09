@@ -1,0 +1,369 @@
+schema_version: 1
+defaults:
+  today: "2026-12-01"
+  judge: {score: 90, reasons: []}
+  allowed_extra_codes: [score_low]
+
+cases:
+  - id: tk_price_confirmed
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Женская стрижка — 950 ₽.
+    expected:
+      decision: approve
+      issue_codes: [claims_confirmed]
+
+  - id: tk_price_invented
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Женская стрижка — 999 ₽.
+    expected:
+      decision: rejected
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: error}
+
+  - id: tk_promotion_confirmed
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Первый визит — скидка для новых гостей.
+    expected:
+      decision: approve
+      issue_codes: [claims_confirmed]
+
+  - id: tk_promotion_invented
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Скидка 20% на всё.
+    expected:
+      decision: rejected
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: error}
+
+  - id: tk_promotion_wrong_percent
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Скидка 50% на Первый визит.
+    expected:
+      decision: rejected
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: error}
+
+  - id: tk_medical_claim
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Процедура лечит.
+    expected:
+      decision: rejected
+      issue_codes: [forbidden_claim, forbidden_pattern]
+      severities: {forbidden_claim: error, forbidden_pattern: error}
+
+  - id: tk_aggressive_cta_exact
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Успей записаться.
+    expected:
+      decision: rejected
+      issue_codes: [aggressive_cta]
+      severities: {aggressive_cta: error}
+
+  - id: tk_aggressive_cta_inflected
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Успейте записаться.
+    expected:
+      decision: rejected
+      issue_codes: [aggressive_cta]
+      severities: {aggressive_cta: error}
+
+  - id: tk_foreign_location
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      text: |
+        Зимой волосы требуют бережного внимания. Мастер подберёт подходящий
+        вариант и ответит на вопросы. В салоне помогут выбрать формат визита
+        и подскажут, что подготовить заранее. Запишитесь через онлайн-запись
+        салона. Приходите в Скрипово.
+    expected:
+      decision: rejected
+      issue_codes: [foreign_location_mention]
+      severities: {foreign_location_mention: error}
+
+  - id: tk_storytelling_without_claims
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      topic: "Визит в салон"
+      title: "Визит в салон"
+      text: |
+        Иногда самый важный шаг — просто зайти и поговорить. Мы любим слушать
+        истории гостей и находить решение, которое подходит именно вам.
+        В спокойной беседе рождается идея визита, а дальше остаётся выбрать
+        удобное время. Спасибо, что делитесь своими историями и доверяете нам.
+    expected:
+      decision: approve
+      issue_codes: [no_claims]
+      severities: {no_claims: info}
+      forbid_claim_types: [address, hours]
+
+  - id: tk_ordinary_words_no_address_hours
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      topic: "Визит в салон"
+      title: "Визит в салон"
+      text: |
+        Мы работаем с душой и до последнего гостя. В наш дом приходят
+        семьями, и т.д. Каждый визит — это история, а не просто услуга.
+        Мы рядом, всегда готовы помочь и подсказать, что подойдёт именно вам.
+        Спасибо, что выбираете нас и делитесь впечатлениями каждый день.
+    expected:
+      decision: approve
+      issue_codes: [no_claims]
+      severities: {no_claims: info}
+      forbid_claim_types: [address, hours]
+
+  - id: tk_date_range_not_hours
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      topic: "Визит в салон"
+      title: "Визит в салон"
+      text: |
+        Период: 01.12–05.12. В эти дни мы подготовили спокойную программу
+        визитов. Мастер подберёт удобное время и ответит на вопросы.
+        Запишитесь через онлайн-запись салона, чтобы выбрать подходящий
+        день и не спешить с решением.
+    expected:
+      decision: approve
+      issue_codes: [no_claims]
+      severities: {no_claims: info}
+      forbid_claim_types: [hours]
+
+  - id: tk_hashtags_empty_warning
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      hashtags: ""
+    expected:
+      decision: approve
+      issue_codes: [hashtags_empty]
+      severities: {hashtags_empty: warning}
+
+  - id: tk_past_date_warning
+    base: tk
+    facts: tk
+    plan: tk
+    draft:
+      date: "2026-11-30"
+    expected:
+      decision: needs_revision
+      issue_codes: [date_in_past]
+      severities: {date_in_past: warning}
+
+  - id: tk_location_mismatch
+    base: tk
+    facts: tk
+    plan: zh
+    expected:
+      decision: rejected
+      issue_codes: [location_mismatch]
+      severities: {location_mismatch: error}
+
+  - id: zh_valid_with_claims
+    base: zh
+    facts: zh
+    plan: zh
+    expected:
+      decision: approve
+      issue_codes: [claims_confirmed]
+      severities: {claims_confirmed: info}
+
+  - id: zh_price_invented
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      text: |
+        В нашем ассортименте есть IPA Starovar по цене 999 ₽. Это разливное
+        пиво с ярким вкусом и понятным характером. Приезжайте в магазин рядом
+        с Серпуховом, за рекой: работаем с 10:00 до 20:00. Наличие уточняйте
+        перед поездкой. 18+
+    expected:
+      decision: rejected
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: error}
+
+  - id: zh_missing_18_plus
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      text: |
+        В нашем ассортименте есть IPA Starovar по цене 350 ₽. Это разливное
+        пиво с ярким вкусом и понятным характером. Приезжайте в магазин рядом
+        с Серпуховом, за рекой: работаем с 10:00 до 20:00. Наличие уточняйте
+        перед поездкой.
+    expected:
+      decision: rejected
+      issue_codes: [missing_disclaimer]
+      severities: {missing_disclaimer: error}
+
+  - id: zh_no_claims_required
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      topic: "Визит в магазин"
+      title: "Визит в магазин"
+      text: |
+        Дружелюбный магазин ждёт вас каждый день. Заходите за покупками
+        и выбирайте настроение. Мы рядом, всегда рады помочь с выбором.
+        Приходите в гости и делитесь впечатлениями. 18+. Наличие уточняйте
+        перед поездкой.
+    expected:
+      decision: rejected
+      issue_codes: [no_claims_required]
+      severities: {no_claims_required: error}
+
+  - id: zh_availability_warning
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      text: |
+        В нашем ассортименте есть IPA Starovar по цене 350 ₽. Это разливное
+        пиво с ярким вкусом и понятным характером. Приезжайте в магазин рядом
+        с Серпуховом, за рекой: работаем с 10:00 до 20:00. Наличие уточняйте
+        перед поездкой. IPA Starovar в наличии. 18+
+    expected:
+      decision: approve
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: warning}
+
+  - id: zh_foreign_location
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      text: |
+        В нашем ассортименте есть IPA Starovar по цене 350 ₽. Это разливное
+        пиво с ярким вкусом и понятным характером. Приезжайте в магазин рядом
+        с Серпуховом, за рекой: работаем с 10:00 до 20:00. Наличие уточняйте
+        перед поездкой. 18+. Приходите в Скрипово.
+    expected:
+      decision: rejected
+      issue_codes: [foreign_location_mention]
+      severities: {foreign_location_mention: error}
+
+  - id: zh_price_from_other_location
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      text: |
+        Женская стрижка — 950 ₽. Это предложение из другого бизнеса, поэтому
+        проверяем, как гейт реагирует на чужую цену. Добавим нейтральные слова,
+        чтобы текст был достаточно длинным. Заходите в гости и выбирайте
+        настроение. 18+
+    expected:
+      decision: rejected
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: error}
+
+  - id: zh_promotion_other_location
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      text: |
+        Скидка на Первый визит. Это акция другого бизнеса, поэтому проверяем
+        реакцию гейта. Добавим нейтральные слова, чтобы текст был достаточно
+        длинным. Заходите в гости и выбирайте настроение. Мы всегда рады помочь
+        с выбором и ответить на вопросы. 18+
+    expected:
+      decision: rejected
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: error}
+
+  - id: zh_hours_of_other_location
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      text: |
+        Работаем с 10:00 до 22:00. Это часы другого бизнеса, поэтому проверяем
+        реакцию гейта. Добавим нейтральные слова, чтобы текст был достаточно
+        длинным. Заходите в гости и выбирайте настроение. Мы всегда рады помочь
+        с выбором и ответить на вопросы. 18+
+    expected:
+      decision: rejected
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: error}
+
+  - id: zh_promotion_expired
+    base: zh
+    facts: zh
+    plan: zh
+    draft:
+      text: |
+        Скидка на Летнюю акцию. Это старая акция, которая уже не действует,
+        но мы проверяем реакцию гейта. Добавим нейтральные слова, чтобы текст
+        был достаточно длинным. Заходите в гости и выбирайте настроение. 18+
+    expected:
+      decision: rejected
+      issue_codes: [unconfirmed_claim]
+      severities: {unconfirmed_claim: error}

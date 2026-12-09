@@ -82,6 +82,12 @@ def _run_ingestion() -> None:
     print(f"Проиндексировано чанков: {indexed_count}")
 
 
+def _run_freshness() -> None:
+    from .cli import run_freshness
+
+    run_freshness()
+
+
 def _sync_knowledge_file():
     """Скачивает Excel-базу знаний по публичной ссылке Google."""
     from .config import DRIVE_CACHE_DIR, KNOWLEDGE_SHEET_ID
@@ -266,13 +272,14 @@ def _run_all() -> None:
         "8": ("Статистика базы знаний", _run_knowledge_stats),
         "9": ("Контент-ассистент", _run_chat),
         "10": ("Telegram-бот", _run_bot),
+        "11": ("Свежесть индекса", _run_freshness),
     }
     print("RAG-ассистент: кеш, чанкинг, ассистент, RAGAS, индексация и база знаний.")
     while True:
         print(
             "\n1. Кеш  2. Чанкинг  3. Ассистент  4. RAGAS  5. Индексация"
             "  6. Инспекция  7. Синхронизация  8. Статистика  9. Контент"
-            "  10. Бот  0. Выход"
+            "  10. Бот  11. Свежесть  0. Выход"
         )
         choice = input("Выберите режим: ").strip()
         if choice == "0":
@@ -298,6 +305,7 @@ def main() -> None:
             "assistant",
             "ragas",
             "ingest",
+            "freshness",
             "knowledge-inspect",
             "knowledge-sync",
             "knowledge-stats",
@@ -305,6 +313,9 @@ def main() -> None:
             "registry-check",
             "chat",
             "bot",
+            "generate-post",
+            "validate-post",
+            "approve-post",
             "all",
         ),
         default="all",
@@ -315,9 +326,35 @@ def main() -> None:
         default="",
         help="тема для проверки антиповторов (режим registry-check)",
     )
+    parser.add_argument("--plan-id", default="", help="plan_id для generate-post")
+    parser.add_argument(
+        "--publication-id",
+        default="",
+        help="publication_id для validate-post/approve-post",
+    )
+    parser.add_argument(
+        "--platform",
+        default="Telegram",
+        help="платформа для generate-post",
+    )
     args = parser.parse_args()
     if args.mode == "registry-check":
         _run_registry_check(args.query)
+        return
+    if args.mode == "generate-post":
+        from .cli import run_generate_post
+
+        run_generate_post(args.plan_id or None, args.platform)
+        return
+    if args.mode in {"validate-post", "approve-post"}:
+        if not args.publication_id:
+            parser.error("Укажите --publication-id.")
+        from .cli import run_approve_post, run_validate_post
+
+        if args.mode == "validate-post":
+            run_validate_post(args.publication_id)
+        else:
+            run_approve_post(args.publication_id)
         return
     actions: dict[str, Callable[[], None]] = {
         "cache": _run_cache,
@@ -325,6 +362,7 @@ def main() -> None:
         "assistant": _run_assistant,
         "ragas": _run_ragas,
         "ingest": _run_ingestion,
+        "freshness": _run_freshness,
         "knowledge-inspect": _run_knowledge_inspect,
         "knowledge-sync": _run_knowledge_sync,
         "knowledge-stats": _run_knowledge_stats,

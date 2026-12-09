@@ -303,3 +303,134 @@ python -m unittest discover -s tests -p "test_golden_answers.py"
 python scripts/demo_queries.py
 ```
 
+## Content Quality Gate
+
+Перед записью поста в лист 11 `approve_post()` прогоняет драфт через
+Content Quality Gate и **доказывает**, почему пост можно публиковать.
+
+### Слои проверки
+
+1. **Структура** — обязательные поля, длина текста, CTA, хештеги, платформа,
+   формат, дата не в прошлом.
+2. **Факты** — извлечение цен, акций, услуг, товаров, адреса, часов, наличия
+   и сверка с `Facts`. Неподтверждённое утверждение получает severity из
+   `claim_severity`/`fact_severities`.
+3. **Локация** — `location_id` совпадает с планом, профиль и название локации
+   есть в facts, чужие локации в тексте запрещены.
+4. **Политики** — `forbidden_claims`, `forbidden_phrases`, `forbidden_regex`,
+   обязательные дисклеймеры (для drinks — `18+`).
+5. **Бренд-войс** — канцелярит, агрессивные CTA, лимиты тона.
+6. **LLM-as-judge** — `evaluate_post_quality()` возвращает score 0–100 и
+   reasons; judge совещательный и не может принять решение вместо правил.
+
+### Политики
+
+Правила лежат в `policies/` и описаны в `policies/README.md`:
+
+- `quality_gate.yaml` — общие правила, `require_claims`, severity, scoring, judge;
+- `beauty.yaml` — салон красоты (TK);
+- `drinks.yaml` — разливные напитки (ZH_L, ZH_S).
+
+### Решения и артефакты
+
+- `rejected` — только при rule-error; в Excel ничего не пишется;
+- `needs_revision` — в Excel ничего не пишется, возвращаются замечания;
+- `approve` — запись в лист 11 со статусом `approved`, `published_at` пустой.
+
+Полный отчёт сохраняется в `output/validation_reports/<publication_id>.json`,
+краткая сводка (`CQG: approve · score … · policy beauty@…`) — в `notes`
+листа 11. `policy_version` и `content_hash` обеспечивают аудит.
+
+### Миграция существующих драфтов
+
+```python
+from rag_assistant.content.quality_migration import migrate_post_drafts
+
+payload = migrate_post_drafts()   # dry-run: только чтение Excel + JSON-отчёт
+```
+
+Результат — `output/migration_report.json`: какие драфты проходят, какие
+требуют правки, какие помечены `legacy_skip` (валидация не выполнялась,
+`score = null`). Excel не изменяется.
+
+### Human-in-the-loop
+
+Финальное решение всегда за человеком: `approve_post()` — осознанное действие
+после просмотра отчёта. Бот и контент-ассистент ничего не публикуют; LLM-judge
+не является единственным источником решения. Регламент — `OPERATIONS.md`.
+
+### Сохранение плана в Google Sheets
+
+Бот сохраняет подтверждённый план в лист `12_Контент-планы` через Google Sheets
+API, а `approve_plan`/`approve_post` используют `SheetsWriter`, не openpyxl.
+
+Требуемые переменные `.env`:
+
+```dotenv
+GOOGLE_SERVICE_ACCOUNT_JSON=      # путь к JSON сервисного аккаунта
+GOOGLE_SPREADSHEET_ID=            # ID таблицы (не коммитить ключ)
+GOOGLE_SHEET_PLANS=12_Контент-планы
+GOOGLE_SHEET_PUBLICATIONS=11_Реестр публикаций
+```
+
+- scope: `https://www.googleapis.com/auth/spreadsheets`;
+- источник правды — Google Sheets; `data/raw/google` не используется для записи;
+- после записи выполняется контрольное чтение; дубли по `plan_id` пропускаются;
+- при конфликте `(location_id, date)` с другим `plan_id` бот предлагает
+  заменить, пропустить конфликтные даты или отменить;
+- `status` нового плана — `draft`; свободные окошки пишутся в `free_slots`
+  строки того же дня (ровно 7 строк за неделю).
+
+Ручная проверка на копии таблицы:
+
+```powershell
+python scripts\sheets_smoke_test.py --read-only
+python scripts\sheets_smoke_test.py --write --cleanup
+```
+
+Скрипт отказывается писать, если `GOOGLE_SPREADSHEET_ID == KNOWLEDGE_SHEET_ID`,
+и никогда не печатает содержимое JSON-ключа.
+
+### Генерация поста из контент-плана
+
+Жизненный цикл:
+
+```text
+plan.status=draft
+  → generate-post (PostDraft в output/post_drafts/, Sheets не пишется)
+  → validate-post (Content Quality Gate, отчёт в output/validation_reports/)
+  → approve-post (лист 11 status=approved, лист 12 publication_id/status)
+  → publish (published_at заполняется вручную)
+```
+
+Команды:
+
+```powershell
+python -m rag_assistant generate-post --plan-id <plan_id> --platform Telegram
+python -m rag_assistant generate-post        # интерактивный выбор draft-строк
+python -m rag_assistant validate-post --publication-id <pub_id>
+python -m rag_assistant approve-post --publication-id <pub_id>
+```
+
+- `generate-post` использует только подтверждённые facts: активные услуги, товары
+  локации, действующие на дату поста акции, CTA и хештеги; телефон — в формате
+  профиля; `visual_description` — только описание визуала, без генерации картинки.
+- Для `ZH_L`/`ZH_S` дисклеймер `18+` добавляется автоматически, если LLM его не указала.
+- Все цены — в рублях в формате `700 ₽`; «руб.»/«рублей» нормализуются, цены не
+  пересчитываются и не округляются.
+- CTA — один, только из листа 05 (или `booking_url`); «ссылка в профиле» и
+  «делитесь в комментариях» удаляются.
+- Хештеги — 3–4, только разрешённые по платформе/гео; адресные теги удаляются.
+- `visual_description` — один конкретный кадр, не серия и не «примеры работ».
+- 06/08 читаются напрямую через Sheets API (read-only), без Chroma; если пусты —
+  нейтральный fallback и warning.
+- `validate-post` печатает `decision`, `score`, issues и сохраняет полный отчёт.
+- `approve-post` пишет листы 11/12 **только** при `decision=approve`; иначе
+  показывает замечания и ничего не меняет.
+- Повторный `generate-post` создаёт новый черновик с новым `publication_id`;
+  старые файлы не удаляются.
+
+В боте режим «Черновик поста» показывает draft-строки листа 12; после генерации
+доступны «Утвердить» (только allowlist и только при `approve`),
+«Перегенерировать», «Отмена».
+

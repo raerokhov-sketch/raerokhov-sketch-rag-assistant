@@ -1,0 +1,887 @@
+"""Content Quality Gate: слои проверки, решение и отчёт."""
+
+import re
+from datetime import date, datetime, timezone
+from difflib import SequenceMatcher
+from pathlib import Path
+
+from ..knowledge.locations import parse_locations
+from .claims import collect_fact_references, extract_claims
+from .drafts import PostDraft
+from .facts import Facts, collect_facts
+from .policies import (
+    DEFAULT_POLICY_DIR,
+    load_content_policy,
+    load_platform_rule,
+    niche_for_location,
+)
+from .quality_judge import ChatCallable, evaluate_post_quality
+from .quality_models import (
+    ClaimCheck,
+    ContentPolicy,
+    JudgeResult,
+    PlatformRule,
+    PolicyError,
+    ValidationIssue,
+    ValidationReport,
+)
+
+_HASHTAG = re.compile(r"#[^\s#]+")
+_EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_CAPS_WORD = re.compile(r"\b[А-ЯЁA-Z]{4,}\b")
+_DEDICATED_FIELDS = frozenset(
+    {"title", "text", "cta", "hashtags", "date", "platform", "format"}
+)
+
+
+def _normalize(text: object) -> str:
+    value = str(text or "").lower().replace("ё", "е").replace("\u00a0", " ")
+    value = value.replace("«", " ").replace("»", " ").replace('"', " ")
+    return " ".join(value.split())
+
+
+def _severity(mapping: dict[str, str], code: str, default: str = "warning") -> str:
+    return mapping.get(code, default)
+
+
+def _issue(
+    mapping: dict[str, str],
+    layer: str,
+    code: str,
+    message: str,
+    evidence: str | None = None,
+    *,
+    default: str = "warning",
+) -> ValidationIssue:
+    return ValidationIssue(
+        layer=layer,
+        severity=_severity(mapping, code, default),
+        code=code,
+        message=message,
+        evidence=evidence,
+    )
+
+
+def _parse_date(value: str) -> date | None:
+    try:
+        return date.fromisoformat(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _hashtags(draft: PostDraft) -> list[str]:
+    tags = [
+        tag.lower() for tag in _HASHTAG.findall(f"{draft.hashtags}\n{draft.text}")
+    ]
+    return list(dict.fromkeys(tags))
+
+
+def check_structure(
+    draft: PostDraft,
+    rule: PlatformRule,
+    policy: ContentPolicy,
+    today: date,
+) -> list[ValidationIssue]:
+    """Структурные требования: поля, длина, CTA, хештеги, платформа, дата."""
+    severities = policy.structural_severities
+    issues: list[ValidationIssue] = []
+
+    for field_name in policy.required_fields:
+        if field_name in _DEDICATED_FIELDS:
+            continue
+        value = getattr(draft, field_name, "")
+        if not str(value or "").strip():
+            issues.append(
+                _issue(
+                    severities,
+                    "structural",
+                    "required_field_missing",
+                    f"Не заполнено обязательное поле «{field_name}»",
+                    evidence=field_name,
+                    default="error",
+                )
+            )
+
+    text_length = len((draft.text or "").strip())
+    if text_length < rule.min_chars:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "text_too_short",
+                f"Текст короче минимума: {text_length} из {rule.min_chars} символов",
+                evidence=str(text_length),
+                default="error",
+            )
+        )
+    if text_length > rule.max_chars:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "text_too_long",
+                f"Текст длиннее максимума: {text_length} из {rule.max_chars} символов",
+                evidence=str(text_length),
+                default="error",
+            )
+        )
+
+    if rule.require_cta and not (draft.cta or "").strip():
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "cta_missing",
+                "Не заполнен CTA",
+                default="error",
+            )
+        )
+
+    tags = _hashtags(draft)
+    if not tags:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "hashtags_empty",
+                "В посте нет хештегов",
+                default="warning",
+            )
+        )
+    elif len(tags) < rule.min_hashtags:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "hashtags_too_few",
+                f"Хештегов {len(tags)}, нужно не меньше {rule.min_hashtags}",
+                evidence=str(len(tags)),
+                default="warning",
+            )
+        )
+    elif len(tags) > rule.max_hashtags:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "hashtags_too_many",
+                f"Хештегов {len(tags)}, допустимо не больше {rule.max_hashtags}",
+                evidence=str(len(tags)),
+                default="warning",
+            )
+        )
+
+    platform = " ".join((draft.platform or "").split()).lower()
+    if platform not in policy.platforms:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "platform_unknown",
+                f"Платформа «{draft.platform}» не описана в политике",
+                evidence=draft.platform,
+                default="error",
+            )
+        )
+    if rule.allowed_formats and draft.format not in rule.allowed_formats:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "format_not_allowed",
+                f"Формат «{draft.format}» не разрешён для {rule.name}",
+                evidence=draft.format,
+                default="warning",
+            )
+        )
+
+    post_date = _parse_date(draft.date)
+    if post_date is None:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "date_invalid",
+                f"Дата поста не распознана: {draft.date!r}",
+                evidence=draft.date,
+                default="error",
+            )
+        )
+    elif post_date < today:
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "date_in_past",
+                f"Дата поста {draft.date} в прошлом",
+                evidence=draft.date,
+                default="warning",
+            )
+        )
+
+    if rule.require_title and not (draft.title or "").strip():
+        issues.append(
+            _issue(
+                severities,
+                "structural",
+                "title_missing",
+                "Не заполнен заголовок",
+                default="error",
+            )
+        )
+
+    normalized_text = _normalize(f"{draft.title}\n{draft.text}")
+    for placeholder in policy.unresolved_placeholders:
+        if _normalize(placeholder) in normalized_text:
+            issues.append(
+                _issue(
+                    severities,
+                    "structural",
+                    "unresolved_placeholder",
+                    f"В тексте осталась заглушка «{placeholder}»",
+                    evidence=placeholder,
+                    default="error",
+                )
+            )
+            break
+    return issues
+
+
+def _similarity(first: str, second: str) -> float:
+    return SequenceMatcher(None, _normalize(first), _normalize(second)).ratio()
+
+
+def check_duplicate_recent(
+    draft: PostDraft,
+    recent_publications: list[dict[str, str]] | None,
+    policy: ContentPolicy,
+) -> list[ValidationIssue]:
+    """Ищет близкие повторы темы/заголовка/CTA среди недавних публикаций."""
+    if not recent_publications:
+        return []
+    threshold = policy.decision.duplicate_threshold
+    issues: list[ValidationIssue] = []
+    for publication in recent_publications:
+        if str(publication.get("location_id", "")).strip() != str(
+            draft.location_id
+        ).strip():
+            continue
+        if (
+            draft.publication_id
+            and publication.get("publication_id") == draft.publication_id
+        ):
+            continue
+        for field_name, label in (
+            ("topic", "тема"),
+            ("title", "заголовок"),
+            ("cta", "CTA"),
+        ):
+            current = str(getattr(draft, field_name, "") or "")
+            previous = str(publication.get(field_name, "") or "")
+            if not current.strip() or not previous.strip():
+                continue
+            score = _similarity(current, previous)
+            if score < threshold:
+                continue
+            issues.append(
+                ValidationIssue(
+                    layer="duplicate",
+                    severity=_severity(
+                        policy.fact_severities,
+                        "duplicate_recent",
+                        "warning",
+                    ),
+                    code="duplicate_recent",
+                    message=(
+                        f"Похожая публикация уже есть: {label} "
+                        f"«{previous}» (сходство {score:.2f})"
+                    ),
+                    evidence=(
+                        f"{publication.get('date', '')} · "
+                        f"{publication.get('title') or publication.get('topic', '')}"
+                    ),
+                )
+            )
+            break
+    return issues
+
+
+def check_facts(
+    claims: list[ClaimCheck],
+    facts: Facts,
+    policy: ContentPolicy,
+) -> list[ValidationIssue]:
+    """Проверяет утверждения только по правилам из policy, без глобальных констант."""
+    issues: list[ValidationIssue] = []
+    if not claims:
+        required = policy.require_claims
+        code = "no_claims_required" if required else "no_claims"
+        severity = _severity(
+            policy.fact_severities,
+            code,
+            "error" if required else "info",
+        )
+        if required:
+            message = (
+                "В посте нет проверяемых утверждений, "
+                "а политика требует фактчекинг."
+            )
+        else:
+            message = (
+                "Фактчекинг не применялся: в тексте нет проверяемых утверждений."
+            )
+        issues.append(ValidationIssue("factual", severity, code, message))
+        return issues
+
+    unconfirmed = [claim for claim in claims if not claim.confirmed]
+    for claim in unconfirmed:
+        severity = policy.claim_severity.get(
+            claim.claim_type,
+            _severity(policy.fact_severities, "unconfirmed_claim", "error"),
+        )
+        issues.append(
+            ValidationIssue(
+                layer="factual",
+                severity=severity,
+                code="unconfirmed_claim",
+                message=(
+                    f"Неподтверждённое утверждение ({claim.claim_type}): "
+                    f"«{claim.value}»"
+                ),
+                evidence=claim.source_text,
+            )
+        )
+
+    if (
+        policy.max_claims_without_source > 0
+        and len(unconfirmed) > policy.max_claims_without_source
+    ):
+        issues.append(
+            _issue(
+                policy.fact_severities,
+                "factual",
+                "too_many_unconfirmed_claims",
+                (
+                    f"Неподтверждённых утверждений {len(unconfirmed)} "
+                    f"при допустимом лимите {policy.max_claims_without_source}"
+                ),
+                evidence=", ".join(claim.claim_type for claim in unconfirmed),
+                default="error",
+            )
+        )
+    if not unconfirmed:
+        issues.append(
+            ValidationIssue(
+                layer="factual",
+                severity=_severity(policy.fact_severities, "claims_confirmed", "info"),
+                code="claims_confirmed",
+                message=f"Все утверждения подтверждены ({len(claims)}).",
+            )
+        )
+    return issues
+
+
+def check_location(
+    draft: PostDraft,
+    plan_row: dict[str, str] | None,
+    facts: Facts,
+    policy: ContentPolicy,
+) -> list[ValidationIssue]:
+    """Сверяет локацию драфта, плана, facts и упоминания в тексте."""
+    severities = policy.fact_severities
+    issues: list[ValidationIssue] = []
+    planned = str((plan_row or {}).get("location_id", "")).strip()
+    draft_location = str(draft.location_id or "").strip()
+    planned_ids = parse_locations(planned) if planned else []
+    draft_ids = parse_locations(draft_location) if draft_location else []
+
+    if draft.plan_id and plan_row is None:
+        issues.append(
+            _issue(
+                severities,
+                "location",
+                "plan_row_missing",
+                f"Строка плана {draft.plan_id} не найдена в листе 12",
+                evidence=draft.plan_id,
+                default="error",
+            )
+        )
+    if not policy.allow_multi_location and (
+        len(planned_ids) > 1 or len(draft_ids) > 1
+    ):
+        issues.append(
+            _issue(
+                severities,
+                "location",
+                "multi_location_unsupported",
+                "Пост должен относиться ровно к одной локации",
+                evidence=draft_location or planned,
+                default="error",
+            )
+        )
+    if planned_ids and draft_ids and planned_ids[0] != draft_ids[0]:
+        issues.append(
+            _issue(
+                severities,
+                "location",
+                "location_mismatch",
+                (
+                    f"Локация драфта «{draft_location}» не совпадает "
+                    f"с локацией плана «{planned}»"
+                ),
+                evidence=f"{draft_location} != {planned}",
+                default="error",
+            )
+        )
+
+    profile = facts.profile or {}
+    facts_location = str(profile.get("location_id", "")).strip()
+    if not profile or not facts_location:
+        issues.append(
+            _issue(
+                severities,
+                "location",
+                "location_facts_missing",
+                "В facts нет подтверждённого профиля локации",
+                evidence=draft_location,
+                default="error",
+            )
+        )
+    elif draft_ids and facts_location != draft_ids[0]:
+        issues.append(
+            _issue(
+                severities,
+                "location",
+                "location_facts_missing",
+                (
+                    f"Facts содержат локацию «{facts_location}», "
+                    f"а драфт — «{draft_location}»"
+                ),
+                evidence=facts_location,
+                default="error",
+            )
+        )
+    if profile and not str(profile.get("entity_name", "")).strip():
+        issues.append(
+            _issue(
+                severities,
+                "location",
+                "location_name_missing",
+                "В facts нет названия локации",
+                default="error",
+            )
+        )
+
+    text = _normalize(f"{draft.title}\n{draft.text}\n{draft.cta}")
+    allowed_aliases = [
+        _normalize(alias)
+        for code in draft_ids
+        for alias in policy.location_names.get(code, ())
+    ]
+    for code, aliases in policy.location_names.items():
+        if code in draft_ids:
+            continue
+        for alias in aliases:
+            alias_norm = _normalize(alias)
+            if len(alias_norm) < 4 or alias_norm not in text:
+                continue
+            if any(alias_norm in allowed for allowed in allowed_aliases):
+                continue
+            issues.append(
+                _issue(
+                    severities,
+                    "location",
+                    "foreign_location_mention",
+                    f"В тексте упомянута другая локация: «{alias}»",
+                    evidence=alias,
+                    default="error",
+                )
+            )
+            break
+    return issues
+
+
+def check_policy_text(
+    draft: PostDraft,
+    policy: ContentPolicy,
+) -> list[ValidationIssue]:
+    """Проверяет запрещённые формулировки и обязательные дисклеймеры."""
+    severities = policy.fact_severities
+    issues: list[ValidationIssue] = []
+    text = "\n".join(
+        [draft.title or "", draft.text or "", draft.cta or "", draft.hashtags or ""]
+    )
+    normalized = _normalize(text)
+
+    for claim in policy.forbidden_claims:
+        claim_norm = _normalize(claim)
+        if claim_norm and claim_norm in normalized:
+            issues.append(
+                _issue(
+                    severities,
+                    "policy",
+                    "forbidden_claim",
+                    f"Запрещённое утверждение: «{claim}»",
+                    evidence=claim,
+                    default="error",
+                )
+            )
+    for phrase in policy.forbidden_phrases:
+        phrase_norm = _normalize(phrase)
+        if phrase_norm and phrase_norm in normalized:
+            issues.append(
+                _issue(
+                    severities,
+                    "policy",
+                    "forbidden_phrase",
+                    f"Запрещённая формулировка: «{phrase}»",
+                    evidence=phrase,
+                    default="error",
+                )
+            )
+    for pattern in policy.forbidden_regex:
+        try:
+            match = re.search(pattern, text, re.IGNORECASE)
+        except re.error as exc:
+            raise PolicyError(
+                f"Некорректный forbidden_regex «{pattern}»: {exc}"
+            ) from exc
+        if match:
+            issues.append(
+                _issue(
+                    severities,
+                    "policy",
+                    "forbidden_pattern",
+                    f"Текст совпал с запрещённым шаблоном «{pattern}»",
+                    evidence=match.group(0),
+                    default="error",
+                )
+            )
+    for disclaimer in policy.required_disclaimers:
+        if _normalize(disclaimer) not in normalized:
+            issues.append(
+                _issue(
+                    severities,
+                    "policy",
+                    "missing_disclaimer",
+                    f"Не найден обязательный дисклеймер «{disclaimer}»",
+                    evidence=disclaimer,
+                    default="error",
+                )
+            )
+    age_marker = _normalize(policy.age_marker)
+    required_norm = {_normalize(item) for item in policy.required_disclaimers}
+    if (
+        policy.alcohol_requires_age_marker
+        and age_marker
+        and age_marker not in required_norm
+        and age_marker not in normalized
+    ):
+        issues.append(
+            _issue(
+                severities,
+                "policy",
+                "missing_age_marker",
+                f"Для напитков обязательна пометка {policy.age_marker}",
+                evidence=policy.age_marker,
+                default="error",
+            )
+        )
+    return issues
+
+
+def check_brand_voice(
+    draft: PostDraft,
+    policy: ContentPolicy,
+    judge: JudgeResult | None,
+) -> list[ValidationIssue]:
+    """Проверяет тон, канцелярит, агрессивные CTA и сигналы judge."""
+    severities = policy.fact_severities
+    issues: list[ValidationIssue] = []
+    normalized = _normalize(f"{draft.title}\n{draft.text}\n{draft.cta}")
+
+    for word in policy.bureaucratic_words:
+        if _normalize(word) and _normalize(word) in normalized:
+            issues.append(
+                _issue(
+                    severities,
+                    "brand",
+                    "bureaucratic_word",
+                    f"Канцелярит: «{word}»",
+                    evidence=word,
+                    default="warning",
+                )
+            )
+    for marker in policy.aggressive_cta:
+        if _normalize(marker) and _normalize(marker) in normalized:
+            issues.append(
+                _issue(
+                    severities,
+                    "brand",
+                    "aggressive_cta",
+                    f"Агрессивный CTA: «{marker}»",
+                    evidence=marker,
+                    default="error",
+                )
+            )
+
+    rule = load_platform_rule(policy, draft.platform)
+    text = draft.text or ""
+    exclamations = text.count("!")
+    emojis = len(_EMOJI.findall(text))
+    caps_words = _CAPS_WORD.findall(text)
+    details: list[str] = []
+    if exclamations > rule.max_exclamations:
+        details.append(f"«!» — {exclamations} при лимите {rule.max_exclamations}")
+    if emojis > rule.max_emoji:
+        details.append(f"эмодзи — {emojis} при лимите {rule.max_emoji}")
+    if len(caps_words) > rule.max_caps_words:
+        details.append(
+            f"КАПС-слов — {len(caps_words)} при лимите {rule.max_caps_words}"
+        )
+    if details:
+        issues.append(
+            _issue(
+                policy.structural_severities,
+                "brand",
+                "tone_excess",
+                "Нарушены лимиты тона: " + "; ".join(details),
+                evidence="; ".join(details),
+                default="warning",
+            )
+        )
+
+    if judge is not None:
+        if judge.failed:
+            issues.append(
+                ValidationIssue(
+                    layer="judge",
+                    severity=policy.judge.failed_severity,
+                    code="judge_failed",
+                    message="LLM-judge недоступен, использован fallback score",
+                    evidence="; ".join(judge.reasons),
+                )
+            )
+        else:
+            if judge.score < policy.judge.min_score:
+                issues.append(
+                    ValidationIssue(
+                        layer="judge",
+                        severity=policy.judge.low_score_severity,
+                        code="judge_low_score",
+                        message=(
+                            f"Judge оценил пост в {judge.score:.0f} "
+                            f"при минимуме {policy.judge.min_score:.0f}"
+                        ),
+                        evidence="; ".join(judge.reasons),
+                    )
+                )
+            if judge.reasons:
+                issues.append(
+                    ValidationIssue(
+                        layer="judge",
+                        severity=policy.judge.brand_voice_severity,
+                        code="judge_brand_voice",
+                        message="Замечания judge по бренд-войсу",
+                        evidence="; ".join(judge.reasons),
+                    )
+                )
+    return issues
+
+
+def compute_decision(
+    issues: list[ValidationIssue],
+    judge: JudgeResult | None,
+    policy: ContentPolicy,
+) -> tuple[str, float]:
+    """Считает score и решение; judge может только понизить решение."""
+    penalties = policy.scoring.penalties
+    rule_issues = [
+        issue
+        for issue in issues
+        if issue.layer != "judge" and issue.code != "score_low"
+    ]
+    rule_errors = [
+        issue
+        for issue in rule_issues
+        if issue.severity == policy.decision.reject_on
+    ]
+    rule_score = policy.scoring.base - sum(
+        penalties.get(issue.severity, 0.0) for issue in rule_issues
+    )
+    rule_score = max(0.0, min(100.0, rule_score))
+    thresholds = policy.scoring.thresholds
+    approve_threshold = thresholds.get("approve", 85.0)
+
+    if rule_errors:
+        base_decision = "rejected"
+    elif any(
+        issue.code in set(policy.decision.needs_revision_on)
+        for issue in rule_issues
+    ):
+        base_decision = "needs_revision"
+    elif rule_score >= approve_threshold:
+        base_decision = "approve"
+    else:
+        base_decision = "needs_revision"
+
+    final_score = rule_score
+    if judge is not None and not judge.failed:
+        weight = max(0.0, min(1.0, policy.scoring.judge_weight))
+        final_score = (
+            rule_score * (1 - weight)
+            + max(0.0, min(100.0, judge.score)) * weight
+        )
+
+    if rule_errors:
+        decision = "rejected"
+    elif base_decision == "needs_revision":
+        decision = "needs_revision"
+    elif final_score >= approve_threshold:
+        decision = "approve"
+    else:
+        decision = "needs_revision"
+    return decision, round(final_score, 1)
+
+
+def _facts_context(facts: Facts) -> str:
+    references = collect_fact_references(facts)
+    context = facts.context()
+    if references:
+        context = f"{context}\n\nСсылки на факты: " + "; ".join(references)
+    return context[:8000]
+
+
+def format_validation_summary(
+    report: ValidationReport,
+    *,
+    max_chars: int = 400,
+) -> str:
+    """Краткая сводка для notes листа 11."""
+    errors = len(report.errors())
+    warnings = len(report.warnings())
+    confirmed = sum(1 for claim in report.claim_checks if claim.confirmed)
+    total_claims = len(report.claim_checks)
+    claims_text = (
+        f"claims {confirmed}/{total_claims}"
+        if total_claims
+        else "claims: not applicable (фактчекинг не применялся)"
+    )
+    if report.judge is None:
+        judge_text = "judge n/a"
+    elif report.judge.failed:
+        judge_text = "judge failed"
+    else:
+        judge_text = f"judge {report.judge.score:.0f}"
+    review_text = " · review required" if report.human_review_required else ""
+    summary = (
+        f"CQG: {report.decision} · score {report.score:.1f} · "
+        f"policy {report.niche}@{report.policy_version} · "
+        f"errors {errors} / warnings {warnings} · {claims_text} · "
+        f"facts {len(report.facts_used)} · {judge_text}{review_text}"
+    )
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 1].rstrip() + "…"
+    return summary
+
+
+def compose_notes(
+    existing: str,
+    summary: str,
+    *,
+    max_chars: int = 500,
+) -> str:
+    """Добавляет сводку гейта к существующим notes, не превышая лимит."""
+    parts = [part.strip() for part in (existing, summary) if part and part.strip()]
+    notes = "\n".join(parts)
+    if len(notes) > max_chars:
+        notes = notes[: max_chars - 1].rstrip() + "…"
+    return notes
+
+
+def validate_post_draft(
+    draft: PostDraft,
+    *,
+    plan_row: dict[str, str] | None = None,
+    facts: Facts | None = None,
+    collection=None,
+    policy: ContentPolicy | None = None,
+    judge: ChatCallable | None = None,
+    today: date | None = None,
+    policy_dir: Path | None = None,
+    with_judge: bool = True,
+    recent_publications: list[dict[str, str]] | None = None,
+) -> ValidationReport:
+    """Прогоняет пост через все слои и возвращает отчёт с доказательствами."""
+    validation_today = today or date.today()
+    resolved_policy_dir = (
+        Path(policy_dir) if policy_dir is not None else DEFAULT_POLICY_DIR
+    )
+    draft_ids = parse_locations(draft.location_id)
+    primary_location = draft_ids[0] if draft_ids else str(draft.location_id or "").strip()
+
+    if policy is None:
+        niche = niche_for_location(primary_location, policy_dir=resolved_policy_dir)
+        policy = load_content_policy(niche, policy_dir=resolved_policy_dir)
+    if facts is None:
+        facts = collect_facts(
+            primary_location, platform=draft.platform, collection=collection
+        )
+
+    rule = load_platform_rule(policy, draft.platform)
+    issues: list[ValidationIssue] = []
+    issues.extend(check_structure(draft, rule, policy, validation_today))
+
+    claims = extract_claims(
+        f"{draft.title}\n{draft.text}\n{draft.cta}",
+        facts,
+        policy,
+    )
+    issues.extend(check_facts(claims, facts, policy))
+    issues.extend(check_location(draft, plan_row, facts, policy))
+    issues.extend(check_policy_text(draft, policy))
+    issues.extend(
+        check_duplicate_recent(draft, recent_publications, policy)
+    )
+
+    judge_result: JudgeResult | None = None
+    if with_judge and policy.judge.enabled:
+        judge_result = evaluate_post_quality(
+            draft,
+            policy,
+            facts_context=_facts_context(facts),
+            chat=judge,
+        )
+    issues.extend(check_brand_voice(draft, policy, judge_result))
+
+    decision, score = compute_decision(issues, judge_result, policy)
+    needs_revision_threshold = policy.scoring.thresholds.get("needs_revision", 60.0)
+    if score < needs_revision_threshold:
+        # score_low добавляется после решения: это маркер для человека,
+        # он не участвует в Σ penalties и не меняет decision.
+        issues.append(
+            ValidationIssue(
+                layer="scoring",
+                severity="warning",
+                code="score_low",
+                message=(
+                    f"Итоговый score {score:.1f} ниже порога "
+                    f"{needs_revision_threshold:.1f}"
+                ),
+            )
+        )
+
+    return ValidationReport(
+        is_valid=decision == "approve",
+        decision=decision,
+        score=score,
+        issues=issues,
+        checked_at=datetime.now(timezone.utc).replace(microsecond=0),
+        facts_used=collect_fact_references(facts, draft.platform),
+        policy_version=policy.version,
+        niche=policy.niche,
+        claim_checks=claims,
+        judge=judge_result,
+        draft_publication_id=draft.publication_id,
+        human_review_required=policy.decision.human_review_always,
+    )

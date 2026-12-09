@@ -1,0 +1,228 @@
+"""CLI-команды обслуживания индекса документов."""
+
+import logging
+
+from .ingestion import get_index_freshness
+
+REINGEST_HINT = "Запустите: python -m rag_assistant ingest"
+TELEMETRY_LOGGER = "chromadb.telemetry.product.posthog"
+
+
+def format_freshness_report(report: dict[str, object]) -> str:
+    """Форматирует отчёт о свежести индекса для консоли."""
+    lines = [
+        f"Индекс актуален: {'да' if report['is_fresh'] else 'нет'}",
+        f"Проиндексировано чанков: {report['indexed_chunks']}",
+        f"Ожидается чанков: {report['expected_chunks']}",
+        f"Файлов в индексе: {report['total_files']}",
+        f"Актуальных файлов: {report['fresh_files']}",
+        f"Устаревших файлов: {report['stale_files']}",
+        f"Отсутствующих в индексе файлов: {report['missing_files']}",
+    ]
+
+    stale_sources = list(report["stale_sources"])
+    missing_sources = list(report["missing_sources"])
+    if stale_sources:
+        lines.append("Устаревшие файлы:")
+        lines.extend(f"  - {source}" for source in stale_sources)
+    if missing_sources:
+        lines.append("Отсутствующие в индексе файлы:")
+        lines.extend(f"  - {source}" for source in missing_sources)
+    if stale_sources or missing_sources:
+        lines.append(REINGEST_HINT)
+    return "\n".join(lines)
+
+
+def build_sheets_writer():
+    """Собирает production SheetsWriter из .env."""
+    from .config import (
+        GOOGLE_SERVICE_ACCOUNT_JSON,
+        GOOGLE_SHEET_PLANS,
+        GOOGLE_SHEET_PUBLICATIONS,
+        GOOGLE_SHEETS_RETRIES,
+        GOOGLE_SHEETS_TIMEOUT,
+        GOOGLE_SPREADSHEET_ID,
+    )
+    from .sheets.client import GoogleSheetsClient
+    from .sheets.writer import SheetsWriter
+
+    client = GoogleSheetsClient(
+        service_account_json=GOOGLE_SERVICE_ACCOUNT_JSON,
+        spreadsheet_id=GOOGLE_SPREADSHEET_ID,
+        retries=GOOGLE_SHEETS_RETRIES,
+        timeout=GOOGLE_SHEETS_TIMEOUT,
+    )
+    return SheetsWriter(
+        client,
+        plans_sheet=GOOGLE_SHEET_PLANS,
+        publications_sheet=GOOGLE_SHEET_PUBLICATIONS,
+    )
+
+
+def _print_issues(report) -> None:
+    for issue in report.issues:
+        print(
+            f"  [{issue.severity}] {issue.code}: {issue.message}"
+            + (f" ({issue.evidence})" if issue.evidence else "")
+        )
+
+
+def _recent_publications(writer, location_id: str):
+    try:
+        from .content.post_generator import load_recent_publications
+
+        return load_recent_publications(writer, location_id, days=30)
+    except Exception:
+        return []
+
+
+def _draft_path(publication_id: str):
+    from .content.drafts import POST_DRAFTS_DIR
+
+    return POST_DRAFTS_DIR / f"{publication_id}.json"
+
+
+def run_generate_post(
+    plan_id: str | None = None,
+    platform: str = "Telegram",
+):
+    """Генерирует черновик по плану; Sheets не пишет."""
+    from .content.drafts import save_post_draft  # noqa: F401
+    from .content.post_generator import PostGenerationError, generate_post
+
+    writer = build_sheets_writer()
+    if plan_id:
+        plan_row = writer.find_plan_row(plan_id)
+        if plan_row is None:
+            print(f"План {plan_id} не найден в листе 12.")
+            return None
+    else:
+        rows = [
+            row
+            for row in writer.read_plans()
+            if str(row.get("status", "")).strip().lower() == "draft"
+        ]
+        if not rows:
+            print("Нет draft-строк в листе 12.")
+            return None
+        for index, row in enumerate(rows, start=1):
+            print(
+                f"{index}. {row.get('date', '')} · {row.get('format', '')} · "
+                f"{row.get('topic', '')}"
+            )
+        choice = input("Выберите план: ").strip()
+        if not choice.isdigit() or not 1 <= int(choice) <= len(rows):
+            print("Некорректный выбор.")
+            return None
+        plan_row = rows[int(choice) - 1]
+
+    try:
+        from .content.post_style import load_post_style
+
+        client = getattr(writer, "client", None)
+        style = (
+            load_post_style(
+                client,
+                location_id=str(plan_row.get("location_id", "")),
+                allowed_cta=(),
+            )
+            if client is not None
+            else None
+        )
+        draft = generate_post(
+            plan_row,
+            platform=platform,
+            style_examples=style.text if style else "",
+            style_warnings=style.warnings if style else (),
+            recent_publications=_recent_publications(
+                writer, str(plan_row.get("location_id", ""))
+            ),
+        )
+    except PostGenerationError as exc:
+        print(f"Не удалось сгенерировать пост: {exc}")
+        return None
+    path = _draft_path(draft.publication_id)
+    print(f"Черновик: {path}")
+    print(f"publication_id: {draft.publication_id}")
+    print(f"Заголовок: {draft.title}")
+    print(draft.text)
+    print(f"CTA: {draft.cta}")
+    print(f"Хештеги: {draft.hashtags}")
+    print(f"Примечания: {draft.notes}")
+    return draft
+
+
+def run_validate_post(publication_id: str):
+    """Проверяет сохранённый черновик через Content Quality Gate."""
+    from .content.drafts import load_post_draft
+    from .content.facts import collect_facts
+    from .content.quality_gate import validate_post_draft
+    from .content.quality_reports import save_validation_report
+
+    writer = build_sheets_writer()
+    path = _draft_path(publication_id)
+    if not path.is_file():
+        print(f"Черновик не найден: {path}")
+        return None
+    draft = load_post_draft(path)
+    plan_row = writer.find_plan_row(draft.plan_id, draft.date, draft.topic)
+    facts = collect_facts(draft.location_id, platform=draft.platform)
+    report = validate_post_draft(
+        draft,
+        plan_row=plan_row,
+        facts=facts,
+        recent_publications=_recent_publications(writer, draft.location_id),
+    )
+    report_path = save_validation_report(report, publication_id)
+    print(f"decision: {report.decision}")
+    print(f"score: {report.score:.1f}")
+    print(f"issues: {len(report.issues)}")
+    _print_issues(report)
+    print(f"Отчёт: {report_path}")
+    return report
+
+
+def run_approve_post(publication_id: str):
+    """Утверждает черновик; пишет листы 11/12 только при decision=approve."""
+    from .content.drafts import load_post_draft
+    from .content.facts import collect_facts
+    from .content.quality_models import QualityGateError
+    from .content.sheet_writer import approve_post
+    from .sheets.errors import SheetsError
+
+    writer = build_sheets_writer()
+    path = _draft_path(publication_id)
+    if not path.is_file():
+        print(f"Черновик не найден: {path}")
+        return None
+    draft = load_post_draft(path)
+    facts = collect_facts(draft.location_id, platform=draft.platform)
+    try:
+        record = approve_post(
+            draft,
+            writer,
+            facts=facts,
+            recent_publications=_recent_publications(
+                writer, draft.location_id
+            ),
+        )
+    except QualityGateError as exc:
+        print(f"Публикация не записана: {exc.report.decision}")
+        _print_issues(exc.report)
+        if exc.report_path is not None:
+            print(f"Отчёт: {exc.report_path}")
+        return None
+    except SheetsError as exc:
+        print(f"Ошибка Google Sheets: {exc}")
+        return None
+    print(f"Пост утверждён: {record['publication_id']}")
+    print("Лист 11 обновлён, лист 12 связан. published_at пуст.")
+    return record
+
+
+def run_freshness() -> None:
+    """Печатает отчёт о свежести индекса коллекции ``documents``."""
+    # ChromaDB 0.5.23 с новым posthog пишет ошибки телеметрии в stderr
+    # даже при отключённой телеметрии — для CLI это лишний шум.
+    logging.getLogger(TELEMETRY_LOGGER).setLevel(logging.CRITICAL)
+    print(format_freshness_report(get_index_freshness()))

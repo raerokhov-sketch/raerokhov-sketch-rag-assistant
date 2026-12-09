@@ -11,7 +11,7 @@ from ..config import (
     TELEGRAM_POLL_TIMEOUT,
 )
 from .client import TelegramClient, TelegramError
-from .handlers import TelegramBot
+from .handlers import TelegramBot, _default_writer
 
 
 def run_bot(
@@ -28,7 +28,10 @@ def run_bot(
             )
         client = TelegramClient(TELEGRAM_BOT_TOKEN)
     if bot is None:
-        bot = TelegramBot(allowed_user_ids=TELEGRAM_ALLOWED_USER_IDS)
+        bot = TelegramBot(
+            allowed_user_ids=TELEGRAM_ALLOWED_USER_IDS,
+            writer_factory=_default_writer,
+        )
 
     timeout = poll_timeout or TELEGRAM_POLL_TIMEOUT
     offset: int | None = None

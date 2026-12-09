@@ -1,0 +1,137 @@
+schema_version: 1
+
+locations:
+  TK: {niche: beauty, names: ["Точка Красоты", "салон"]}
+  ZH_L: {niche: drinks, names: ["Жидкий хлеб — Лукьяново", "Лукьяново"]}
+  ZH_S: {niche: drinks, names: ["Жидкий хлеб — Скрипово", "Скрипово"]}
+  ZH_SHARED: {niche: drinks, names: ["Жидкий хлеб"]}
+allow_multi_location: false
+
+default_platform: telegram
+platforms:
+  telegram:
+    min_chars: 200
+    max_chars: 3500
+    require_title: true
+    require_cta: true
+    min_hashtags: 3
+    max_hashtags: 12
+    allowed_formats: ["Пост", "Карусель", "Сторис-серия", "Reels"]
+    max_exclamations: 3
+    max_emoji: 5
+    max_caps_words: 0
+
+required_fields: [location_id, date, platform, format, topic, title, text, cta, hashtags]
+
+unresolved_placeholders:
+  - требуется уточнение
+  - todo
+  - xxxx
+
+structural_severities:
+  required_field_missing: error
+  text_too_short: error
+  text_too_long: error
+  cta_missing: error
+  hashtags_empty: warning
+  hashtags_too_few: warning
+  hashtags_too_many: warning
+  platform_unknown: error
+  format_not_allowed: warning
+  date_invalid: error
+  date_in_past: warning
+  title_missing: error
+  unresolved_placeholder: error
+  tone_excess: warning
+
+fact_severities:
+  no_claims: info
+  no_claims_required: error
+  claims_confirmed: info
+  unconfirmed_claim: error
+  too_many_unconfirmed_claims: error
+  location_mismatch: error
+  plan_row_missing: error
+  multi_location_unsupported: error
+  foreign_location_mention: error
+  location_facts_missing: error
+  location_name_missing: error
+  missing_disclaimer: error
+  missing_age_marker: error
+  forbidden_claim: error
+  forbidden_phrase: error
+  forbidden_pattern: error
+  bureaucratic_word: warning
+  aggressive_cta: error
+  duplicate_recent: warning
+
+claim_severity:
+  price: error
+  promotion: error
+  address: error
+  hours: error
+  service: error
+  product: error
+  availability: warning
+
+require_claims:
+  beauty: false
+  drinks: true
+
+claim_markers:
+  promotion: ["акция", "скидка", "%", "подарок", "бесплатно", "спецпредложение"]
+  availability: ["в наличии", "есть в наличии", "осталось", "есть сегодня"]
+
+claim_regex:
+  address:
+    - '(?i)\b(?:ул|улица|проспект|пр-т|переулок|пер|шоссе|наб|площадь|пл)\.?\s+[А-ЯЁA-Z][\w\-]+'
+    - '(?i)\b(?:д|дом)\.?\s*\d+[А-ЯЁA-Zа-яёa-z]?\b'
+    - '(?i)\bадрес\b'
+    - '(?i)\bметро\s+[А-ЯЁA-Z][\w\-]+'
+    - '(?i)\bг\.\s*[А-ЯЁA-Z][\w\-]+'
+  hours:
+    - '(?<!\d)(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})(?!\d)'
+    - '(?i)\bс\s*(\d{1,2}:\d{2})\s*до\s*(\d{1,2}:\d{2})\b'
+    - '(?i)\b(?:работаем|часы|график|открыт[оы]?)\b[^\n.!?]{0,40}?\bс\s*(\d{1,2}(?:[:.]\d{2})?)\s*до\s*(\d{1,2}(?:[:.]\d{2})?)\b'
+
+scoring:
+  base: 100
+  penalties: {info: 0, warning: 4, error: 25}
+  layer_weights: {structural: 1.0, factual: 1.0, location: 1.0, policy: 1.0, brand: 1.0}
+  judge_weight: 0.2
+  thresholds: {approve: 85, needs_revision: 60}
+
+decision:
+  reject_on: error
+  human_review_always: true
+  needs_revision_on: [date_in_past, duplicate_recent]
+  duplicate_threshold: 0.9
+
+reporting:
+  notes_summary_max_chars: 500
+
+judge:
+  enabled: true
+  model_env: JUDGE_MODEL
+  default_model: gpt-4o-mini
+  temperature: 0
+  fallback_score: 70
+  weight: 0.2
+  min_score: 70
+  timeout_seconds: 30
+  max_reasons: 5
+  failed_severity: warning
+  low_score_severity: warning
+  brand_voice_severity: warning
+  system_prompt: |
+    Ты — редактор контента для соцсетей. Оцениваешь пост по rubric.
+    Верни строго JSON: {"score": 0-100, "reasons": ["..."]}.
+    Не придумывай факты; если сомневаешься — снижай score и указывай причину.
+  user_template: |
+    Локация: {location}
+    Тема: {topic}
+    Заголовок: {title}
+    Текст: {text}
+    Rubric: {rubric}
+    Подтверждённые факты:
+    {facts_context}

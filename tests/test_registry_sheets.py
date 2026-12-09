@@ -195,6 +195,49 @@ class PlansChunksTests(unittest.TestCase):
         self.assertIn("plan-1", aggregates[0].text)
 
 
+class IndexedRegistrySheetsTests(unittest.TestCase):
+    def test_publication_registry_is_not_indexed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "knowledge.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "11_Реестр публикаций"
+            sheet.append(list(PUBLICATION_HEADERS))
+            sheet.append(
+                ["pub-1", "2026-12-01", "TK"]
+                + [""] * (len(PUBLICATION_HEADERS) - 3)
+            )
+            plans = workbook.create_sheet("12_Контент-планы")
+            plans.append(list(PLAN_HEADERS))
+            plans.append(
+                [
+                    "plan-1",
+                    "TK",
+                    "2026-12-01",
+                    "2026-12-07",
+                    "2026-12-01",
+                    "Вторник",
+                    "Пост",
+                    "Уход за волосами зимой",
+                    "Советы мастера",
+                    "",
+                    "Готов к проверке",
+                    "",
+                    "",
+                ]
+            )
+            workbook.save(path)
+
+            builds, warnings, skipped, _pending = collect_builds(path, SOURCE)
+
+        self.assertEqual([build.sheet_key for build in builds], ["plans"])
+        self.assertIn("11_Реестр публикаций", skipped)
+        self.assertNotIn("12_Контент-планы", skipped)
+        self.assertTrue(
+            any("не индексируется" in warning for warning in warnings)
+        )
+
+
 class EmptyRegistrySheetsTests(unittest.TestCase):
     def test_header_only_sheets_are_skipped_with_warning(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

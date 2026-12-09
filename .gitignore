@@ -17,3 +17,4 @@ storage/knowledge/*
 storage/registry/*
 storage/demo_output.txt
 storage/demo_security.txt
+output/

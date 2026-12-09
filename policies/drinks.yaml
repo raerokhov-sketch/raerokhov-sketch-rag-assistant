@@ -1,0 +1,24 @@
+niche: drinks
+forbidden_claims:
+  - безопасно для всех
+  - гарантирует настроение
+  - лечит
+forbidden_phrases:
+  - купи сейчас
+  - только сегодня
+  - не думай
+  - успей купить
+required_disclaimers:
+  - "18+"
+alcohol_requires_age_marker: true
+age_marker: "18+"
+max_claims_without_source: 0
+service_markers: []
+product_markers: [пиво, сидр, пуаре, медовуха, вино, алкоголь, ipa, лагер, эль, разливное]
+bureaucratic_words: [осуществляется, производится, в кратчайшие сроки, данный]
+aggressive_cta: [купи сейчас, успей купить, не думай, только сегодня]
+brand_voice:
+  rubric:
+    - "Тон дружелюбный, без давления и обещаний состояния"
+    - "Указан 18+"
+    - "Наличие не утверждается без подтверждения"

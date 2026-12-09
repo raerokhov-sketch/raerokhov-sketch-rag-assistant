@@ -12,6 +12,7 @@ from rag_assistant.knowledge.locations import (
     parse_locations,
 )
 from rag_assistant.knowledge.sheet_specs import (
+    PENDING_SHEET_HINTS,
     SHEET_SPECS,
     SheetSpec,
     find_spec,
@@ -55,12 +56,30 @@ class FindSpecTests(unittest.TestCase):
         self.assertEqual(find_spec("12_Контент-планы").key, "plans")
         self.assertFalse(is_pending_sheet("11_Реестр публикаций"))
 
-    def test_pending_sheets_are_not_described(self) -> None:
-        self.assertIsNone(find_spec("06_Шаблоны постов"))
-        self.assertIsNone(find_spec("08_Примеры постов"))
-        self.assertTrue(is_pending_sheet("06_Шаблоны постов"))
-        self.assertTrue(is_pending_sheet("08_Примеры постов"))
-        self.assertFalse(is_pending_sheet("09_Прайс Точки красоты"))
+    def test_publication_registry_is_excluded_from_knowledge_index(self) -> None:
+        publications = find_spec("11_Реестр публикаций")
+        plans = find_spec("12_Контент-планы")
+
+        self.assertIsNotNone(publications)
+        self.assertIsNotNone(plans)
+        self.assertFalse(publications.index_for_knowledge)
+        self.assertTrue(plans.index_for_knowledge)
+
+    def test_style_sheets_are_described_and_indexed(self) -> None:
+        templates = find_spec("06_Шаблоны постов")
+        examples = find_spec("08_Примеры постов")
+
+        self.assertIsNotNone(templates)
+        self.assertIsNotNone(examples)
+        self.assertEqual(templates.key, "templates")
+        self.assertEqual(examples.key, "examples")
+        self.assertTrue(templates.index_for_knowledge)
+        self.assertTrue(examples.index_for_knowledge)
+        self.assertFalse(is_pending_sheet("06_Шаблоны постов"))
+        self.assertFalse(is_pending_sheet("08_Примеры постов"))
+
+    def test_no_pending_style_hints_left(self) -> None:
+        self.assertEqual(PENDING_SHEET_HINTS, ())
 
     def test_all_specs_are_unique(self) -> None:
         keys = [spec.key for spec in SHEET_SPECS]

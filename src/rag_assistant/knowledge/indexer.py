@@ -160,6 +160,13 @@ def collect_builds(
                     )
                 skipped.append(sheet.title)
                 continue
+            if not spec.index_for_knowledge:
+                skipped.append(sheet.title)
+                warnings.append(
+                    f"Лист «{sheet.title}»: операционная таблица публикаций, "
+                    "в базу знаний не индексируется."
+                )
+                continue
             table = table_from_sheet(sheet, spec)
             if table is None:
                 skipped.append(sheet.title)

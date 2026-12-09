@@ -21,11 +21,31 @@ class Session:
     mode: str | None = None
     location_id: str | None = None
     awaiting_text: bool = False
+    pending_plans: tuple = ()
+    pending_period_start: object | None = None
+    pending_period_end: object | None = None
+    awaiting_plan_confirmation: bool = False
+    pending_conflicts: tuple = ()
+    pending_post: object | None = None
+    pending_post_plan: dict | None = None
+    pending_post_report: object | None = None
+    pending_post_path: object | None = None
+    awaiting_post_confirmation: bool = False
 
     def reset(self) -> None:
         self.mode = None
         self.location_id = None
         self.awaiting_text = False
+        self.pending_plans = ()
+        self.pending_period_start = None
+        self.pending_period_end = None
+        self.awaiting_plan_confirmation = False
+        self.pending_conflicts = ()
+        self.pending_post = None
+        self.pending_post_plan = None
+        self.pending_post_report = None
+        self.pending_post_path = None
+        self.awaiting_post_confirmation = False
 
 
 class SessionStore:

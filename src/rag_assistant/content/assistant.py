@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from ..cache import SQLiteAnswerCache
@@ -18,6 +18,7 @@ from .duplicates import (
 )
 from .entities import replace_unknown_entities, sanitize_unknown_products
 from .facts import Facts, assess_request_coverage, collect_facts
+from .plan_parser import drafts_from_slots
 from .modes import (
     check_request,
     draft_request,
@@ -78,6 +79,7 @@ class Reply:
     cached: bool = False
     knowledge_version: str = ""
     prompt_version: str = ""
+    plan_drafts: tuple = ()
 
     @property
     def blocked(self) -> bool:
@@ -313,9 +315,11 @@ class ContentAssistant:
         issues.extend(self._registry_issues())
         if self._registry.is_empty():
             text = f"{text}\n\n{EMPTY_REGISTRY_WARNING}"
-        return self._finalize(
+        drafts = drafts_from_slots(location_id, start, days, filled, free_slots)
+        reply = self._finalize(
             "plan", location_id, text, facts, cached, extra_issues=[*issues, *extra]
         )
+        return replace(reply, plan_drafts=tuple(drafts))
 
     def ideas(
         self,

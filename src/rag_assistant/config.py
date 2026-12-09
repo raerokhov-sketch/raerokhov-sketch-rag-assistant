@@ -43,6 +43,16 @@ DRIVE_CACHE_DIR = PROJECT_ROOT / os.getenv(
     "data/raw/google",
 ).strip().replace("/", os.sep)
 
+GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()
+GOOGLE_SHEET_PLANS = os.getenv("GOOGLE_SHEET_PLANS", "12_Контент-планы").strip()
+GOOGLE_SHEET_PUBLICATIONS = os.getenv(
+    "GOOGLE_SHEET_PUBLICATIONS", "11_Реестр публикаций"
+).strip()
+GOOGLE_SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+GOOGLE_SHEETS_TIMEOUT = float(os.getenv("GOOGLE_SHEETS_TIMEOUT", "30"))
+GOOGLE_SHEETS_RETRIES = int(os.getenv("GOOGLE_SHEETS_RETRIES", "3"))
+
 PROMPTS_DIR = PROJECT_ROOT / "prompts"
 PROMPT_VERSION = "3"
 
