@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from ..knowledge.locations import (
     ZH_LOCATIONS,
 )
-from .drafts import PostDraft, save_post_draft
+from .drafts import POST_SOURCE_MODE_PLAN, PostDraft, save_post_draft
 from .facts import Facts, collect_facts
 from .policies import (
     DEFAULT_POLICY_DIR,
@@ -310,6 +310,7 @@ def generate_post(
     catalog_miss: bool = False,
     require_supply_note: bool | None = None,
     extra_warnings: tuple[str, ...] = (),
+    source_mode: str = POST_SOURCE_MODE_PLAN,
 ) -> PostDraft:
     """Генерирует PostDraft по строке листа 12; Sheets не пишет."""
     status = str(plan_row.get("status", "")).strip().lower()
@@ -422,6 +423,7 @@ def generate_post(
         cta=cta,
         visual_description=visual,
         notes=notes,
+        source_mode=source_mode,
     )
     save_post_draft(draft)
     return draft

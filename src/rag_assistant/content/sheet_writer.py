@@ -130,6 +130,8 @@ def approve_post(
     today: date | None = None,
     registry: ContentRegistry | None = None,
     recent_publications: list[dict[str, str]] | None = None,
+    require_supply_note: bool = False,
+    no_claims_as_warning: bool = False,
 ) -> dict[str, str]:
     """Гейт → запись в лист 11 → связь publication_id в листе 12.
 
@@ -156,6 +158,8 @@ def approve_post(
         today=validation_today,
         policy_dir=policy_dir,
         recent_publications=recent_publications,
+        require_supply_note=require_supply_note,
+        no_claims_as_warning=no_claims_as_warning,
     )
     report_path = save_validation_report(
         report,

@@ -3,14 +3,25 @@
 Бот не публикует контент, не пишет в Google Sheets и не генерирует изображения.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 import re
 
 from ..knowledge.locations import LOCATION_NAMES
-from ..content.facts import collect_facts
-from ..content.drafts import POST_DRAFTS_DIR
-from ..content.policies import supply_confirmation_markers_for_location
+from ..content.facts import assess_request_coverage, collect_facts
+from ..content.drafts import (
+    POST_DRAFTS_DIR,
+    POST_SOURCE_MODE_IDEA,
+    POST_SOURCE_MODE_PLAN,
+)
+from ..content.policies import (
+    foreign_niche_markers,
+    load_content_policy,
+    load_platform_rule,
+    niche_for_location,
+    supply_confirmation_markers_for_location,
+    supply_note_triggers_for_location,
+)
 from ..content.plan_editor import (
     PlanEditError,
     PlanNoChangeError,
@@ -22,6 +33,16 @@ from ..content.post_generator import (
     PostGenerationError,
     generate_post,
     load_recent_publications,
+)
+from ..content.post_prompt import supply_note_required
+from ..content.post_source import (
+    POST_SOURCE_IDEA,
+    POST_SOURCE_UNSUPPORTED,
+    build_idea_row,
+    detect_post_request,
+    next_row,
+    project_today,
+    rows_for_date,
 )
 from ..content.post_style import load_post_style
 from ..content.quality_gate import validate_post_draft
@@ -70,7 +91,10 @@ MODE_HINTS = {
     "quick": "Опишите бизнес-задачу: что и для какой аудитории нужно.",
     "draft": "Опишите идею поста.",
     "check": "Пришлите текст поста на проверку.",
-    "post": "Пришлите основу поста: факты, услугу или товар.",
+    "post": (
+        "Пришлите идею или дату плана: «по плану», «на завтра», "
+        "«на 11 декабря», «следующий пост». Без текста будет план на сегодня."
+    ),
 }
 MENU_TEXT = (
     "Контент-ассистент. Выберите режим:\n"
@@ -85,6 +109,34 @@ NO_PLAN_TEXT = (
     "Предлагаю режим «Быстрый запрос»: опишите бизнес-задачу — пришлю "
     "4–5 идей по базе знаний."
 )
+
+
+POST_PUB_ID_HINT = (
+    "Публикации по pub-… не собираю: напишите идею или дату плана — "
+    "например, «на завтра»."
+)
+POST_NO_PLAN_TEXT = (
+    "На эту дату строки плана нет. Пришлите идею поста текстом "
+    "или сформируйте план в режиме «Контент-план»."
+)
+POST_APPROVED_TEXT = (
+    "На эту дату пост уже утверждён (строка {plan_id}). "
+    "Пришлите идею или выберите другую дату."
+)
+POST_MULTIPLE_TEXT = "На эту дату несколько строк плана. Выберите нужную:"
+POST_READ_ERROR = (
+    "Не удалось прочитать лист 12: {error}. Пришлите идею поста текстом."
+)
+POST_IDEA_FOREIGN_TEXT = (
+    "Идея похожа на другую нишу (маркеры: {markers}). "
+    "Подтвердите: отправьте «подтверждаю» или пришлите другую идею."
+)
+POST_IDEA_DECLINE_TEXT = (
+    "Хорошо. Пришлите другую идею или дату плана — например, «на завтра»."
+)
+POST_IDEA_CONFIRM_PREFIXES = ("подтвержд",)
+POST_IDEA_CONFIRM_WORDS = {"да", "верно", "все верно", "ок", "хорошо"}
+POST_IDEA_DECLINE_WORDS = {"нет", "отмена", "не надо", "другая идея"}
 
 
 @dataclass(frozen=True)
@@ -227,7 +279,16 @@ class TelegramBot:
             return [OutgoingMessage(int(chat_id), ACCESS_DENIED_TEXT)]
 
         text = str(message.get("text") or "").strip()
+        session = self._sessions.get(int(chat_id))
         if not text:
+            if (
+                session.awaiting_text
+                and session.mode == "post"
+                and session.location_id
+            ):
+                return self._handle_post_request(
+                    int(chat_id), session, session.location_id, ""
+                )
             return [
                 OutgoingMessage(
                     int(chat_id),
@@ -252,7 +313,6 @@ class TelegramBot:
                 )
             ]
 
-        session = self._sessions.get(int(chat_id))
         lowered = " ".join(text.lower().replace("ё", "е").split())
         if lowered in SAVE_PLAN_COMMANDS:
             return self._save_pending_plan(int(chat_id), session)
@@ -262,6 +322,14 @@ class TelegramBot:
             session.mode == "plan" and session.pending_plans
         ):
             return self._edit_pending_plan(int(chat_id), session, text)
+        if (
+            session.awaiting_post_idea_confirmation
+            and session.mode == "post"
+            and session.location_id
+        ):
+            return self._resolve_post_idea_confirmation(
+                int(chat_id), session, text
+            )
         if session.awaiting_text and session.mode and session.location_id:
             return self._dispatch(int(chat_id), session.mode, session.location_id, text)
 
@@ -383,10 +451,17 @@ class TelegramBot:
         if data == "post:regen":
             if not session.pending_post_plan:
                 return [OutgoingMessage(int(chat_id), "Нет плана для перегенерации.")]
-            return self._generate_plan_post(
+            plan_row = session.pending_post_plan
+            if plan_row.get("plan_id"):
+                return self._generate_plan_post(
+                    int(chat_id), session, plan_row.get("plan_id", "")
+                )
+            return self._generate_ready_post(
                 int(chat_id),
                 session,
-                session.pending_post_plan.get("plan_id", ""),
+                plan_row,
+                catalog_miss=session.pending_post_catalog_miss,
+                idea_source=True,
             )
         if data == "post:cancel":
             session.reset()
@@ -458,23 +533,222 @@ class TelegramBot:
         except Exception:
             return []
 
+    def _handle_post_request(self, chat_id: int, session, location_id: str, text: str):
+        request = detect_post_request(text, today=self._today())
+        if request.kind == POST_SOURCE_UNSUPPORTED:
+            return [
+                OutgoingMessage(
+                    chat_id, POST_PUB_ID_HINT, keyboards.after_reply_menu()
+                )
+            ]
+        if self._writer_factory is None:
+            return self._run(
+                chat_id,
+                lambda: self.assistant.post(location_id, request.idea or text),
+                session,
+            )
+        if request.kind == POST_SOURCE_IDEA:
+            return self._start_idea_post(
+                chat_id, session, location_id, request.idea
+            )
+        return self._start_plan_post(chat_id, session, location_id, request)
+
+    def _today(self):
+        return project_today()
+
+    def _start_plan_post(self, chat_id: int, session, location_id: str, request):
+        try:
+            writer = self._writer_factory()
+            rows = list(writer.read_plans())
+        except Exception as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    POST_READ_ERROR.format(error=exc),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        if request.follow_next:
+            row = next_row(rows, location_id, self._today())
+            candidates = [row] if row is not None else []
+        else:
+            target = request.date or self._today()
+            candidates = rows_for_date(rows, location_id, target)
+        if not candidates:
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id, POST_NO_PLAN_TEXT, keyboards.no_plan_menu()
+                )
+            ]
+        if len(candidates) != 1:
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    POST_MULTIPLE_TEXT,
+                    keyboards.plan_choices(candidates),
+                )
+            ]
+        row = dict(candidates[0])
+        status = str(row.get("status", "")).strip().lower()
+        if status not in {"", "draft"}:
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    POST_APPROVED_TEXT.format(
+                        plan_id=row.get("plan_id", "")
+                    ),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        if not status:
+            row["status"] = "draft"
+        return self._generate_ready_post(chat_id, session, row, writer=writer)
+
+    def _start_idea_post(self, chat_id: int, session, location_id: str, idea: str):
+        idea = " ".join(str(idea or "").split())
+        if not idea:
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id, POST_NO_PLAN_TEXT, keyboards.no_plan_menu()
+                )
+            ]
+        try:
+            foreign = foreign_niche_markers(idea, location_id)
+        except Exception:
+            foreign = ()
+        if foreign:
+            session.pending_post_idea = idea
+            session.awaiting_post_idea_confirmation = True
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    POST_IDEA_FOREIGN_TEXT.format(
+                        markers=", ".join(foreign[:5])
+                    ),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        return self._generate_idea_post(
+            chat_id, session, location_id, idea
+        )
+
+    def _resolve_post_idea_confirmation(
+        self, chat_id: int, session, text: str
+    ):
+        normalized = " ".join(text.lower().replace("ё", "е").split())
+        idea = session.pending_post_idea or ""
+        confirmed = normalized in POST_IDEA_CONFIRM_WORDS or any(
+            normalized.startswith(prefix)
+            for prefix in POST_IDEA_CONFIRM_PREFIXES
+        )
+        if confirmed and idea:
+            session.awaiting_post_idea_confirmation = False
+            session.pending_post_idea = None
+            return self._generate_idea_post(
+                chat_id, session, session.location_id, idea
+            )
+        if normalized in POST_IDEA_DECLINE_WORDS:
+            session.awaiting_post_idea_confirmation = False
+            session.pending_post_idea = None
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    POST_IDEA_DECLINE_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        session.awaiting_post_idea_confirmation = False
+        session.pending_post_idea = None
+        return self._handle_post_request(
+            chat_id, session, session.location_id, text
+        )
+
+    def _generate_idea_post(
+        self, chat_id: int, session, location_id: str, idea: str
+    ):
+        facts_factory = self._facts_factory or collect_facts
+        facts = facts_factory(location_id, platform="Telegram")
+        try:
+            coverage = assess_request_coverage(
+                idea, location_id, collection=self._collection()
+            )
+            catalog_miss = not coverage.covered
+        except Exception:
+            catalog_miss = True
+        plan_row = build_idea_row(
+            location_id,
+            idea,
+            date_value=self._today(),
+            format_name=self._default_post_format(location_id),
+        )
+        return self._generate_ready_post(
+            chat_id,
+            session,
+            plan_row,
+            facts=facts,
+            catalog_miss=catalog_miss,
+            idea_source=True,
+        )
+
+    def _collection(self):
+        return getattr(self._assistant, "_collection", None)
+
+    def _default_post_format(self, location_id: str):
+        try:
+            policy = load_content_policy(niche_for_location(location_id))
+            rule = load_platform_rule(policy, "Telegram")
+            return rule.allowed_formats[0] if rule.allowed_formats else ""
+        except Exception:
+            return ""
+
     def _generate_plan_post(
         self, chat_id: int, session, plan_id: str
-    ) -> list[OutgoingMessage]:
+    ):
         writer = None
         try:
             writer = self._writer_factory()
             plan_row = writer.find_plan_row(plan_id)
             if plan_row is None:
                 return [OutgoingMessage(chat_id, f"План {plan_id} не найден.")]
+        except Exception as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    f"Не удалось подготовить черновик: {exc}",
+                    keyboards.main_menu(),
+                )
+            ]
+        return self._generate_ready_post(
+            chat_id, session, plan_row, writer=writer
+        )
+
+    def _generate_ready_post(
+        self,
+        chat_id: int,
+        session,
+        plan_row,
+        *,
+        writer=None,
+        facts=None,
+        catalog_miss: bool = False,
+        idea_source: bool = False,
+    ):
+        try:
+            if writer is None:
+                writer = self._writer_factory()
+            location_id = str(plan_row.get("location_id", ""))
             facts_factory = self._facts_factory or collect_facts
-            facts = facts_factory(
-                plan_row.get("location_id", ""), platform="Telegram"
-            )
+            facts = facts or facts_factory(location_id, platform="Telegram")
             try:
                 style = load_post_style(
                     getattr(writer, "client", None),
-                    location_id=str(plan_row.get("location_id", "")),
+                    location_id=location_id,
                     allowed_cta=tuple(facts.all_cta()),
                 )
                 style_text = style.text
@@ -482,38 +756,51 @@ class TelegramBot:
             except Exception:
                 style_text = ""
                 style_warnings = ()
-            generator = self._post_generator_factory()
-            recent = self._recent_publications(
-                writer, str(plan_row.get("location_id", ""))
+            triggers = supply_note_triggers_for_location(location_id)
+            require_supply = supply_note_required(
+                plan_row, facts, triggers
             )
+            generator = self._post_generator_factory()
+            recent = self._recent_publications(writer, location_id)
             draft = generator(
                 plan_row,
                 platform="Telegram",
                 facts=facts,
-                today=date.today(),
+                today=self._today(),
                 style_examples=style_text,
                 style_warnings=style_warnings,
                 recent_publications=recent,
+                catalog_miss=catalog_miss,
+                require_supply_note=require_supply,
+                source_mode=(POST_SOURCE_MODE_IDEA if idea_source else POST_SOURCE_MODE_PLAN),
             )
+            if idea_source:
+                draft = replace(draft, source_mode=POST_SOURCE_MODE_IDEA)
             report = validate_post_draft(
                 draft,
                 plan_row=plan_row,
                 facts=facts,
-                today=date.today(),
+                today=self._today(),
                 recent_publications=recent,
+                require_supply_note=require_supply,
+                no_claims_as_warning=catalog_miss,
             )
-            report_path = save_validation_report(report, draft.publication_id)
+            report_path = save_validation_report(
+                report, draft.publication_id
+            )
         except PostGenerationError as exc:
             rows = [
                 row
                 for row in (self._safe_plans(writer) if writer else [])
-                if row.get("plan_id") == plan_id
+                if row.get("plan_id") == plan_row.get("plan_id", "")
             ]
             return [
                 OutgoingMessage(
                     chat_id,
                     f"Не удалось сгенерировать пост: {exc}",
-                    keyboards.plan_choices(rows),
+                    keyboards.plan_choices(rows)
+                    if rows
+                    else keyboards.after_reply_menu(),
                 )
             ]
         except Exception as exc:
@@ -524,14 +811,17 @@ class TelegramBot:
                     keyboards.main_menu(),
                 )
             ]
-
         session.pending_post = draft
         session.pending_post_plan = plan_row
         session.pending_post_report = report
         session.pending_post_path = (
             POST_DRAFTS_DIR / f"{draft.publication_id}.json"
         )
+        session.pending_post_supply = require_supply
+        session.pending_post_catalog_miss = catalog_miss
         session.awaiting_post_confirmation = True
+        session.awaiting_post_idea_confirmation = False
+        session.pending_post_idea = None
         return [
             OutgoingMessage(
                 chat_id,
@@ -542,9 +832,10 @@ class TelegramBot:
             )
         ]
 
-    def _format_post_preview(self, draft, report, report_path) -> str:
+    def _format_post_preview(self, draft, report, report_path):
         lines = [
             "Черновик поста",
+            f"Дата: {draft.date}",
             f"Заголовок: {draft.title}",
             "",
             draft.text,
@@ -552,9 +843,17 @@ class TelegramBot:
             f"CTA: {draft.cta}",
             f"Хештеги: {draft.hashtags or '—'}",
             f"Визуал: {draft.visual_description or '—'}",
-            "",
-            f"CQG: {report.decision} · score {report.score:.1f}",
         ]
+        if draft.notes:
+            lines.extend(["", f"Рекомендации: {draft.notes}"])
+        status = STATUS_READY if report.decision == "approve" else STATUS_FIX
+        lines.extend(
+            [
+                "",
+                f"Статус: {status}",
+                f"CQG: {report.decision} · score {report.score:.1f}",
+            ]
+        )
         problems = [
             issue
             for issue in report.issues
@@ -609,6 +908,8 @@ class TelegramBot:
                 recent_publications=self._recent_publications(
                     writer, str(plan_row.get("location_id", ""))
                 ),
+                require_supply_note=session.pending_post_supply,
+                no_claims_as_warning=session.pending_post_catalog_miss,
             )
         except QualityGateError as exc:
             return [
@@ -1145,7 +1446,9 @@ class TelegramBot:
         elif mode == "check":
             call = lambda: self.assistant.check(location_id, text)
         elif mode == "post":
-            call = lambda: self.assistant.post(location_id, text)
+            return self._handle_post_request(
+                chat_id, self._sessions.get(chat_id), location_id, text
+            )
         elif mode == "plan":
             call = lambda: self.assistant.plan(location_id, date.today(), 7)
         else:

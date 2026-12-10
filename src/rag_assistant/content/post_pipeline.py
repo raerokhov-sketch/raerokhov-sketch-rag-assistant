@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..knowledge.search import KnowledgeHit, search_knowledge
-from .drafts import PostDraft
+from .drafts import POST_SOURCE_MODE_PLAN, PostDraft
 from .facts import Facts, collect_facts
 from .registry_import import read_sheet_records
 
@@ -94,6 +94,7 @@ def build_post_draft(
     cta: str = "",
     visual_description: str = "",
     notes: str = "",
+    source_mode: str = POST_SOURCE_MODE_PLAN,
 ) -> PostDraft:
     """Собирает черновик поста из строки плана и готовых полей генерации."""
     return PostDraft(
@@ -109,4 +110,5 @@ def build_post_draft(
         cta=cta,
         visual_description=visual_description,
         notes=notes,
+        source_mode=source_mode,
     )

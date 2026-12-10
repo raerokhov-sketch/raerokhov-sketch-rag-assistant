@@ -24,6 +24,7 @@ PLAN_STATUS_APPROVED = "approved"
 POST_STATUS_DRAFT = "draft"
 POST_STATUS_APPROVED = "approved"
 POST_SOURCE_MODE_PLAN = "plan"
+POST_SOURCE_MODE_IDEA = "idea"
 
 
 def utc_now() -> str:

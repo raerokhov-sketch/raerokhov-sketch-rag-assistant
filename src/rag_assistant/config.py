@@ -27,6 +27,7 @@ OPENAI_BASE_URL = os.getenv(
 CHAT_MODEL = os.getenv("CHAT_MODEL", "gpt-4o-mini").strip()
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
 CHAT_TEMPERATURE = float(os.getenv("CHAT_TEMPERATURE", "0"))
+PROJECT_TIMEZONE = os.getenv("PROJECT_TIMEZONE", "Europe/Moscow").strip() or "Europe/Moscow"
 
 DRIVE_PROVIDER = os.getenv("DRIVE_PROVIDER", "public").strip() or "public"
 KNOWLEDGE_SHEET_ID = os.getenv("KNOWLEDGE_SHEET_ID", "").strip()

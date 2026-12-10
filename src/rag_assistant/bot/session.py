@@ -36,6 +36,10 @@ class Session:
     pending_post_report: object | None = None
     pending_post_path: object | None = None
     awaiting_post_confirmation: bool = False
+    pending_post_idea: str | None = None
+    awaiting_post_idea_confirmation: bool = False
+    pending_post_supply: bool = False
+    pending_post_catalog_miss: bool = False
 
     def reset(self) -> None:
         self.mode = None
@@ -56,6 +60,10 @@ class Session:
         self.pending_post_report = None
         self.pending_post_path = None
         self.awaiting_post_confirmation = False
+        self.pending_post_idea = None
+        self.awaiting_post_idea_confirmation = False
+        self.pending_post_supply = False
+        self.pending_post_catalog_miss = False
 
 
 class SessionStore:
