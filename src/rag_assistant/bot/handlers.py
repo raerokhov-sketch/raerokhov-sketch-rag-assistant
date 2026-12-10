@@ -5,10 +5,12 @@
 
 from dataclasses import dataclass
 from datetime import date, timedelta
+import re
 
 from ..knowledge.locations import LOCATION_NAMES
 from ..content.facts import collect_facts
 from ..content.drafts import POST_DRAFTS_DIR
+from ..content.policies import supply_confirmation_markers_for_location
 from ..content.plan_editor import (
     PlanEditError,
     PlanNoChangeError,
@@ -38,6 +40,28 @@ MAX_PLAN_REGENERATIONS = 5
 MAX_PREVIOUS_TOPICS_IN_SESSION = 10
 SAVE_PLAN_COMMANDS = {"сохрани план", "сохранить план", "save plan"}
 CANCEL_PLAN_COMMANDS = {"отмена плана", "отмени план", "cancel plan"}
+# Общеязыковые маркеры: фраза означает «сделай план заново», а не правку.
+PLAN_REGENERATION_MARKERS = (
+    "перегенерируй",
+    "перегенерировать",
+    "переделай",
+    "переделаем",
+    "переделать",
+    "сделай новый",
+    "сделай новую",
+    "сделай другой",
+    "другой вариант",
+    "новый вариант",
+    "мне не нравится",
+    "не нравится",
+    "не то",
+    "заново",
+    "новый план",
+    "другой план",
+)
+# Явные слотовые команды: это правка, даже если есть маркер регенерации.
+PLAN_SLOT_EDIT_MARKERS = ("пункт", "местами", "акци", "замени", "придумай")
+PLAN_WISH_NOISE = {"план", "плана", "пожалуйста", "давай", "его", "этот", "эту"}
 ACCESS_DENIED_TEXT = (
     "Доступ ограничен: бот работает только для владельца и контент-менеджера."
 )
@@ -233,14 +257,7 @@ class TelegramBot:
         if lowered in SAVE_PLAN_COMMANDS:
             return self._save_pending_plan(int(chat_id), session)
         if lowered in CANCEL_PLAN_COMMANDS:
-            session.reset()
-            return [
-                OutgoingMessage(
-                    int(chat_id),
-                    "Сохранение отменено. В таблицу ничего не записано.",
-                    keyboards.main_menu(),
-                )
-            ]
+            return self._cancel_pending_plan(int(chat_id), session)
         if session.awaiting_plan_edit or (
             session.mode == "plan" and session.pending_plans
         ):
@@ -328,25 +345,13 @@ class TelegramBot:
         if data == "plan:save":
             return self._save_pending_plan(int(chat_id), session)
         if data == "plan:cancel":
-            session.reset()
-            return [
-                OutgoingMessage(
-                    chat_id,
-                    "Сохранение отменено. В таблицу ничего не записано.",
-                    keyboards.main_menu(),
-                )
-            ]
+            return self._cancel_pending_plan(chat_id, session)
         if data == "plan:regen":
             if not session.mode or not session.location_id:
                 return [OutgoingMessage(chat_id, "Выберите режим и локацию заново.")]
-            days = 7
-            if session.pending_period_start and session.pending_period_end:
-                days = max(
-                    1,
-                    (session.pending_period_end - session.pending_period_start).days
-                    + 1,
-                )
-            return self._run_plan(int(chat_id), session, days, is_regen=True)
+            return self._run_plan(
+                int(chat_id), session, self._pending_plan_days(session), is_regen=True
+            )
         if data == "plan:edit":
             if not session.pending_plans:
                 return [OutgoingMessage(chat_id, "Нет плана для правки.")]
@@ -633,10 +638,59 @@ class TelegramBot:
         ]
 
     def _reset_plan_history(self, session) -> None:
-        """Забывает темы прошлого плана: смена локации, периода или отмена."""
+        """Забывает темы прошлого плана: смена локации или периода."""
         session.previous_plan_topics = ()
         session.previous_plan_key = None
         session.plan_regen_count = 0
+
+    def _cancel_pending_plan(self, chat_id: int, session) -> list[OutgoingMessage]:
+        """Отменяет сохранение, но помнит темы и счётчик перегенераций."""
+        topics = session.previous_plan_topics
+        plan_key = session.previous_plan_key
+        regen_count = session.plan_regen_count
+        session.reset()
+        session.previous_plan_topics = topics
+        session.previous_plan_key = plan_key
+        session.plan_regen_count = regen_count
+        return [
+            OutgoingMessage(
+                chat_id,
+                "Сохранение отменено. В таблицу ничего не записано.",
+                keyboards.main_menu(),
+            )
+        ]
+
+    def _pending_plan_days(self, session) -> int:
+        if session.pending_period_start and session.pending_period_end:
+            return max(
+                1,
+                (session.pending_period_end - session.pending_period_start).days + 1,
+            )
+        return 7
+
+    def _plan_regen_request(self, instruction: str) -> tuple[bool, str]:
+        """Фраза просит перегенерировать план? Возвращает флаг и пожелание."""
+        normalized = " ".join(
+            str(instruction or "").lower().replace("ё", "е").split()
+        )
+        if not any(
+            marker in normalized for marker in PLAN_REGENERATION_MARKERS
+        ):
+            return False, ""
+        if any(marker in normalized for marker in PLAN_SLOT_EDIT_MARKERS):
+            return False, ""
+        wish = normalized
+        for marker in sorted(
+            PLAN_REGENERATION_MARKERS, key=len, reverse=True
+        ):
+            wish = wish.replace(marker, " ")
+        wish = re.sub(r"[^0-9a-zа-я]+", " ", wish)
+        words = [
+            word
+            for word in wish.split()
+            if word not in PLAN_WISH_NOISE
+        ]
+        return True, " ".join(words).strip()
 
     def _run_plan(
         self,
@@ -646,6 +700,7 @@ class TelegramBot:
         *,
         is_regen: bool = False,
         plan_key: tuple | None = None,
+        extra_instruction: str = "",
     ) -> list[OutgoingMessage]:
         """Показывает план и предлагает сохранить его в лист 12."""
         start = date.today()
@@ -678,6 +733,7 @@ class TelegramBot:
                 days,
                 previous_topics=previous_topics,
                 regen_nonce=regen_nonce,
+                extra_instruction=extra_instruction,
             )
         except Exception as exc:
             return [
@@ -823,6 +879,19 @@ class TelegramBot:
             return [
                 OutgoingMessage(chat_id, "Нет плана для правки.", keyboards.main_menu())
             ]
+        is_regen, wish = self._plan_regen_request(instruction)
+        if is_regen:
+            if not session.mode or not session.location_id:
+                return [
+                    OutgoingMessage(chat_id, "Выберите режим и локацию заново.")
+                ]
+            return self._run_plan(
+                chat_id,
+                session,
+                self._pending_plan_days(session),
+                is_regen=True,
+                extra_instruction=wish,
+            )
         llm = (
             self._plan_edit_llm_factory()
             if self._plan_edit_llm_factory is not None
@@ -871,6 +940,9 @@ class TelegramBot:
             start=start,
             days=days,
             facts=facts,
+            stock_markers=supply_confirmation_markers_for_location(
+                session.location_id or ""
+            ),
         )
         critical = [issue for issue in issues if issue.critical]
         warnings = [issue for issue in issues if issue.severity == "warning"]
@@ -966,14 +1038,7 @@ class TelegramBot:
         self, chat_id: int, session, action: str
     ) -> list[OutgoingMessage]:
         if action == "cancel":
-            session.reset()
-            return [
-                OutgoingMessage(
-                    chat_id,
-                    "Сохранение отменено. Конфликтные даты не изменены.",
-                    keyboards.main_menu(),
-                )
-            ]
+            return self._cancel_pending_plan(chat_id, session)
         if not session.pending_conflicts:
             return self._save_pending_plan(chat_id, session)
 

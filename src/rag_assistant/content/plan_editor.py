@@ -13,6 +13,7 @@ from .validators import (
     FORMATION_STORIES,
     KIND_POST,
     KIND_STORIES,
+    WEEKDAY_FORMS,
     PlanSlot,
     PROMO_MARKERS,
     PROMO_PHRASES,
@@ -21,6 +22,7 @@ from .validators import (
     validate_free_slots_plan,
     validate_locations,
     validate_no_invented_promotions,
+    validate_no_stock_claims,
     validate_plan,
     validate_plan_ideas,
 )
@@ -49,6 +51,50 @@ def _index(value: str, total: int) -> int:
 
 def _same_text(left: str, right: str) -> bool:
     return " ".join(str(left).split()) == " ".join(str(right).split())
+
+
+def _draft_weekday(draft: ContentPlanDraft) -> int | None:
+    """День недели строки: по дате, иначе по подписи day_of_week."""
+    try:
+        return date.fromisoformat(str(draft.date)).weekday()
+    except ValueError:
+        pass
+    label = " ".join(str(draft.day_of_week).split()).lower().replace("ё", "е")
+    for form, index in WEEKDAY_FORMS:
+        if label.startswith(form):
+            return index
+    return None
+
+
+def _mentioned_weekdays(text: str) -> set[int]:
+    """Находит упомянутые в инструкции дни недели (0 — понедельник)."""
+    found: set[int] = set()
+    for token in re.findall(r"[а-яa-z]+", text):
+        for form, index in WEEKDAY_FORMS:
+            if (len(form) <= 2 and token == form) or (
+                len(form) > 2 and token.startswith(form)
+            ):
+                found.add(index)
+                break
+    return found
+
+
+def _weekday_targets(
+    drafts: Sequence[ContentPlanDraft],
+    text: str,
+) -> set[int] | None:
+    """Индексы строк, совпадающих с днём недели из инструкции.
+
+    ``None`` — день недели в инструкции не упомянут.
+    """
+    mentioned = _mentioned_weekdays(text)
+    if not mentioned:
+        return None
+    return {
+        index
+        for index, draft in enumerate(drafts)
+        if _draft_weekday(draft) in mentioned
+    }
 
 
 def _remove_promo(text: str) -> str:
@@ -153,6 +199,8 @@ def _apply_free_edit(
     drafts: Sequence[ContentPlanDraft],
     instruction: str,
     llm: LLMCallable,
+    *,
+    target_index: int | None = None,
 ) -> list[ContentPlanDraft]:
     system = (
         "Ты редактируешь контент-план. Верни строго JSON "
@@ -163,6 +211,7 @@ def _apply_free_edit(
         {
             "index": index,
             "date": draft.date,
+            "day_of_week": draft.day_of_week,
             "topic": draft.topic,
             "idea": draft.idea,
             "format": draft.format,
@@ -175,6 +224,14 @@ def _apply_free_edit(
         + "\nПравка: "
         + instruction
     )
+    if target_index is not None:
+        target = drafts[target_index]
+        system += " Меняй только указанную строку, остальные не трогай."
+        user += (
+            f"\nМеняй только пункт index={target_index + 1} "
+            f"({target.date}, {target.day_of_week}); остальные строки верни "
+            "без изменений."
+        )
     try:
         raw = llm(system, user, 0.0)
         data = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
@@ -184,10 +241,14 @@ def _apply_free_edit(
     if not isinstance(edited_rows, list):
         raise PlanEditError("В ответе LLM нет rows.")
     result = list(drafts)
+    applied_target = False
     for row in edited_rows:
         if not isinstance(row, dict):
             continue
         index = _index(str(row.get("index", "")), len(result))
+        if target_index is not None and index != target_index:
+            continue
+        applied_target = True
         source = result[index]
         result[index] = replace(
             source,
@@ -195,6 +256,12 @@ def _apply_free_edit(
             idea=str(row.get("idea", source.idea)).strip(),
             format=str(row.get("format", source.format)).strip() or source.format,
             plan_id_override=source.plan_id,
+        )
+    if target_index is not None and not applied_target:
+        target = drafts[target_index]
+        raise PlanEditError(
+            f"LLM не изменила пункт {target_index + 1} ({target.date}, "
+            f"{target.day_of_week})."
         )
     return result
 
@@ -288,6 +355,29 @@ def apply_plan_edit(
         del drafts[index]
         return drafts
 
+    weekday_targets = _weekday_targets(drafts, text)
+    if weekday_targets is not None:
+        if not weekday_targets:
+            raise PlanEditError(
+                "В плане нет строки на указанный день недели."
+            )
+        if len(weekday_targets) > 1:
+            numbers = ", ".join(
+                str(index + 1) for index in sorted(weekday_targets)
+            )
+            raise PlanEditError(
+                "В периоде несколько строк на этот день недели "
+                f"({numbers}): укажите номер пункта."
+            )
+        index = next(iter(weekday_targets))
+        if llm is None:
+            raise PlanEditError(
+                "Правка по дню недели недоступна: LLM не подключена."
+            )
+        return _apply_free_edit(
+            drafts, instruction, llm, target_index=index
+        )
+
     if llm is not None:
         return _apply_free_edit(drafts, instruction, llm)
     raise PlanEditError(
@@ -303,6 +393,7 @@ def validate_plan_drafts(
     start: date,
     days: int,
     facts: Facts | None = None,
+    stock_markers: Sequence[str] = (),
 ) -> list[Issue]:
     """Повторная валидация плана, включая акции и пустые идеи."""
     slots: list[PlanSlot] = []
@@ -339,4 +430,5 @@ def validate_plan_drafts(
         issues.extend(validate_locations(text, location_id))
         issues.extend(validate_no_invented_promotions(text, promotions_absent))
         issues.extend(validate_confirmed_promotions(text, promo_names))
+        issues.extend(validate_no_stock_claims(text, stock_markers))
     return issues

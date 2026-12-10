@@ -80,6 +80,7 @@ def plan_request(
     days: int,
     excluded_topics: list[str] | None = None,
     previous_topics: Sequence[str] = (),
+    extra_instruction: str = "",
 ) -> str:
     """Запрос на контент-план: каркас строит код, модель заполняет темы."""
     rows = "\n".join(
@@ -93,10 +94,18 @@ def plan_request(
         if excluded_topics
         else ""
     )
+    instruction = " ".join(str(extra_instruction or "").split())
+    instruction_block = (
+        "Пожелание владельца (учти при заполнении плана): "
+        f"{instruction}\n\n"
+        if instruction
+        else ""
+    )
     return (
         f"Режим: контент-план для «{facts.label}» с {start.isoformat()} на {days} дн.\n"
         f"Каркас плана составлен по правилам частоты ({len(slots)} публикаций):\n{rows}\n\n"
         f"{excluded_block}"
+        f"{instruction_block}"
         f"{_previous_block(previous_topics)}"
         f"{_facts_block(facts)}"
         f"{COMMON_RULES}\n"

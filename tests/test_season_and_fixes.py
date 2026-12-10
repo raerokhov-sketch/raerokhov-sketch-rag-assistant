@@ -173,6 +173,23 @@ class CtaValidationTests(unittest.TestCase):
     def test_text_without_cta_passes(self) -> None:
         self.assertEqual(validate_cta("Просто текст поста.", self.ALLOWED), [])
 
+    def test_cta_stops_before_next_section(self) -> None:
+        text = (
+            "**Текст:** Стрижка 950 ₽. **CTA:** Запишитесь в Telegram "
+            "**Хештеги:** #БьютиМенжинского"
+        )
+
+        self.assertEqual(validate_cta(text, self.ALLOWED), [])
+
+    def test_foreign_cta_fragment_has_no_hashtags_label(self) -> None:
+        text = "**CTA:** Успейте купить со скидкой **Хештеги:** #БьютиМенжинского"
+
+        issues = validate_cta(text, self.ALLOWED)
+
+        self.assertEqual([issue.code for issue in issues], ["cta_not_allowed"])
+        self.assertNotIn("Хештеги", issues[0].fragment)
+        self.assertEqual(issues[0].fragment, "Успейте купить со скидкой")
+
 
 class PromptTests(unittest.TestCase):
     def test_prompt_contains_season_and_cta(self) -> None:

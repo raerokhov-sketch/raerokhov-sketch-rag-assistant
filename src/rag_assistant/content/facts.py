@@ -1,7 +1,9 @@
 """Детерминированная выборка фактов из базы знаний."""
 
+import re
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
 
 from ..knowledge.locations import (
     LOCATION_TK,
@@ -12,6 +14,7 @@ from ..knowledge.locations import (
 )
 from ..knowledge.search import KnowledgeHit, find_by_metadata, search_knowledge
 from .calendar import season_context
+from .policies import DEFAULT_POLICY_DIR, hashtag_niche_for_location
 
 MAX_ROWS_PER_SHEET = 400
 AVAILABILITY_PHRASE = "Наличие уточняйте перед поездкой"
@@ -210,10 +213,14 @@ class Facts:
         if self.topics:
             lines = ["Темы и рубрики из базы знаний:"]
             for row in self.topics:
-                lines.append(
+                line = (
                     f"— {row.get('entity_id', '')} / {row.get('category', '')}: "
                     f"{row.get('entity_name', '')}"
                 )
+                notes = row.get("notes") or ()
+                if notes:
+                    line += " — " + "; ".join(str(note) for note in notes)
+                lines.append(line)
             blocks.append("\n".join(lines))
 
         if self.cta or self.neutral_cta:
@@ -231,6 +238,53 @@ class Facts:
 
 def _metadata_rows(hits: list[KnowledgeHit]) -> tuple[dict, ...]:
     return tuple(hit.metadata for hit in hits)
+
+
+_STRUCTURAL_ROW_KEYS = {
+    "Лист",
+    "ID",
+    "Ниша",
+    "location_id",
+    "Рубрика",
+    "Тема",
+    "Формат",
+    "Статус",
+}
+
+
+def _row_notes(text: str) -> tuple[str, ...]:
+    """Дополнительные поля строки чанка как есть: «Что подготовить…» и др."""
+    notes: list[str] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        if key.strip() in _STRUCTURAL_ROW_KEYS or not value.strip():
+            continue
+        if line not in notes:
+            notes.append(line)
+    return tuple(notes)
+
+
+def _topic_rows(hits: list[KnowledgeHit]) -> tuple[dict, ...]:
+    """Метаданные темы плюс заметки из текста чанка (без переиндексации)."""
+    rows: list[dict] = []
+    for hit in hits:
+        row = dict(hit.metadata)
+        notes = _row_notes(hit.text)
+        if notes:
+            row["notes"] = notes
+        rows.append(row)
+    return tuple(rows)
+
+
+def _brand_bound_hashtag(tag: str, location_id: str) -> bool:
+    """Хештег содержит слово из названия локации (брендовый тег)."""
+    label = location_label(location_id).lower().replace("ё", "е")
+    tokens = [token for token in re.findall(r"[0-9a-zа-я]+", label) if len(token) > 3]
+    normalized = re.sub(r"[^0-9a-zа-я]+", "", tag.lower().replace("ё", "е"))
+    return any(token in normalized for token in tokens)
 
 
 @dataclass(frozen=True)
@@ -281,10 +335,15 @@ def collect_facts(
     collection=None,
     limit: int = MAX_ROWS_PER_SHEET,
     today: date | None = None,
+    policy_dir: Path | None = None,
 ) -> Facts:
     """Собирает факты локации из коллекции ``knowledge`` без выдумывания."""
     warnings: list[str] = []
     expand_location_filter(location_id)
+    resolved_policy_dir = policy_dir or DEFAULT_POLICY_DIR
+    hashtag_niche = hashtag_niche_for_location(
+        location_id, policy_dir=resolved_policy_dir
+    )
 
     profile_hits = find_by_metadata(
         sheet_key="profile",
@@ -346,15 +405,37 @@ def collect_facts(
         collection=collection,
         top_k=limit,
     )
-    hashtags = tuple(
-        (
-            str(hit.metadata.get("entity_name", "")),
-            str(hit.metadata.get("geo_hint", "")),
+    hashtags: list[tuple[str, str]] = []
+    dropped_other_niche = 0
+    dropped_without_niche = 0
+    for hit in hashtag_hits:
+        tag = str(hit.metadata.get("entity_name", ""))
+        if not tag:
+            continue
+        geo = str(hit.metadata.get("geo_hint", ""))
+        if not hashtag_allowed_for(geo, location_id):
+            continue
+        niche = " ".join(str(hit.metadata.get("niche", "")).split())
+        if hashtag_niche:
+            if niche and niche != hashtag_niche:
+                dropped_other_niche += 1
+                continue
+        elif not geo and not _brand_bound_hashtag(tag, location_id):
+            dropped_without_niche += 1
+            continue
+        entry = (tag, geo)
+        if entry not in hashtags:
+            hashtags.append(entry)
+    if dropped_other_niche:
+        warnings.append(
+            f"Отфильтрованы хештеги другой ниши: {dropped_other_niche}."
         )
-        for hit in hashtag_hits
-        if hit.metadata.get("entity_name")
-        and hashtag_allowed_for(str(hit.metadata.get("geo_hint", "")), location_id)
-    )
+    if not hashtag_niche:
+        warnings.append(
+            "Ниша банка хештегов для локации не задана: используются только "
+            "гео- и брендовые теги"
+            + (f" (отброшено {dropped_without_niche})." if dropped_without_niche else ".")
+        )
     if not hashtags:
         warnings.append(f"В банке хештегов нет подходящих тегов для {platform}")
     if location_id in ZH_LOCATIONS and not product_hits:
@@ -366,9 +447,9 @@ def collect_facts(
         services=_metadata_rows(service_hits),
         products=_metadata_rows(product_hits),
         promotions=_metadata_rows(promotion_hits),
-        topics=_metadata_rows(topic_hits),
+        topics=_topic_rows(topic_hits),
         cta=tuple(str(hit.metadata.get("entity_name", "")) for hit in cta_hits),
-        hashtags=hashtags,
+        hashtags=tuple(hashtags),
         season_note=season_context(today or date.today()),
         warnings=tuple(warnings),
     )

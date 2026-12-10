@@ -271,12 +271,13 @@ def _judge(raw: object) -> JudgeConfig:
 
 def _locations(
     config: dict[str, object],
-) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+) -> tuple[dict[str, str], dict[str, tuple[str, ...]], dict[str, str]]:
     raw = config.get("locations", {})
     if not isinstance(raw, dict) or not raw:
         raise PolicyError("Ключ locations должен быть непустым объектом.")
     niches: dict[str, str] = {}
     names: dict[str, tuple[str, ...]] = {}
+    hashtag_niches: dict[str, str] = {}
     for code, entry in raw.items():
         if not isinstance(entry, dict):
             raise PolicyError(f"Локация «{code}» должна быть объектом.")
@@ -285,7 +286,12 @@ def _locations(
             raise PolicyError(f"Локация «{code}»: не указана ниша.")
         niches[str(code)] = niche
         names[str(code)] = _string_list(entry, "names")
-    return niches, names
+        hashtag_niche = " ".join(
+            str(entry.get("hashtag_niche", "")).split()
+        )
+        if hashtag_niche:
+            hashtag_niches[str(code)] = hashtag_niche
+    return niches, names, hashtag_niches
 
 
 def _build_policy(
@@ -294,7 +300,7 @@ def _build_policy(
     version: str,
     source_paths: tuple[str, ...],
 ) -> ContentPolicy:
-    location_niches, location_names = _locations(config)
+    location_niches, location_names, location_hashtag_niches = _locations(config)
 
     platforms_raw = config.get("platforms", {})
     if not isinstance(platforms_raw, dict) or not platforms_raw:
@@ -345,6 +351,7 @@ def _build_policy(
         version=version,
         location_niches=location_niches,
         location_names=location_names,
+        location_hashtag_niches=location_hashtag_niches,
         allow_multi_location=_boolean(config, "allow_multi_location", False),
         forbidden_claims=_string_list(config, "forbidden_claims"),
         forbidden_phrases=_string_list(config, "forbidden_phrases"),
@@ -361,6 +368,9 @@ def _build_policy(
         product_markers=_string_list(config, "product_markers"),
         specific_product_markers=_string_list(
             config, "specific_product_markers"
+        ),
+        supply_confirmation_markers=_string_list(
+            config, "supply_confirmation_markers"
         ),
         bureaucratic_words=_string_list(config, "bureaucratic_words"),
         aggressive_cta=_string_list(config, "aggressive_cta"),
@@ -464,7 +474,7 @@ def niche_for_location(
     if not key:
         raise PolicyError("Не указана локация для выбора ниши.")
     common = _read_yaml(Path(policy_dir) / COMMON_POLICY_FILE)
-    location_niches, _names = _locations(common)
+    location_niches, _names, _hashtag_niches = _locations(common)
 
     direct = location_niches.get(key)
     if direct:
@@ -490,6 +500,53 @@ def load_platform_rule(policy: ContentPolicy, platform: str) -> PlatformRule:
     if rule is not None:
         return rule
     return policy.platforms[policy.default_platform]
+
+
+def hashtag_niche_for_location(
+    location_id: str,
+    *,
+    policy_dir: Path = DEFAULT_POLICY_DIR,
+) -> str:
+    """Возвращает ярлык ниши банка хештегов для локации.
+
+    Ярлык задаётся в ``quality_gate.yaml`` (``hashtag_niche``) и должен
+    совпадать со значением колонки «Ниша» в листе 04_Банк хештегов.
+    Если значение не задано — возвращает пустую строку.
+    """
+    key = " ".join(str(location_id or "").split())
+    if not key:
+        return ""
+    try:
+        common = _read_yaml(Path(policy_dir) / COMMON_POLICY_FILE)
+    except PolicyError:
+        return ""
+    _niches, _names, hashtag_niches = _locations(common)
+    direct = hashtag_niches.get(key)
+    if direct:
+        return direct
+    parsed = parse_locations(key)
+    found = {
+        hashtag_niches[code]
+        for code in parsed
+        if hashtag_niches.get(code)
+    }
+    if len(found) == 1:
+        return found.pop()
+    return ""
+
+
+def supply_confirmation_markers_for_location(
+    location_id: str,
+    *,
+    policy_dir: Path = DEFAULT_POLICY_DIR,
+) -> tuple[str, ...]:
+    """Маркеры неподтверждённого наличия для ниши локации из её YAML."""
+    try:
+        niche = niche_for_location(location_id, policy_dir=policy_dir)
+        policy = load_content_policy(niche, policy_dir=policy_dir)
+    except PolicyError:
+        return ()
+    return policy.supply_confirmation_markers
 
 
 def clear_policy_cache() -> None:

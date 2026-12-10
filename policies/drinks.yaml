@@ -16,6 +16,7 @@ max_claims_without_source: 0
 service_markers: []
 product_markers: [пиво, сидр, пуаре, медовуха, вино, алкоголь, ipa, лагер, эль, разливное]
 specific_product_markers: [уголь, веники, веник, сидр]
+supply_confirmation_markers: [в наличии, есть в наличии, осталось мало, успей купить, поступили, уже в продаже, завезли, привезли]
 bureaucratic_words: [осуществляется, производится, в кратчайшие сроки, данный]
 aggressive_cta: [купи сейчас, успей купить, не думай, только сегодня]
 brand_voice:

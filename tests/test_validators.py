@@ -31,6 +31,9 @@ from rag_assistant.knowledge.locations import (
     LOCATION_ZH_L,
     LOCATION_ZH_S,
 )
+from rag_assistant.content.policies import (
+    supply_confirmation_markers_for_location,
+)
 
 MONDAY = date(2026, 11, 30)
 
@@ -216,13 +219,21 @@ class SecurityRulesTests(unittest.TestCase):
             [],
         )
 
-    def test_stock_claims_are_blocked_for_shop(self) -> None:
+    def test_stock_claims_are_blocked_by_policy_markers(self) -> None:
+        shop_markers = supply_confirmation_markers_for_location(LOCATION_ZH_L)
+        salon_markers = supply_confirmation_markers_for_location(LOCATION_TK)
+
         issues = validate_no_stock_claims(
-            "Пиво есть в наличии каждый день", LOCATION_ZH_L
+            "Пиво есть в наличии каждый день", shop_markers
         )
+        supply = validate_no_stock_claims("Раки уже в продаже", shop_markers)
 
         self.assertTrue(any(issue.critical for issue in issues))
-        self.assertEqual(validate_no_stock_claims("Стрижка 950 ₽", LOCATION_TK), [])
+        self.assertEqual(
+            [issue.code for issue in supply], ["unverified_availability"]
+        )
+        self.assertEqual(validate_no_stock_claims("Стрижка 950 ₽", salon_markers), [])
+        self.assertEqual(validate_no_stock_claims("Пиво есть в наличии", ()), [])
 
     def test_pressure_language_is_blocked(self) -> None:
         issues = validate_free_slots("Осталось последнее место, успейте записаться!")

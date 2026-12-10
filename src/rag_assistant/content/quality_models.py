@@ -130,6 +130,7 @@ class ContentPolicy:
     version: str
     location_niches: dict[str, str]
     location_names: dict[str, tuple[str, ...]]
+    location_hashtag_niches: dict[str, str]
     allow_multi_location: bool
     forbidden_claims: tuple[str, ...]
     forbidden_phrases: tuple[str, ...]
@@ -160,6 +161,7 @@ class ContentPolicy:
     source_paths: tuple[str, ...] = ()
     raw: dict[str, object] = field(default_factory=dict, repr=False)
     specific_product_markers: tuple[str, ...] = ()
+    supply_confirmation_markers: tuple[str, ...] = ()
 
 
 @dataclass

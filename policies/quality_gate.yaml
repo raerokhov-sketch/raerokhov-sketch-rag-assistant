@@ -1,10 +1,10 @@
 schema_version: 1
 
 locations:
-  TK: {niche: beauty, names: ["Точка Красоты", "салон"]}
-  ZH_L: {niche: drinks, names: ["Жидкий хлеб — Лукьяново", "Лукьяново"]}
-  ZH_S: {niche: drinks, names: ["Жидкий хлеб — Скрипово", "Скрипово"]}
-  ZH_SHARED: {niche: drinks, names: ["Жидкий хлеб"]}
+  TK: {niche: beauty, hashtag_niche: "Салон красоты", names: ["Точка Красоты", "салон"]}
+  ZH_L: {niche: drinks, hashtag_niche: "Магазин разливных напитков", names: ["Жидкий хлеб — Лукьяново", "Лукьяново"]}
+  ZH_S: {niche: drinks, hashtag_niche: "Магазин разливных напитков", names: ["Жидкий хлеб — Скрипово", "Скрипово"]}
+  ZH_SHARED: {niche: drinks, hashtag_niche: "Магазин разливных напитков", names: ["Жидкий хлеб"]}
 allow_multi_location: false
 
 default_platform: telegram

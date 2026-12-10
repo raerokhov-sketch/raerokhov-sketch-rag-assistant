@@ -53,6 +53,7 @@ def plan_actions() -> dict:
     return _keyboard(
         [
             [("✅ Сохранить план", "plan:save")],
+            [("🔄 Перегенерировать план", "plan:regen")],
             [("❌ Отмена", "plan:cancel")],
         ]
     )

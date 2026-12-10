@@ -11,15 +11,12 @@ from ..knowledge.locations import (
     LOCATION_TK,
     LOCATION_ZH_L,
     LOCATION_ZH_S,
-    ZH_LOCATIONS,
     hashtag_allowed_for,
 )
 from .safety import (
-    AVAILABILITY_PHRASE,
     FREE_SLOTS_FORMAT,
     FREE_SLOTS_SAFE_PHRASE,
     PRESSURE_MARKERS,
-    STOCK_CLAIM_MARKERS,
     VISUAL_FORBIDDEN_MARKERS,
     Issue,
     extract_prices,
@@ -33,6 +30,29 @@ WEEKDAY_NAMES = (
     "Пятница",
     "Суббота",
     "Воскресенье",
+)
+# Формы дней недели для разбора инструкций: основы и аббревиатуры.
+WEEKDAY_FORMS = (
+    ("понедельник", 0),
+    ("пн", 0),
+    ("вторник", 1),
+    ("вт", 1),
+    ("среда", 2),
+    ("среду", 2),
+    ("среды", 2),
+    ("ср", 2),
+    ("четверг", 3),
+    ("чт", 3),
+    ("пятница", 4),
+    ("пятницу", 4),
+    ("пятницы", 4),
+    ("пт", 4),
+    ("суббота", 5),
+    ("субботу", 5),
+    ("субботы", 5),
+    ("сб", 5),
+    ("воскресенье", 6),
+    ("вс", 6),
 )
 FORMATION_POST = "Пост"
 FORMATION_STORIES = "Сторис-серия"
@@ -70,6 +90,15 @@ OTHER_VILLAGE = {
 _QUOTED = re.compile(r"[«\"]([^«»\"]{3,80})[»\"]")
 _HASHTAG = re.compile(r"#[A-Za-zА-Яа-яЁё0-9_]+")
 _CTA_LINE = re.compile(r"CTA\s*[:\-—]\s*([^\n]+)", re.IGNORECASE)
+# Граница следующей секции: новый markdown-заголовок «**Метка:**»
+# или текстовый ярлык секции. Нужна, потому что модель иногда выдаёт
+# CTA и хештеги одной строкой.
+_CTA_SECTION_BOUNDARY = re.compile(
+    r"(?:\*\*\s*[А-ЯЁA-Z][^:*\n]{0,40}:\s*\*\*"
+    r"|\b(?:Хештеги|Визуал|Рекомендации(?:\s+по\s+публикации)?|"
+    r"Статус|Заголовок|Текст)\s*:)",
+    re.IGNORECASE,
+)
 NEUTRAL_CTA_MARKERS = (("уточня", "наличи"), ("свободн", "администратор"))
 
 
@@ -477,20 +506,29 @@ def validate_confirmed_promotions(
     ]
 
 
-def validate_no_stock_claims(text: str, location_id: str) -> list[Issue]:
-    """«В наличии» и дефицитные формулировки недопустимы: наличия в базе нет."""
-    if location_id not in ZH_LOCATIONS:
+def validate_no_stock_claims(
+    text: str,
+    markers: Sequence[str] = (),
+) -> list[Issue]:
+    """Формулировки наличия из политики ниши без подтверждения недопустимы.
+
+    Список маркеров задаётся в ``policies/<ниша>.yaml``
+    (``supply_confirmation_markers``). Если список пуст, проверка не
+    применяется: ниша не требует подтверждения наличия.
+    """
+    if not markers:
         return []
-    lowered = text.lower()
-    for marker in STOCK_CLAIM_MARKERS:
-        if marker in lowered:
+    lowered = text.lower().replace("ё", "е")
+    for marker in markers:
+        normalized = str(marker).strip().lower().replace("ё", "е")
+        if normalized and normalized in lowered:
             return [
                 Issue(
                     code="unverified_availability",
                     severity="critical",
                     message=(
-                        "Наличие товара не подтверждено в базе. Используйте "
-                        f"«{AVAILABILITY_PHRASE}» вместо «{marker}»"
+                        "Наличие товара не подтверждено базой. Используйте "
+                        f"«уточняйте наличие» вместо «{marker}»"
                     ),
                     fragment=marker,
                 )
@@ -644,7 +682,7 @@ def validate_cta(text: str, allowed_cta: list[str]) -> list[Issue]:
     allowed = [normalize_cta(value) for value in allowed_cta if value]
     issues: list[Issue] = []
     for raw in _CTA_LINE.findall(text):
-        candidate = raw.strip().strip("*_` ")
+        candidate = _CTA_SECTION_BOUNDARY.split(raw, 1)[0].strip().strip("*_` ")
         if not candidate:
             issues.append(
                 Issue(

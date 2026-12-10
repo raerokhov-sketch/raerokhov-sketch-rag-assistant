@@ -16,6 +16,7 @@ required_disclaimers: []
 max_claims_without_source: 0
 service_markers: [стрижка, уход, маникюр, педикюр, пилинг, чистка, массаж, окрашивание, укладка, брови, ресницы, депиляция]
 product_markers: []
+supply_confirmation_markers: []
 bureaucratic_words: [осуществляется, производится, в кратчайшие сроки, данный, является]
 aggressive_cta: [запишись немедленно, только сегодня, успей, последний шанс]
 brand_voice:

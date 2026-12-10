@@ -29,6 +29,7 @@ from .modes import (
     quick_request,
 )
 from .prompts import load_system_prompt, prompt_version
+from .policies import supply_confirmation_markers_for_location
 from .registry import ContentRegistry
 from .safety import FREE_SLOTS_SAFE_PHRASE, Issue, sanitize_text
 from .validators import (
@@ -285,6 +286,7 @@ class ContentAssistant:
         *,
         previous_topics: Sequence[str] = (),
         regen_nonce: int = 0,
+        extra_instruction: str = "",
     ) -> Reply:
         start = start or date.today()
         slots = build_schedule(location_id, start, days)
@@ -298,6 +300,7 @@ class ContentAssistant:
             days,
             excluded,
             previous_topics=previous_topics,
+            extra_instruction=extra_instruction,
         )
         cache_key = f"{start.isoformat()}|{days}|{'|'.join(excluded)}"
         if regen_nonce > 0:
@@ -645,7 +648,12 @@ class ContentAssistant:
         issues.extend(validate_no_free_services(text))
         issues.extend(validate_cta(text, facts.all_cta()))
         issues.extend(validate_visuals(text))
-        issues.extend(validate_no_stock_claims(text, location_id))
+        issues.extend(
+            validate_no_stock_claims(
+                text,
+                supply_confirmation_markers_for_location(location_id),
+            )
+        )
         issues.extend(validate_free_slots(text, user_request))
         issues.extend(
             validate_soon_services(

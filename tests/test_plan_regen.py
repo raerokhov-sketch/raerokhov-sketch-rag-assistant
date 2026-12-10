@@ -202,7 +202,16 @@ class _CountingAssistant:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    def plan(self, location_id, start=None, days=7, *, previous_topics=(), regen_nonce=0):
+    def plan(
+        self,
+        location_id,
+        start=None,
+        days=7,
+        *,
+        previous_topics=(),
+        regen_nonce=0,
+        extra_instruction="",
+    ):
         from rag_assistant.content.assistant import Reply
 
         self.calls.append(
@@ -212,6 +221,7 @@ class _CountingAssistant:
                 "days": days,
                 "previous_topics": tuple(previous_topics),
                 "regen_nonce": regen_nonce,
+                "extra_instruction": extra_instruction,
             }
         )
         tag = chr(ord("A") + len(self.calls) - 1)
@@ -311,16 +321,87 @@ class BotRegenTests(unittest.TestCase):
         self.assertEqual(call["previous_topics"], ())
         self.assertEqual(call["regen_nonce"], 0)
 
-    def test_start_and_cancel_reset_history(self) -> None:
+    def test_success_preview_has_regenerate_button(self) -> None:
+        preview = self._preview()
+
+        markup = str(preview[-1].reply_markup)
+        self.assertIn("plan:regen", markup)
+        self.assertIn("Перегенерировать план", markup)
+
+    def test_regen_phrases_route_to_full_regen(self) -> None:
+        for phrase in (
+            "переделаем",
+            "сделай новый",
+            "мне не нравится",
+            "другой вариант",
+        ):
+            with self.subTest(phrase=phrase):
+                self.setUp()
+                self._preview()
+                calls_before = len(self.assistant.calls)
+
+                self.bot.handle(_message(phrase))
+
+                self.assertEqual(len(self.assistant.calls), calls_before + 1)
+                self.assertEqual(self.assistant.calls[-1]["regen_nonce"], 1)
+                self.assertEqual(
+                    self.assistant.calls[-1]["extra_instruction"], ""
+                )
+
+    def test_regen_phrase_with_wish_passes_constraint(self) -> None:
         self._preview()
+
+        self.bot.handle(_message("сделай новый, в пятницу пост про раков"))
+
+        call = self.assistant.calls[-1]
+        self.assertEqual(call["regen_nonce"], 1)
+        self.assertIn("пятниц", call["extra_instruction"])
+        self.assertIn("раков", call["extra_instruction"])
+
+    def test_weekday_wish_is_plan_edit_not_regen(self) -> None:
+        self._preview()
+        calls_before = len(self.assistant.calls)
+
+        self.bot.handle(_message("в пятницу пост про раков"))
+
+        self.assertEqual(len(self.assistant.calls), calls_before)
+
+    def test_cancel_preserves_plan_history(self) -> None:
+        self._preview()
+        self.bot.handle(_callback("plan:regen"))
+        before = self.bot._sessions.get(CHAT_ID)
+        topics_before = tuple(before.previous_plan_topics)
+        count_before = before.plan_regen_count
+
         self.bot.handle(_callback("plan:cancel"))
         session = self.bot._sessions.get(CHAT_ID)
-        self.assertEqual(session.previous_plan_topics, ())
-        self.assertEqual(session.plan_regen_count, 0)
 
+        self.assertIsNone(session.mode)
+        self.assertEqual(session.pending_plans, ())
+        self.assertEqual(tuple(session.previous_plan_topics), topics_before)
+        self.assertTrue(topics_before)
+        self.assertEqual(session.plan_regen_count, count_before)
+
+    def test_preview_after_cancel_uses_previous_topics(self) -> None:
+        first = self._preview()
+        first_text = "\n".join(item.text for item in first)
+        self.bot.handle(_callback("plan:cancel"))
+
+        self._preview()
+
+        call = self.assistant.calls[-1]
+        self.assertTrue(call["previous_topics"])
+        second_text = "\n".join(
+            item.text
+            for item in self.bot.handle(_callback("period:7"))
+        )
+        self.assertNotEqual(first_text, second_text)
+
+    def test_start_resets_history(self) -> None:
         self._preview()
         self.bot.handle(_message("/start"))
         session = self.bot._sessions.get(CHAT_ID)
+
         self.assertEqual(session.previous_plan_topics, ())
         self.assertIsNone(session.previous_plan_key)
 

@@ -67,6 +67,7 @@ class PlanPreviewNumberingTests(unittest.TestCase):
             *,
             previous_topics=(),
             regen_nonce=0,
+            extra_instruction="",
         ):
             from rag_assistant.content.assistant import Reply
 

@@ -15,7 +15,7 @@ from rag_assistant.content.assistant import (
 )
 from rag_assistant.content.duplicates import EMPTY_REGISTRY_WARNING
 from rag_assistant.content.entities import ENTITY_LINE_MARKER
-from rag_assistant.content.facts import Coverage
+from rag_assistant.content.facts import Coverage, collect_facts
 from rag_assistant.content.registry import ContentRegistry, Publication
 from rag_assistant.knowledge.locations import LOCATION_TK, LOCATION_ZH_L
 from rag_assistant.knowledge.search import KnowledgeHit
@@ -71,6 +71,7 @@ HASHTAG = {
     "entity_name": "#БьютиМенжинского",
     "geo_hint": LOCATION_TK,
     "platform": "Telegram",
+    "niche": "Салон красоты",
 }
 
 
@@ -190,6 +191,61 @@ class ContentModesTests(unittest.TestCase):
 
         self.assertIn("Готов к проверке", reply.text)
         self.assertEqual(reply.status, STATUS_READY)
+
+    def test_post_oneline_cta_and_hashtags_is_not_blocked(self) -> None:
+        chat = _FakeChat(
+            post_text=(
+                "**Текст:** Стрижка 950 ₽. "
+                "**CTA:** Наличие уточняйте перед поездкой. "
+                "**Хештеги:** #БьютиМенжинского"
+            )
+        )
+        assistant = ContentAssistant(
+            cache=SQLiteAnswerCache(
+                Path(self._temporary.name) / "oneline_cache.sqlite3"
+            ),
+            chat=chat,
+            system_prompt=SYSTEM_PROMPT,
+            registry=self.registry,
+        )
+
+        reply = assistant.post(LOCATION_TK, "Стрижка 950 ₽", "нейтральный фон")
+
+        self.assertNotIn("cta_not_allowed", {issue.code for issue in reply.issues})
+        self.assertEqual(reply.status, STATUS_READY)
+
+    def test_hashtags_filtered_by_policy_niche(self) -> None:
+        def fake_find_by_metadata(**kwargs):
+            if kwargs.get("sheet_key") != "hashtags":
+                return []
+            return [
+                _hit(
+                    {
+                        "sheet_key": "hashtags",
+                        "entity_name": "#БьютиСоветы",
+                        "geo_hint": "",
+                        "platform": "Telegram",
+                        "niche": "Салон красоты",
+                    }
+                ),
+                _hit(
+                    {
+                        "sheet_key": "hashtags",
+                        "entity_name": "#Крафт",
+                        "geo_hint": "",
+                        "platform": "Telegram",
+                        "niche": "Магазин разливных напитков",
+                    }
+                ),
+            ]
+
+        facts_module.find_by_metadata = fake_find_by_metadata
+
+        drinks = collect_facts(LOCATION_ZH_L, platform="Telegram")
+        salon = collect_facts(LOCATION_TK, platform="Telegram")
+
+        self.assertEqual([tag for tag, _geo in drinks.hashtags], ["#Крафт"])
+        self.assertEqual([tag for tag, _geo in salon.hashtags], ["#БьютиСоветы"])
 
     def test_second_call_uses_cache(self) -> None:
         self.assistant.quick(LOCATION_TK, "Идеи про уход")
