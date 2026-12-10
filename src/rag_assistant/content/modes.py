@@ -1,5 +1,7 @@
 """Сборка запросов для шести режимов контент-ассистента."""
 
+from collections.abc import Sequence
+
 from .facts import Facts
 from .validators import FORMATION_POST, PlanSlot
 
@@ -25,12 +27,59 @@ def _facts_block(facts: Facts) -> str:
     return f"Данные локации:\n{facts.context()}\n"
 
 
+PREVIOUS_TOPICS_LIMIT = 10
+PREVIOUS_TOPIC_CHARS_LIMIT = 120
+PREVIOUS_BLOCK_CHARS_LIMIT = 1200
+
+
+def _previous_block(previous_topics: Sequence[str]) -> str:
+    """Блок «не повторять темы прошлого плана» с ограничением размера.
+
+    Маркер «…и ещё N» добавляется всегда, когда хотя бы одна тема отброшена —
+    по лимиту количества или по лимиту символов; N — число отброшенных тем.
+    Бюджет символов резервируется под маркер, поэтому обрезка его не съедает.
+    """
+    header = (
+        "Предыдущий вариант плана для этой локации и периода — не повторяй "
+        "темы, заголовки и идеи, предложи другие углы:"
+    )
+    topics = [
+        " ".join(str(raw or "").split())[:PREVIOUS_TOPIC_CHARS_LIMIT]
+        for raw in previous_topics
+    ]
+    topics = [topic for topic in topics if topic]
+    if not topics:
+        return ""
+    total = len(topics)
+    used = len(header) + 1
+    shown: list[str] = []
+    for topic in topics:
+        if len(shown) >= PREVIOUS_TOPICS_LIMIT:
+            break
+        omitted = total - len(shown) - 1
+        marker = len(f"…и ещё {omitted}") + 1 if omitted > 0 else 0
+        line = len(topic) + 3
+        if used + line + marker > PREVIOUS_BLOCK_CHARS_LIMIT:
+            break
+        shown.append(topic)
+        used += line
+    if not shown:
+        return ""
+    lines = [header]
+    lines.extend(f"- {topic}" for topic in shown)
+    omitted = total - len(shown)
+    if omitted:
+        lines.append(f"…и ещё {omitted}")
+    return "\n".join(lines) + "\n"
+
+
 def plan_request(
     facts: Facts,
     slots: list[PlanSlot],
     start,
     days: int,
     excluded_topics: list[str] | None = None,
+    previous_topics: Sequence[str] = (),
 ) -> str:
     """Запрос на контент-план: каркас строит код, модель заполняет темы."""
     rows = "\n".join(
@@ -48,6 +97,7 @@ def plan_request(
         f"Режим: контент-план для «{facts.label}» с {start.isoformat()} на {days} дн.\n"
         f"Каркас плана составлен по правилам частоты ({len(slots)} публикаций):\n{rows}\n\n"
         f"{excluded_block}"
+        f"{_previous_block(previous_topics)}"
         f"{_facts_block(facts)}"
         f"{COMMON_RULES}\n"
         f"Заполни каждую строку каркаса по порядку.\n"

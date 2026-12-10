@@ -34,6 +34,8 @@ from .session import DRAFT_VARIANTS, MODE_TITLES, MODES, SessionStore
 STATUS_READY = "Готов к проверке"
 STATUS_FIX = "Требует правки"
 STATUS_PREFIX = "Статус:"
+MAX_PLAN_REGENERATIONS = 5
+MAX_PREVIOUS_TOPICS_IN_SESSION = 10
 SAVE_PLAN_COMMANDS = {"сохрани план", "сохранить план", "save plan"}
 CANCEL_PLAN_COMMANDS = {"отмена плана", "отмени план", "cancel plan"}
 ACCESS_DENIED_TEXT = (
@@ -288,6 +290,8 @@ class TelegramBot:
             location_id = data.split(":", 1)[1]
             if session.mode is None:
                 return [OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())]
+            if session.location_id and session.location_id != location_id:
+                self._reset_plan_history(session)
             session.location_id = location_id
             if session.mode == "plan":
                 return [
@@ -313,7 +317,13 @@ class TelegramBot:
             days = int(data.split(":", 1)[1] or 7)
             if session.mode != "plan" or not session.location_id:
                 return [OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())]
-            return self._run_plan(int(chat_id), session, days)
+            new_key = (session.location_id, date.today(), days)
+            if (
+                session.previous_plan_key is not None
+                and session.previous_plan_key != new_key
+            ):
+                self._reset_plan_history(session)
+            return self._run_plan(int(chat_id), session, days, plan_key=new_key)
 
         if data == "plan:save":
             return self._save_pending_plan(int(chat_id), session)
@@ -336,7 +346,7 @@ class TelegramBot:
                     (session.pending_period_end - session.pending_period_start).days
                     + 1,
                 )
-            return self._run_plan(int(chat_id), session, days)
+            return self._run_plan(int(chat_id), session, days, is_regen=True)
         if data == "plan:edit":
             if not session.pending_plans:
                 return [OutgoingMessage(chat_id, "Нет плана для правки.")]
@@ -622,13 +632,53 @@ class TelegramBot:
             )
         ]
 
-    def _run_plan(self, chat_id: int, session, days: int) -> list[OutgoingMessage]:
+    def _reset_plan_history(self, session) -> None:
+        """Забывает темы прошлого плана: смена локации, периода или отмена."""
+        session.previous_plan_topics = ()
+        session.previous_plan_key = None
+        session.plan_regen_count = 0
+
+    def _run_plan(
+        self,
+        chat_id: int,
+        session,
+        days: int,
+        *,
+        is_regen: bool = False,
+        plan_key: tuple | None = None,
+    ) -> list[OutgoingMessage]:
         """Показывает план и предлагает сохранить его в лист 12."""
         start = date.today()
         session.pending_period_start = start
         session.pending_period_end = start + timedelta(days=days - 1)
+        current_key = plan_key or (session.location_id, start, days)
+        same_request = session.previous_plan_key == current_key
+        if (
+            is_regen
+            and same_request
+            and session.plan_regen_count >= MAX_PLAN_REGENERATIONS
+        ):
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Лимит перегенераций исчерпан, измените период или отмените план",
+                    keyboards.plan_retry_actions(),
+                )
+            ]
+        previous_topics: tuple[str, ...] = ()
+        regen_nonce = 0
+        if same_request:
+            previous_topics = tuple(session.previous_plan_topics)
+            # Перегенерация всегда идёт мимо кеша: nonce 1, 2, 3, ...
+            regen_nonce = session.plan_regen_count + 1 if is_regen else 0
         try:
-            reply = self.assistant.plan(session.location_id, start, days)
+            reply = self.assistant.plan(
+                session.location_id,
+                start,
+                days,
+                previous_topics=previous_topics,
+                regen_nonce=regen_nonce,
+            )
         except Exception as exc:
             return [
                 OutgoingMessage(
@@ -662,6 +712,16 @@ class TelegramBot:
         session.pending_period_start = start
         session.pending_period_end = start + timedelta(days=days - 1)
         session.pending_plans = tuple(drafts)
+        topics = tuple(
+            " ".join(str(draft.topic).split())
+            for draft in drafts
+            if str(draft.topic).strip()
+        )[:MAX_PREVIOUS_TOPICS_IN_SESSION]
+        session.previous_plan_topics = topics
+        session.previous_plan_key = current_key
+        session.plan_regen_count = (
+            session.plan_regen_count + 1 if same_request else 0
+        )
 
         text = (
             self._format_plan_drafts(drafts)
@@ -818,6 +878,11 @@ class TelegramBot:
         session.pending_plan_issues = tuple(issues)
         session.pending_conflicts = ()
         session.awaiting_plan_edit = False
+        session.previous_plan_topics = tuple(
+            " ".join(str(draft.topic).split())
+            for draft in edited
+            if str(draft.topic).strip()
+        )[:MAX_PREVIOUS_TOPICS_IN_SESSION]
         text = self._format_plan_drafts(edited)
         if critical:
             session.awaiting_plan_confirmation = False

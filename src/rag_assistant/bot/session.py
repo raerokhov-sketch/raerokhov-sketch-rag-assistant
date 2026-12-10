@@ -28,6 +28,9 @@ class Session:
     awaiting_plan_edit: bool = False
     pending_plan_issues: tuple = ()
     pending_conflicts: tuple = ()
+    previous_plan_topics: tuple[str, ...] = ()
+    previous_plan_key: tuple | None = None
+    plan_regen_count: int = 0
     pending_post: object | None = None
     pending_post_plan: dict | None = None
     pending_post_report: object | None = None
@@ -45,6 +48,9 @@ class Session:
         self.awaiting_plan_edit = False
         self.pending_plan_issues = ()
         self.pending_conflicts = ()
+        self.previous_plan_topics = ()
+        self.previous_plan_key = None
+        self.plan_regen_count = 0
         self.pending_post = None
         self.pending_post_plan = None
         self.pending_post_report = None

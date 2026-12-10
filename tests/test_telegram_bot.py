@@ -56,7 +56,7 @@ class FakeAssistant:
             status=STATUS_READY,
         )
 
-    def plan(self, location_id, start=None, days=7):
+    def plan(self, location_id, start=None, days=7, *, previous_topics=(), regen_nonce=0):
         self.calls.append(("plan", location_id, days))
         return self._reply("plan", location_id)
 

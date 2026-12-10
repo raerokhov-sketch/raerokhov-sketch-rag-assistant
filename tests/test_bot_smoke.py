@@ -87,7 +87,7 @@ class FakeAssistant:
             ),
         )
 
-    def plan(self, location_id, start=None, days=7):
+    def plan(self, location_id, start=None, days=7, *, previous_topics=(), regen_nonce=0):
         self.calls.append(("plan", location_id, days))
         return Reply(
             mode="plan",

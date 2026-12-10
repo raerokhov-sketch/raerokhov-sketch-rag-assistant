@@ -70,7 +70,7 @@ class FakeAssistant:
         self.warning = warning
         self.calls = []
 
-    def plan(self, location_id, start=None, days=7):
+    def plan(self, location_id, start=None, days=7, *, previous_topics=(), regen_nonce=0):
         from rag_assistant.content.assistant import Reply
 
         self.calls.append((location_id, start, days))

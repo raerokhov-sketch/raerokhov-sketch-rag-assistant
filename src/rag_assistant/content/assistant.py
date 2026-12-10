@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 
@@ -281,14 +282,26 @@ class ContentAssistant:
         location_id: str,
         start: date | None = None,
         days: int = 7,
+        *,
+        previous_topics: Sequence[str] = (),
+        regen_nonce: int = 0,
     ) -> Reply:
         start = start or date.today()
         slots = build_schedule(location_id, start, days)
         free_slots = build_free_slots(location_id, start, days)
         facts = self._facts(location_id)
         excluded = recent_topics(self._registry)
-        request = plan_request(facts, slots, start, days, excluded)
+        request = plan_request(
+            facts,
+            slots,
+            start,
+            days,
+            excluded,
+            previous_topics=previous_topics,
+        )
         cache_key = f"{start.isoformat()}|{days}|{'|'.join(excluded)}"
+        if regen_nonce > 0:
+            cache_key = f"{cache_key}|regen-{regen_nonce}"
 
         raw, cached = self._generate(
             "plan", request, location_id, CREATE_TEMPERATURE, cache_key

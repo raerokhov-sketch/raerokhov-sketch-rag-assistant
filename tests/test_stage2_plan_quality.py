@@ -59,7 +59,15 @@ class PlanPreviewNumberingTests(unittest.TestCase):
         def __init__(self, drafts: tuple[ContentPlanDraft, ...]) -> None:
             self.drafts = drafts
 
-        def plan(self, location_id, start=None, days=7):
+        def plan(
+            self,
+            location_id,
+            start=None,
+            days=7,
+            *,
+            previous_topics=(),
+            regen_nonce=0,
+        ):
             from rag_assistant.content.assistant import Reply
 
             return Reply(
