@@ -14,10 +14,15 @@ from ..knowledge.locations import (
 )
 from ..knowledge.search import KnowledgeHit, find_by_metadata, search_knowledge
 from .calendar import season_context
-from .policies import DEFAULT_POLICY_DIR, hashtag_niche_for_location
+from .policies import (
+    DEFAULT_POLICY_DIR,
+    content_generic_words_for_location,
+    hashtag_niche_for_location,
+    location_names_for_location,
+)
+from .safety import AVAILABILITY_PHRASE
 
 MAX_ROWS_PER_SHEET = 400
-AVAILABILITY_PHRASE = "Наличие уточняйте перед поездкой"
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,7 @@ class Facts:
     hashtags: tuple[tuple[str, str], ...] = ()
     season_note: str = ""
     warnings: tuple[str, ...] = ()
+    policy_dir: Path | None = None
 
     @property
     def label(self) -> str:
@@ -126,17 +132,33 @@ class Facts:
             values.append(self.neutral_cta)
         return values
 
-    def protected_names(self) -> list[str]:
-        """Названия локаций и CTA: они не являются товарами или услугами."""
-        return [
-            self.label,
-            "Точка Красоты",
-            "Жидкий хлеб",
-            "Лукьяново",
-            "Скрипово",
-            "Москва",
-            *self.all_cta(),
-        ]
+    def protected_names(self):
+        """Названия локаций, бренда, контактов и CTA: не товары и услуги."""
+        resolved = self.policy_dir or DEFAULT_POLICY_DIR
+        names = []
+
+        def add(value):
+            text = " ".join(str(value or "").split())
+            if text and text not in names:
+                names.append(text)
+
+        for name in location_names_for_location(
+            self.location_id, policy_dir=resolved
+        ):
+            add(name)
+        for name in content_generic_words_for_location(
+            self.location_id, policy_dir=resolved
+        ):
+            add(name)
+        add(self.label)
+        add(self.profile.get("entity_name", ""))
+        address = str(self.profile.get("address", ""))
+        for token in re.findall(r"[0-9A-Za-zА-Яа-яЁё][\w\-]{2,}", address):
+            add(token)
+        for cta in self.all_cta():
+            add(cta)
+        return names
+
 
     def is_empty(self) -> bool:
         return not (self.profile or self.services or self.products)
@@ -452,5 +474,6 @@ def collect_facts(
         hashtags=tuple(hashtags),
         season_note=season_context(today or date.today()),
         warnings=tuple(warnings),
+        policy_dir=resolved_policy_dir,
     )
 

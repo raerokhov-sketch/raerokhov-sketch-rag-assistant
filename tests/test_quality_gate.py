@@ -374,5 +374,81 @@ class JudgeAndConfigTests(unittest.TestCase):
         self.assertNotEqual(report.decision, "rejected")
 
 
+class SupplyAndClaimsTests(unittest.TestCase):
+    def test_supply_check_is_enabled_only_by_flag(self) -> None:
+        draft = valid_post_zh(
+            text=(
+                "Свежие веники уже в продаже. "
+                + ZH_TEXT.replace("Наличие уточняйте перед поездкой.", "")
+            ),
+            cta="Заходите в гости",
+        )
+
+        required = validate_post_draft(
+            draft,
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts_zh(),
+            today=TODAY,
+            with_judge=False,
+            require_supply_note=True,
+        )
+        self.assertIn("unverified_availability", _codes(required, "error"))
+        self.assertIn(
+            "missing_availability_disclaimer", _codes(required, "error")
+        )
+
+        optional = validate_post_draft(
+            draft,
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts_zh(),
+            today=TODAY,
+            with_judge=False,
+            require_supply_note=False,
+        )
+        self.assertNotIn("unverified_availability", _codes(optional))
+        self.assertNotIn(
+            "missing_availability_disclaimer", _codes(optional)
+        )
+
+    def test_supply_topic_with_neutral_phrase_has_no_phrase_issue(self) -> None:
+        report = validate_post_draft(
+            valid_post_zh(text=ZH_TEXT + " Свежие веники."),
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts_zh(),
+            today=TODAY,
+            with_judge=False,
+            require_supply_note=True,
+        )
+
+        self.assertIn("unverified_availability", _codes(report, "error"))
+        self.assertNotIn(
+            "missing_availability_disclaimer", _codes(report)
+        )
+
+    def test_no_claims_required_is_warning_for_idea(self) -> None:
+        neutral = (
+            "Спокойный текст без цен, адресов и часов. "
+            + "Рассказываем о поводе зайти и выбрать формат. " * 6
+            + "18+"
+        )
+        report = validate_post_draft(
+            valid_post_zh(
+                title="Зимний повод", topic="Зимний повод", text=neutral
+            ),
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts_zh(),
+            today=TODAY,
+            with_judge=False,
+            no_claims_as_warning=True,
+        )
+
+        severities = {
+            issue.severity
+            for issue in report.issues
+            if issue.code == "no_claims_required"
+        }
+        self.assertEqual(severities, {"warning"})
+
+
 if __name__ == "__main__":
     unittest.main()

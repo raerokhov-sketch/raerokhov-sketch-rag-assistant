@@ -11,6 +11,7 @@ DISCLAIMER = (
 )
 ALCOHOL_MARKER = "18+"
 AVAILABILITY_PHRASE = "Наличие уточняйте перед поездкой"
+AVAILABILITY_CONFIRMATION_PHRASE = "уточняйте наличие"
 PAIRING_WARNING = "нельзя использовать поле «Когда и с чем лучше употреблять»"
 
 SALON_STOP_WORDS = (
@@ -310,7 +311,75 @@ def _remove_forbidden_sentences(
     return " ".join(kept).strip(), removed
 
 
-def sanitize_text(text: str, *, location_id: str) -> SanitizeResult:
+def _availability_markers(location_id, policy_dir=None):
+    """Маркеры неподтверждённого наличия из политики ниши."""
+    from .policies import supply_confirmation_markers_for_location
+
+    if policy_dir is None:
+        return supply_confirmation_markers_for_location(location_id)
+    return supply_confirmation_markers_for_location(
+        location_id, policy_dir=policy_dir
+    )
+
+
+def _rewrite_availability_sentence(sentence, pattern, add_phrase=True):
+    """Переписывает предложение с утверждением наличия без потери смысла."""
+    stripped = sentence.strip()
+    ending = ""
+    if stripped and stripped[-1] in ".!?…":
+        ending = stripped[-1]
+        stripped = stripped[:-1].rstrip()
+    match = re.search(
+        rf"^(.*?)\s*(?:{pattern.pattern})\s*[:\-—]\s*(.+)$",
+        stripped,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if match and match.group(2).strip():
+        tail = match.group(2).strip()
+        tail = tail[0].upper() + tail[1:] if tail else tail
+        base = f"{tail}{ending or '.'}"
+        return base + (f" {AVAILABILITY_PHRASE}." if add_phrase else "")
+    cleaned = pattern.sub("", stripped)
+    cleaned = re.sub(r"\s*[:\-—]\s*$", "", cleaned).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    if cleaned:
+        if cleaned[-1] not in ".!?…":
+            cleaned = f"{cleaned}{ending or '.'}"
+        return cleaned + (f" {AVAILABILITY_PHRASE}." if add_phrase else "")
+    return f"{AVAILABILITY_PHRASE}." if add_phrase else ""
+
+
+def _neutralize_availability(text, markers):
+    """Убирает утверждения наличия, добавляя нейтральную фразу один раз."""
+    values = [str(marker).strip() for marker in markers if str(marker).strip()]
+    if not values:
+        return text, False
+    pattern = re.compile(
+        "|".join(
+            re.escape(marker) for marker in sorted(values, key=len, reverse=True)
+        ),
+        re.IGNORECASE,
+    )
+    if not pattern.search(text):
+        return text, False
+    result = []
+    changed = False
+    phrase_present = "уточня" in text.lower()
+    for sentence in _SENTENCE_SEPARATOR.split(text.strip()):
+        if not pattern.search(sentence) or "уточня" in sentence.lower():
+            result.append(sentence)
+            continue
+        changed = True
+        add_phrase = not phrase_present
+        result.append(
+            _rewrite_availability_sentence(sentence, pattern, add_phrase)
+        )
+        if add_phrase:
+            phrase_present = True
+    return " ".join(part for part in result if part).strip(), changed
+
+
+def sanitize_text(text: str, *, location_id: str, policy_dir=None) -> SanitizeResult:
     """Автоматически исправляет текст и объясняет каждую правку.
 
     Удаляются предложения с запрещёнными формулировками, при необходимости
@@ -333,13 +402,11 @@ def sanitize_text(text: str, *, location_id: str) -> SanitizeResult:
             cleaned = f"{cleaned}\n\n{ALCOHOL_MARKER}".strip()
             fixes.append("добавлена пометка 18+ для алкогольной продукции")
 
-    if location_id in ZH_LOCATIONS:
-        availability = re.compile(
-            r"есть в наличии|в наличии|есть сегодня|успей купить|осталось мало",
-            re.IGNORECASE,
-        )
-        if availability.search(cleaned):
-            cleaned = availability.sub(AVAILABILITY_PHRASE, cleaned, count=1)
+    markers = _availability_markers(location_id, policy_dir)
+    if markers:
+        neutralized, changed = _neutralize_availability(cleaned, markers)
+        if changed:
+            cleaned = neutralized
             fixes.append(
                 f"формулировка о наличии заменена на «{AVAILABILITY_PHRASE}»"
             )

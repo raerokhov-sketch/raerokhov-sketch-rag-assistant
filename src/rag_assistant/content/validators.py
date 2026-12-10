@@ -13,6 +13,7 @@ from ..knowledge.locations import (
     LOCATION_ZH_S,
     hashtag_allowed_for,
 )
+from .entities import names_match, normalize_name
 from .safety import (
     FREE_SLOTS_FORMAT,
     FREE_SLOTS_SAFE_PHRASE,
@@ -312,28 +313,21 @@ def validate_entities(
     text: str,
     known_names: list[str],
     categories: list[str] | None = None,
-) -> list[Issue]:
+):
     """Названия в кавычках должны встречаться в базе знаний.
 
+    Падежные формы подтверждённых названий распознаются по основам слов.
     Подтверждённые категории («закуска», «Булылки/банки») не считаются
     неизвестными названиями.
     """
-    from .entities import normalize_name
-
-    issues: list[Issue] = []
-    normalized_known = [name.lower() for name in known_names if name]
+    issues = []
+    names = [name for name in known_names if name]
     normalized_categories = [
         normalize_name(category) for category in (categories or []) if category
     ]
     for candidate in _QUOTED.findall(text):
-        lowered = candidate.lower()
-        found = any(
-            lowered in name
-            or name in lowered
-            or SequenceMatcher(None, lowered, name).ratio() >= 0.85
-            for name in normalized_known
-        )
-        if not found:
+        found = any(names_match(candidate, name) for name in names)
+        if not found and normalized_categories:
             normalized_candidate = normalize_name(candidate)
             found = any(
                 normalized_candidate == category

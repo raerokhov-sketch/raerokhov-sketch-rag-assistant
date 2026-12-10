@@ -3,10 +3,14 @@ from datetime import date
 
 from rag_assistant.content.facts import Facts
 from rag_assistant.content.post_prompt import (
+    CATALOG_MISS_RULE,
+    PUBLICATION_TIME_RULE,
+    SUPPLY_CONFIRMATION_RULE,
     TEMPLATES_WARNING,
     build_post_prompt,
     collect_prompt_facts,
     parse_valid_until,
+    supply_note_required,
 )
 
 POST_DATE = date(2026, 12, 8)
@@ -146,6 +150,85 @@ class PostPromptTests(unittest.TestCase):
         self.assertIn("visual_description", system)
         self.assertIn("не генерируй изображение", user)
         self.assertIn("один конкретный кадр", system)
+
+    def test_prompt_forbids_invented_publication_datetime(self) -> None:
+        system, _user = build_post_prompt(
+            PLAN, _facts(), platform="Telegram", today=POST_DATE
+        )
+
+        self.assertIn(PUBLICATION_TIME_RULE, system)
+
+    def test_catalog_miss_rule_and_warning(self) -> None:
+        system, _user = build_post_prompt(
+            PLAN,
+            _facts(),
+            platform="Telegram",
+            today=POST_DATE,
+            catalog_miss=True,
+        )
+        prepared = collect_prompt_facts(
+            PLAN,
+            _facts(),
+            platform="Telegram",
+            today=POST_DATE,
+            catalog_miss=True,
+        )
+
+        self.assertIn(CATALOG_MISS_RULE, system)
+        self.assertTrue(
+            any("В каталоге не найдено" in item for item in prepared.warnings)
+        )
+
+    def test_supply_rule_and_markers_in_prompt(self) -> None:
+        system, user = build_post_prompt(
+            PLAN,
+            _facts(),
+            platform="Telegram",
+            today=POST_DATE,
+            require_supply_note=True,
+            supply_markers=("в наличии", "свежие"),
+        )
+
+        self.assertIn(SUPPLY_CONFIRMATION_RULE, system)
+        self.assertIn("свежие", system)
+        self.assertIn(SUPPLY_CONFIRMATION_RULE, user)
+
+    def test_topics_from_knowledge_base_in_prompt(self) -> None:
+        facts = _facts(
+            topics=(
+                {
+                    "entity_name": "Зимний уход",
+                    "notes": ("Подготовить поставку",),
+                },
+            )
+        )
+        _system, user = build_post_prompt(
+            PLAN, facts, platform="Telegram", today=POST_DATE
+        )
+
+        self.assertIn("Темы и подсказки из базы знаний:", user)
+        self.assertIn("Зимний уход", user)
+        self.assertIn("Подготовить поставку", user)
+
+    def test_supply_note_required_by_plan_note_or_topic_notes(self) -> None:
+        facts = _facts(
+            topics=(
+                {
+                    "entity_name": "Уход за волосами",
+                    "notes": ("подтверждение поставки",),
+                },
+            )
+        )
+
+        self.assertTrue(
+            supply_note_required(
+                {**PLAN, "notes": "подтвердить поставку"}, facts, ("поставк",)
+            )
+        )
+        self.assertTrue(supply_note_required(PLAN, facts, ("поставк",)))
+        self.assertFalse(
+            supply_note_required({**PLAN, "notes": ""}, _facts(), ("поставк",))
+        )
 
     def test_empty_templates_adds_warning(self) -> None:
         prepared = collect_prompt_facts(

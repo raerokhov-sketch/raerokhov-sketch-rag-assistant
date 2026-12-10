@@ -63,6 +63,7 @@ CHECK_TEMPERATURE = 0.0
 MAX_DRAFT_VARIANTS = 5
 MIN_DRAFT_VARIANTS = 3
 UNAVAILABLE_NOTE = "Требуется уточнение"
+GENERIC_CONTENT_WORDS = ("пост", "сторис", "reels")
 
 _IDEAS_MARKER = "СИЛЬНЫЕ ИДЕИ:"
 _CHECKLIST_MARKER = "ПРОВЕРИТЬ ПЕРЕД ПУБЛИКАЦИЕЙ:"
@@ -673,19 +674,9 @@ class ContentAssistant:
         user_request: str = "",
     ) -> Reply:
         protected = [
-            facts.label,
-            "Точка Красоты",
-            "Жидкий хлеб",
-            "Лукьяново",
-            "Скрипово",
-            "Москва",
-            "салон",
-            "магазин",
-            "пост",
-            "сторис",
-            "reels",
-            *facts.all_cta(),
+            *facts.protected_names(),
             *facts.categories(),
+            *GENERIC_CONTENT_WORDS,
             str(facts.profile.get("address", "")),
             str(facts.profile.get("telegram", "")),
             str(facts.profile.get("booking_url", "")),

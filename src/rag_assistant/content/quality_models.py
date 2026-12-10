@@ -162,6 +162,9 @@ class ContentPolicy:
     raw: dict[str, object] = field(default_factory=dict, repr=False)
     specific_product_markers: tuple[str, ...] = ()
     supply_confirmation_markers: tuple[str, ...] = ()
+    niche_markers: tuple[str, ...] = ()
+    content_generic_words: tuple[str, ...] = ()
+    supply_note_triggers: tuple[str, ...] = ()
 
 
 @dataclass

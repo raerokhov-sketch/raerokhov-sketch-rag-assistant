@@ -1,6 +1,7 @@
 """Content Quality Gate: слои проверки, решение и отчёт."""
 
 import re
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -8,6 +9,8 @@ from pathlib import Path
 from ..knowledge.locations import parse_locations
 from .claims import collect_fact_references, extract_claims
 from .drafts import PostDraft
+from .entities import contains_name
+from .safety import AVAILABILITY_CONFIRMATION_PHRASE, AVAILABILITY_PHRASE
 from .facts import Facts, collect_facts
 from .policies import (
     DEFAULT_POLICY_DIR,
@@ -381,6 +384,19 @@ def check_facts(
     return issues
 
 
+def _allowed_location_codes(policy, draft_ids):
+    """Коды драфта плюс общий бренд той же группы (``*_SHARED``)."""
+    allowed = set(draft_ids)
+    for code in draft_ids:
+        if code.endswith("_SHARED"):
+            continue
+        prefix = code.split("_")[0]
+        for other in policy.location_names:
+            if other.endswith("_SHARED") and other.split("_")[0] == prefix:
+                allowed.add(other)
+    return allowed
+
+
 def check_location(
     draft: PostDraft,
     plan_row: dict[str, str] | None,
@@ -472,20 +488,23 @@ def check_location(
             )
         )
 
-    text = _normalize(f"{draft.title}\n{draft.text}\n{draft.cta}")
+    text_raw = f"{draft.title}\n{draft.text}\n{draft.cta}"
+    allowed_codes = _allowed_location_codes(policy, draft_ids)
     allowed_aliases = [
         _normalize(alias)
-        for code in draft_ids
+        for code in allowed_codes
         for alias in policy.location_names.get(code, ())
     ]
     for code, aliases in policy.location_names.items():
-        if code in draft_ids:
+        if code in allowed_codes:
             continue
         for alias in aliases:
             alias_norm = _normalize(alias)
-            if len(alias_norm) < 4 or alias_norm not in text:
+            if len(alias_norm) < 4:
                 continue
             if any(alias_norm in allowed for allowed in allowed_aliases):
+                continue
+            if not contains_name(text_raw, alias):
                 continue
             issues.append(
                 _issue(
@@ -498,6 +517,55 @@ def check_location(
                 )
             )
             break
+    return issues
+
+
+def check_supply(
+    draft: PostDraft,
+    policy: ContentPolicy,
+    require: bool,
+) -> list[ValidationIssue]:
+    """Тема с подтверждением поставки: без наличия, с «уточняйте наличие»."""
+    if not require:
+        return []
+    severities = policy.fact_severities
+    issues: list[ValidationIssue] = []
+    normalized = _normalize(
+        f"{draft.title}\n{draft.text}\n{draft.cta}\n{draft.hashtags}"
+    )
+    for marker in policy.supply_confirmation_markers:
+        marker_norm = _normalize(marker)
+        if marker_norm and marker_norm in normalized:
+            issues.append(
+                _issue(
+                    severities,
+                    "policy",
+                    "unverified_availability",
+                    (
+                        f"Наличие не подтверждено: «{marker}». Используйте "
+                        f"«{AVAILABILITY_PHRASE}»"
+                    ),
+                    evidence=marker,
+                    default="error",
+                )
+            )
+            break
+    phrase = _normalize(AVAILABILITY_CONFIRMATION_PHRASE)
+    has_phrase = phrase in normalized or "наличие уточняйте" in normalized
+    if phrase and not has_phrase:
+        issues.append(
+            _issue(
+                severities,
+                "policy",
+                "missing_availability_disclaimer",
+                (
+                    "Нет формулировки "
+                    f"«{AVAILABILITY_CONFIRMATION_PHRASE}» для темы "
+                    "с подтверждением поставки"
+                ),
+                default="error",
+            )
+        )
     return issues
 
 
@@ -810,6 +878,8 @@ def validate_post_draft(
     today: date | None = None,
     policy_dir: Path | None = None,
     with_judge: bool = True,
+    require_supply_note: bool = False,
+    no_claims_as_warning: bool = False,
     recent_publications: list[dict[str, str]] | None = None,
 ) -> ValidationReport:
     """Прогоняет пост через все слои и возвращает отчёт с доказательствами."""
@@ -837,9 +907,18 @@ def validate_post_draft(
         facts,
         policy,
     )
-    issues.extend(check_facts(claims, facts, policy))
+    fact_issues = check_facts(claims, facts, policy)
+    if no_claims_as_warning:
+        fact_issues = [
+            replace(issue, severity="warning")
+            if issue.code == "no_claims_required"
+            else issue
+            for issue in fact_issues
+        ]
+    issues.extend(fact_issues)
     issues.extend(check_location(draft, plan_row, facts, policy))
     issues.extend(check_policy_text(draft, policy))
+    issues.extend(check_supply(draft, policy, require_supply_note))
     issues.extend(
         check_duplicate_recent(draft, recent_publications, policy)
     )

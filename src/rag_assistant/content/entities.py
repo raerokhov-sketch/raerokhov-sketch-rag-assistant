@@ -7,9 +7,9 @@ from difflib import SequenceMatcher
 from .safety import Issue
 
 ENTITY_LINE_MARKER = "ИСПОЛЬЗОВАННЫЕ_ПОЗИЦИИ:"
-_QUOTED = re.compile(r"[«\"]([^«»\"]{3,80})[»\"]")
 _PUNCTUATION = re.compile(r"[«»\"'`.,:;!?()\[\]{}—–-]+")
 _WORD = re.compile(r"[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]{3,}")
+_WORD_SPLIT = re.compile(r"[^0-9a-zа-я]+")
 # Корни товарных слов, которые часто появляются в галлюцинациях модели.
 PRODUCT_ROOTS = (
     "сельд",
@@ -39,6 +39,51 @@ PRODUCT_ROOTS = (
     "маслин",
     "веник",
 )
+# Окончания русских слов: нужны, чтобы сравнивать названия в падежах.
+_ENDINGS = (
+    "ого",
+    "его",
+    "ому",
+    "ему",
+    "ыми",
+    "ими",
+    "ами",
+    "ями",
+    "ией",
+    "иях",
+    "иям",
+    "ах",
+    "ях",
+    "ам",
+    "ям",
+    "ов",
+    "ев",
+    "ой",
+    "ей",
+    "ом",
+    "ем",
+    "им",
+    "ым",
+    "ий",
+    "ый",
+    "ая",
+    "ое",
+    "ые",
+    "ую",
+    "юю",
+    "ия",
+    "ье",
+    "ью",
+    "и",
+    "ы",
+    "а",
+    "я",
+    "у",
+    "ю",
+    "е",
+    "о",
+    "ь",
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +101,79 @@ def normalize_name(value: str) -> str:
     text = str(value or "").lower().replace("ё", "е").replace("\u00a0", " ")
     text = _PUNCTUATION.sub(" ", text)
     return " ".join(text.split())
+
+
+def _words(value: str) -> list[str]:
+    """Слова названия в нормализованном виде."""
+    return [word for word in _WORD_SPLIT.split(normalize_name(value)) if word]
+
+
+def _stem(word: str) -> str:
+    """Грубая основа слова: убирает падежное окончание."""
+    if len(word) <= 4:
+        return word
+    for ending in _ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= 3:
+            return word[: -len(ending)]
+    return word
+
+
+def _common_prefix(first: str, second: str) -> int:
+    limit = min(len(first), len(second))
+    index = 0
+    while index < limit and first[index] == second[index]:
+        index += 1
+    return index
+
+
+def words_match(first: str, second: str) -> bool:
+    """Совпадают ли слова с учётом падежных окончаний."""
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    return _stem(first) == _stem(second)
+
+
+def _sequence_contains(haystack: list[str], needle: list[str]) -> bool:
+    """Идут ли слова needle подряд внутри haystack (с учётом основ)."""
+    if not needle or len(needle) > len(haystack):
+        return False
+    for start in range(len(haystack) - len(needle) + 1):
+        if all(
+            words_match(haystack[start + offset], needle[offset])
+            for offset in range(len(needle))
+        ):
+            return True
+    return False
+
+
+def names_match(first: str, second: str) -> bool:
+    """Совпадают ли названия целиком или одно входит в другое подряд."""
+    first_words = _words(first)
+    second_words = _words(second)
+    if not first_words or not second_words:
+        return False
+    return _sequence_contains(first_words, second_words) or _sequence_contains(
+        second_words, first_words
+    )
+
+
+def contains_name(text: str, name: str) -> bool:
+    """Встречается ли название в тексте подряд, с учётом падежей."""
+    name_words = _words(name)
+    if not name_words or not any(len(word) >= 4 for word in name_words):
+        return False
+    return _sequence_contains(_words(text), name_words)
+
+
+def _tokens_cover(shorter: list[str], longer: list[str]) -> bool:
+    """Все ли слова короткого названия есть в длинном (порядок не важен)."""
+    if not shorter or not longer:
+        return False
+    if not any(len(word) >= 4 for word in shorter):
+        return False
+    return all(any(words_match(word, item) for item in longer) for word in shorter)
 
 
 def extract_declared_entities(text: str) -> tuple[list[str], str]:
@@ -85,18 +203,7 @@ def extract_declared_entities(text: str) -> tuple[list[str], str]:
             if item.strip()
         )
         cleaned = (cleaned[: match.start()] + cleaned[match.end() :]).strip()
-    return declared, cleaned
-
-
-def _tokens_cover(shorter: str, longer: str) -> bool:
-    """Все слова короткого названия есть в длинном (порядок не важен)."""
-    short_tokens = set(shorter.split())
-    long_tokens = set(longer.split())
-    if not short_tokens or not long_tokens:
-        return False
-    if len(shorter) < 8 and len(short_tokens) < 2:
-        return False
-    return short_tokens.issubset(long_tokens)
+    return list(dict.fromkeys(declared)), cleaned
 
 
 def find_canonical(candidate: str, known_names: list[str]) -> tuple[str, float]:
@@ -105,6 +212,7 @@ def find_canonical(candidate: str, known_names: list[str]) -> tuple[str, float]:
     if not normalized:
         return "", 0.0
 
+    candidate_words = _words(candidate)
     best_name = ""
     best_ratio = 0.0
     for name in known_names:
@@ -113,38 +221,17 @@ def find_canonical(candidate: str, known_names: list[str]) -> tuple[str, float]:
             continue
         if normalized == normalized_name:
             return name, 1.0
-        if len(normalized) >= 5 and (
-            normalized in normalized_name or normalized_name in normalized
+        name_words = _words(name)
+        if names_match(candidate, name):
+            return name, 0.95
+        if _tokens_cover(candidate_words, name_words) or _tokens_cover(
+            name_words, candidate_words
         ):
-            return name, max(best_ratio, 0.95)
-        if _tokens_cover(normalized, normalized_name) or _tokens_cover(
-            normalized_name, normalized
-        ):
-            return name, max(best_ratio, 0.92)
+            return name, 0.92
         ratio = SequenceMatcher(None, normalized, normalized_name).ratio()
         if ratio > best_ratio:
             best_name, best_ratio = name, ratio
     return best_name, best_ratio
-
-
-def _replacement_for(
-    candidate: str,
-    known_names: list[str],
-    categories: list[str],
-) -> str:
-    best_name, ratio = find_canonical(candidate, known_names)
-    if best_name and ratio >= 0.55:
-        return best_name
-    if categories:
-        normalized = normalize_name(candidate)
-        best_category = max(
-            categories,
-            key=lambda category: SequenceMatcher(
-                None, normalized, normalize_name(category)
-            ).ratio(),
-        )
-        return f"раздел «{best_category}»"
-    return "подтверждённую позицию из ассортимента"
 
 
 def _is_generic(candidate: str, known_names: list[str]) -> bool:
@@ -152,22 +239,29 @@ def _is_generic(candidate: str, known_names: list[str]) -> bool:
     normalized = normalize_name(candidate)
     if not normalized or len(normalized.split()) > 2:
         return False
-    matches = [
-        name for name in known_names if normalized in normalize_name(name)
-    ]
-    return len(matches) >= 2
+    words = _words(candidate)
+    if not words:
+        return False
+    matches = 0
+    for name in known_names:
+        name_words = _words(name)
+        if all(any(words_match(word, item) for item in name_words) for word in words):
+            matches += 1
+    return matches >= 2
 
 
 def _is_protected(candidate: str, protected: list[str]) -> bool:
-    """Названия локаций и контакты не являются товарами или услугами."""
-    normalized = normalize_name(candidate)
-    if not normalized:
+    """Названия локаций, контакты и общие слова не являются товарами."""
+    candidate_words = _words(candidate)
+    if not candidate_words:
         return True
     for item in protected:
-        protected_name = normalize_name(item)
-        if protected_name and (
-            normalized in protected_name or protected_name in normalized
-        ):
+        item_words = _words(item)
+        if not item_words:
+            continue
+        if _sequence_contains(item_words, candidate_words):
+            return True
+        if _sequence_contains(candidate_words, item_words):
             return True
     return False
 
@@ -178,11 +272,12 @@ def replace_unknown_entities(
     categories: list[str],
     protected: list[str] | None = None,
 ) -> EntityResult:
-    """Заменяет неподтверждённые названия на подтверждённые позиции.
+    """Сверяет заявленные моделью позиции и помечает неизвестные названия.
 
-    Проверяются явно заявленные моделью позиции
-    (``ИСПОЛЬЗОВАННЫЕ_ПОЗИЦИИ:``) и все названия в кавычках.
-    Названия локаций и общие слова категорий не заменяются.
+    Проверяются только позиции из служебной строки
+    ``ИСПОЛЬЗОВАННЫЕ_ПОЗИЦИИ:``. Известные названия в падежах приводятся к
+    каноническому виду, неизвестные не заменяются случайной позицией каталога,
+    а остаются в тексте с замечанием для ручной проверки.
     """
     protected_names = protected or []
     declared, cleaned = extract_declared_entities(text)
@@ -190,53 +285,39 @@ def replace_unknown_entities(
     replaced: list[tuple[str, str]] = []
     issues: list[Issue] = []
 
-    candidates: list[str] = list(declared)
-    candidates.extend(_QUOTED.findall(cleaned))
-
-    for candidate in candidates:
+    for candidate in declared:
         if _is_protected(candidate, protected_names):
             continue
         if _is_generic(candidate, known_names):
             continue
         canonical, ratio = find_canonical(candidate, known_names)
         if canonical and ratio >= 0.9:
-            if candidate != canonical and candidate in cleaned:
-                cleaned = cleaned.replace(candidate, canonical)
-                fixes.append(
-                    f"название «{candidate}» приведено к подтверждённому "
-                    f"«{canonical}»"
-                )
+            if candidate != canonical:
+                pattern = re.compile(re.escape(candidate), re.IGNORECASE)
+                if pattern.search(cleaned):
+                    cleaned = pattern.sub(canonical, cleaned)
+                    fixes.append(
+                        f"название «{candidate}» приведено к подтверждённому "
+                        f"«{canonical}»"
+                    )
             continue
 
-        replacement = _replacement_for(candidate, known_names, categories)
-        pattern = re.compile(re.escape(candidate), re.IGNORECASE)
-        occurrences = len(pattern.findall(cleaned))
-        if occurrences:
-            cleaned = pattern.sub(replacement, cleaned)
-            fixes.append(
-                f"название «{candidate}» отсутствует в entity_name базы знаний: "
-                f"заменено на {replacement} (причина: нет подтверждённой позиции)"
+        fixes.append(
+            f"название «{candidate}» отсутствует в entity_name базы знаний: "
+            "оставлено без изменений (нужен ручной фактчек)"
+        )
+        severity = "critical" if not known_names and not categories else "warning"
+        issues.append(
+            Issue(
+                code="unknown_entity",
+                severity=severity,
+                message=(
+                    f"Название «{candidate}» не найдено в базе знаний — "
+                    "проверьте вручную"
+                ),
+                fragment=candidate,
             )
-            replaced.append((candidate, replacement))
-        else:
-            fixes.append(
-                f"позиция «{candidate}» отсутствует в entity_name базы знаний "
-                f"и не найдена в тексте; используйте {replacement}"
-            )
-            replaced.append((candidate, replacement))
-
-        if not known_names and not categories:
-            issues.append(
-                Issue(
-                    code="unknown_entity",
-                    severity="critical",
-                    message=(
-                        f"«{candidate}» нет в базе знаний, подтверждённых "
-                        "категорий тоже нет — нужен уточняющий вопрос"
-                    ),
-                    fragment=candidate,
-                )
-            )
+        )
 
     return EntityResult(
         text=cleaned,

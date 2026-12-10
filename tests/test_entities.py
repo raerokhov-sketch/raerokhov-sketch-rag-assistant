@@ -40,7 +40,7 @@ class NormalizationTests(unittest.TestCase):
 
 
 class ReplacementTests(unittest.TestCase):
-    def test_unknown_product_is_replaced_with_category(self) -> None:
+    def test_unknown_declared_entity_is_not_replaced(self) -> None:
         result = replace_unknown_entities(
             "Попробуйте свежие креветки\n"
             f"{ENTITY_LINE_MARKER} Свежие креветки",
@@ -48,9 +48,42 @@ class ReplacementTests(unittest.TestCase):
             CATEGORIES,
         )
 
-        self.assertNotIn("креветк", result.text.lower())
-        self.assertIn("раздел", result.text)
-        self.assertTrue(any("отсутствует в entity_name" in fix for fix in result.fixes))
+        self.assertIn("креветк", result.text.lower())
+        self.assertNotIn("раздел", result.text)
+        self.assertTrue(
+            any("оставлено без изменений" in fix for fix in result.fixes)
+        )
+        self.assertEqual(
+            [issue.code for issue in result.issues], ["unknown_entity"]
+        )
+
+    def test_brand_case_forms_are_protected(self) -> None:
+        protected = ["Жидкий хлеб — Лукьяново", "Жидкий хлеб"]
+        for phrase in ("Жидким хлебом", "Жидком хлебе", "Жидкого хлеба"):
+            with self.subTest(phrase=phrase):
+                result = replace_unknown_entities(
+                    f"Зимний уют с {phrase}\n{ENTITY_LINE_MARKER} {phrase}",
+                    ["IPA Starovar"],
+                    ["розлив"],
+                    protected,
+                )
+
+                self.assertIn(phrase, result.text)
+                self.assertEqual(result.fixes, ())
+                self.assertEqual(result.issues, ())
+
+    def test_bread_sticks_are_not_brand(self) -> None:
+        result = replace_unknown_entities(
+            f"Палочки\n{ENTITY_LINE_MARKER} хлебные палочки",
+            ["IPA Starovar"],
+            ["розлив"],
+            ["Жидкий хлеб — Лукьяново", "Жидкий хлеб"],
+        )
+
+        self.assertNotIn("раздел", result.text)
+        self.assertEqual(
+            [issue.code for issue in result.issues], ["unknown_entity"]
+        )
 
     def test_known_product_is_kept_and_normalized(self) -> None:
         result = replace_unknown_entities(

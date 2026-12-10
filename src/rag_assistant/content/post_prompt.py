@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from ..knowledge.locations import LOCATION_TK, ZH_LOCATIONS, hashtag_allowed_for
+from .entities import contains_name
 from .facts import Facts
 
 _DATE_IN_TEXT = re.compile(r"\d{2}\.\d{2}(?:\.\d{4})?")
@@ -16,6 +17,21 @@ TEMPLATES_WARNING = (
     "06_Шаблоны постов/08_Примеры постов недоступны: "
     "использован нейтральный тон."
 )
+PUBLICATION_TIME_RULE = (
+    "Не указывай дату и время публикации: их задаёт план или человек. "
+    "В тексте не должно быть выдуманных дат и часов."
+)
+CATALOG_MISS_RULE = (
+    "Позиции из идеи нет в каталоге: не называй конкретный товар, цену "
+    "и наличие, не подставляй другой товар. Напиши пост по теме без "
+    "утверждений о наличии."
+)
+SUPPLY_CONFIRMATION_RULE = (
+    "Тема требует подтверждения поставки: используй формулировку "
+    "«Наличие уточняйте перед поездкой», не пиши «свежие», «в наличии», "
+    "«поступили» и другие маркеры наличия."
+)
+TOPICS_LIMIT = 10
 
 
 @dataclass(frozen=True)
@@ -30,6 +46,7 @@ class PromptFacts:
     hashtags: tuple[str, ...] = ()
     season_note: str = ""
     templates: str = ""
+    topics: tuple[dict, ...] = ()
     warnings: tuple[str, ...] = ()
 
 
@@ -96,6 +113,55 @@ def _actual_promotions(
     return tuple(actual)
 
 
+def _norm(text: object) -> str:
+    """Нормализация фразы для поиска триггеров поставки."""
+    return " ".join(str(text or "").lower().replace("ё", "е").split())
+
+
+def supply_note_required(plan_row: dict, facts: Facts, triggers) -> bool:
+    """Нужно ли подтверждение поставки по заметке из листа идей."""
+    values = [_norm(trigger) for trigger in triggers if _norm(trigger)]
+    if not values:
+        return False
+    fields = _norm(
+        " ".join(
+            str(plan_row.get(key, "")) for key in ("topic", "idea", "notes")
+        )
+    )
+    if any(contains_name(fields, trigger) for trigger in values):
+        return True
+    idea_words = [
+        word
+        for word in _norm(
+            f"{plan_row.get('topic', '')} {plan_row.get('idea', '')}"
+        ).split()
+        if len(word) >= 4
+    ]
+    if not idea_words:
+        return False
+    for row in facts.topics:
+        name_words = [
+            word
+            for word in _norm(row.get("entity_name", "")).split()
+            if len(word) >= 4
+        ]
+        if not name_words:
+            continue
+        related = any(
+            word in name_word or name_word in word
+            for word in idea_words
+            for name_word in name_words
+        )
+        if not related:
+            continue
+        notes = _norm(
+            " ".join(str(note) for note in (row.get("notes") or ()))
+        )
+        if any(contains_name(notes, trigger) for trigger in values):
+            return True
+    return False
+
+
 def collect_prompt_facts(
     plan_row: dict[str, str],
     facts: Facts,
@@ -103,6 +169,8 @@ def collect_prompt_facts(
     platform: str,
     today: date,
     templates: str = "",
+    catalog_miss: bool = False,
+    require_supply_note: bool = False,
 ) -> PromptFacts:
     """Фильтрует facts по локации, активности, сроку акции и платформе."""
     post_date = _post_date(plan_row, today)
@@ -136,6 +204,16 @@ def collect_prompt_facts(
         warnings.append("Нет разрешённых хештегов для платформы/локации.")
     if not templates:
         warnings.append(TEMPLATES_WARNING)
+    if catalog_miss:
+        warnings.append(
+            "В каталоге не найдено позиции из идеи: пост без утверждения "
+            "наличия и цены."
+        )
+    if require_supply_note:
+        warnings.append(
+            "Тема требует подтверждения поставки: используйте "
+            "«Наличие уточняйте перед поездкой»."
+        )
     profile = {
         key: str(facts.profile.get(key, "")).strip()
         for key in ("address", "hours", "phone", "telegram", "booking_url")
@@ -149,6 +227,7 @@ def collect_prompt_facts(
         cta=tuple(facts.all_cta()),
         hashtags=hashtags,
         season_note=facts.season_note,
+        topics=tuple(facts.topics[:TOPICS_LIMIT]),
         templates=templates,
         warnings=tuple(dict.fromkeys(warnings)),
     )
@@ -203,6 +282,17 @@ def _promotions_block(promotions: tuple[dict, ...]) -> list[str]:
     return lines
 
 
+def _topics_block(topics: tuple[dict, ...]) -> list[str]:
+    lines: list[str] = []
+    for row in topics:
+        name = str(row.get("entity_name", "")).strip()
+        notes = " ".join(str(note) for note in (row.get("notes") or ()))
+        if not name and not notes:
+            continue
+        lines.append(f"- {name}" + (f": {notes}" if notes else ""))
+    return lines
+
+
 def build_post_prompt(
     plan_row: dict[str, str],
     facts: Facts,
@@ -213,6 +303,9 @@ def build_post_prompt(
     min_chars: int = 200,
     required_disclaimers: tuple[str, ...] = (),
     recent_publications: tuple[dict[str, str], ...] = (),
+    catalog_miss: bool = False,
+    require_supply_note: bool = False,
+    supply_markers: tuple[str, ...] = (),
 ) -> tuple[str, str]:
     """Возвращает system и user промпта; только подтверждённые факты."""
     post_date = _post_date(plan_row, today)
@@ -222,7 +315,14 @@ def build_post_prompt(
         platform=platform,
         today=today,
         templates=templates,
+        catalog_miss=catalog_miss,
+        require_supply_note=require_supply_note,
     )
+    supply_rule_text = SUPPLY_CONFIRMATION_RULE
+    if supply_markers:
+        supply_rule_text += " Маркеры наличия: " + ", ".join(
+            f"«{marker}»" for marker in supply_markers
+        ) + "."
     system = (
         "Ты — редактор контента для соцсетей.\n"
         "Используй только факты из блока «Подтверждённые факты».\n"
@@ -231,6 +331,7 @@ def build_post_prompt(
         '"cta": "...", "visual_description": "...", "notes": "..."}\n\n'
         "Запрещено:\n"
         "- придумывать цены, акции, услуги, товары, сроки, адреса, часы;\n"
+        "- придумывать дату и время публикации;\n"
         "- не упоминать «сайт» (есть только онлайн-запись по ссылке из профиля);\n"
         "- агрессивный CTA («успей», «только сегодня», «последний шанс»);\n"
         "- медицинские обещания и гарантии результата;\n"
@@ -241,8 +342,8 @@ def build_post_prompt(
         "Все цены указаны в рублях. Пиши цену в формате '700 ₽'. "
         "Не переводи и не пересчитывай, не округляй, не придумывай "
         "цены, скидки и комплекты.\n"
-        "Назови минимум один активный товар (для ZH) или услугу (для TK), "
-        "связанные с темой, с точным названием и ценой.\n"
+        "Назови минимум один активный товар или услугу, связанные с темой, "
+        "с точным названием и ценой, если они есть в подтверждённых фактах.\n"
         "CTA — только один, только из разрешённого списка; не используй "
         "«ссылка в профиле», «по ссылке в профиле», "
         "«делитесь в комментариях», «пишите в комментариях».\n"
@@ -258,6 +359,9 @@ def build_post_prompt(
             if required_disclaimers
             else ""
         )
+        + (CATALOG_MISS_RULE + "\n" if catalog_miss else "")
+        + (supply_rule_text + "\n" if require_supply_note else "")
+        + PUBLICATION_TIME_RULE + "\n"
         + f"{VISUAL_RULE}\n"
         "visual_description — один конкретный кадр, не серия и не «примеры работ», "
         "если фото нет.\n"
@@ -287,6 +391,9 @@ def build_post_prompt(
     if prepared.promotions:
         blocks.append("Действующие акции:")
         blocks.extend(_promotions_block(prepared.promotions))
+    if prepared.topics:
+        blocks.append("Темы и подсказки из базы знаний:")
+        blocks.extend(_topics_block(prepared.topics))
     if prepared.cta:
         blocks.append("Разрешённые CTA:")
         blocks.extend(f"- {item}" for item in prepared.cta)
@@ -340,6 +447,9 @@ def build_post_prompt(
             "- Хештеги — 3–4 только из разрешённого списка; без адресных тегов.",
             "- Не добавляй факты, которых нет выше.",
             "- Если данных не хватает — не придумывай, укажи в notes.",
+            PUBLICATION_TIME_RULE,
+            *([CATALOG_MISS_RULE] if catalog_miss else []),
+            *([supply_rule_text] if require_supply_note else []),
             VISUAL_RULE,
         ]
     )

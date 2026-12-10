@@ -122,6 +122,39 @@ class StopWordTests(unittest.TestCase):
         self.assertTrue(result.fixes)
 
 
+class AvailabilityTests(unittest.TestCase):
+    def test_claim_is_rewritten_instead_of_mid_sentence(self) -> None:
+        result = sanitize_text(
+            "У нас есть в наличии: веник дубовый. Приходите за вениками.",
+            location_id=LOCATION_ZH_L,
+        )
+
+        self.assertNotIn("У нас Наличие", result.text)
+        self.assertIn("Веник дубовый", result.text)
+        self.assertIn("Наличие уточняйте перед поездкой", result.text)
+        self.assertEqual(
+            result.text.count("Наличие уточняйте перед поездкой"), 1
+        )
+        self.assertTrue(
+            any(
+                "формулировка о наличии заменена" in fix
+                for fix in result.fixes
+            )
+        )
+
+    def test_existing_neutral_phrase_is_not_duplicated(self) -> None:
+        result = sanitize_text(
+            "Веник дубовый есть в наличии. "
+            "Наличие уточняйте перед поездкой.",
+            location_id=LOCATION_ZH_L,
+        )
+
+        self.assertNotIn("есть в наличии", result.text)
+        self.assertEqual(
+            result.text.count("Наличие уточняйте перед поездкой"), 1
+        )
+
+
 class ProductTests(unittest.TestCase):
     def test_unknown_products_are_detected(self) -> None:
         unknown = find_unknown_products(

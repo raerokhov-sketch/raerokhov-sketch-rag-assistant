@@ -439,5 +439,39 @@ class PostGeneratorTests(unittest.TestCase):
         self.assertIn("адресные", draft.notes)
 
 
+    def test_catalog_miss_is_passed_to_prompt_and_notes(self) -> None:
+        captured: list = []
+        draft = generate_post(
+            PLAN,
+            facts=_facts(),
+            llm=_llm(_response(), captured),
+            today=TODAY,
+            catalog_miss=True,
+        )
+
+        self.assertIn("Позиции из идеи нет в каталоге", captured[0][0])
+        self.assertIn("В каталоге не найдено", draft.notes)
+
+    def test_supply_note_rule_from_plan_note(self) -> None:
+        captured: list = []
+        draft = generate_post(
+            {**PLAN_ZH, "notes": "подтвердить поставку"},
+            facts=_zh_facts(),
+            llm=_llm(
+                _response(
+                    title="Дрова к выходным",
+                    text="Дрова — 700 ₽ за упаковку. " * 8,
+                    hashtags="#РазливноеЛукьяново #Крафт #РядомСерпуховом",
+                    cta="Наличие уточняйте перед поездкой.",
+                ),
+                captured,
+            ),
+            today=TODAY,
+        )
+
+        self.assertIn("Тема требует подтверждения поставки", captured[0][0])
+        self.assertIn("свежие", captured[0][0])
+        self.assertIn("подтверждения поставки", draft.notes)
+
 if __name__ == "__main__":
     unittest.main()

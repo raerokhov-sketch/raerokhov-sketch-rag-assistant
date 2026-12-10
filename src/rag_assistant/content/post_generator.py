@@ -17,7 +17,12 @@ from .policies import (
     niche_for_location,
 )
 from .post_pipeline import build_post_draft
-from .post_prompt import PromptFacts, build_post_prompt, collect_prompt_facts
+from .post_prompt import (
+    PromptFacts,
+    build_post_prompt,
+    collect_prompt_facts,
+    supply_note_required,
+)
 
 LLMCallable = Callable[[str, str, float], str]
 
@@ -302,6 +307,9 @@ def generate_post(
     style_examples: str = "",
     style_warnings: tuple[str, ...] = (),
     recent_publications: Sequence[dict[str, str]] = (),
+    catalog_miss: bool = False,
+    require_supply_note: bool | None = None,
+    extra_warnings: tuple[str, ...] = (),
 ) -> PostDraft:
     """Генерирует PostDraft по строке листа 12; Sheets не пишет."""
     status = str(plan_row.get("status", "")).strip().lower()
@@ -331,12 +339,18 @@ def generate_post(
         platform=platform,
         today=post_date,
     )
+    if require_supply_note is None:
+        require_supply_note = supply_note_required(
+            plan_row, facts, policy.supply_note_triggers
+        )
     prompt_facts = collect_prompt_facts(
         plan_row,
         facts,
         platform=platform,
         today=post_date,
         templates=style_examples,
+        catalog_miss=catalog_miss,
+        require_supply_note=require_supply_note,
     )
     system, user = build_post_prompt(
         plan_row,
@@ -347,6 +361,9 @@ def generate_post(
         min_chars=min_chars,
         required_disclaimers=required_disclaimers,
         recent_publications=tuple(recent_publications),
+        catalog_miss=catalog_miss,
+        require_supply_note=require_supply_note,
+        supply_markers=policy.supply_confirmation_markers,
     )
     call = llm or _default_llm
     try:
@@ -356,7 +373,7 @@ def generate_post(
     except Exception as exc:
         raise PostGenerationError(f"LLM недоступна: {exc}") from exc
 
-    warnings: list[str] = list(style_warnings)
+    warnings: list[str] = [*style_warnings, *extra_warnings]
     data = _extract_json(raw)
     title, text, hashtags, cta, visual, _notes_value = _process_fields(
         data,

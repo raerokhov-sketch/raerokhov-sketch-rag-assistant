@@ -64,6 +64,8 @@ fact_severities:
   bureaucratic_word: warning
   aggressive_cta: error
   duplicate_recent: warning
+  unverified_availability: error
+  missing_availability_disclaimer: error
 
 claim_severity:
   price: error

@@ -372,6 +372,9 @@ def _build_policy(
         supply_confirmation_markers=_string_list(
             config, "supply_confirmation_markers"
         ),
+        niche_markers=_string_list(config, "niche_markers"),
+        content_generic_words=_string_list(config, "content_generic_words"),
+        supply_note_triggers=_string_list(config, "supply_note_triggers"),
         bureaucratic_words=_string_list(config, "bureaucratic_words"),
         aggressive_cta=_string_list(config, "aggressive_cta"),
         required_fields=_string_list(
@@ -547,6 +550,123 @@ def supply_confirmation_markers_for_location(
     except PolicyError:
         return ()
     return policy.supply_confirmation_markers
+
+
+def _brand_codes(codes, known_codes):
+    """Коды локации плюс общий бренд той же группы (``*_SHARED``)."""
+    allowed = set(codes)
+    for code in codes:
+        if code.endswith("_SHARED"):
+            continue
+        prefix = code.split("_")[0]
+        for other in known_codes:
+            if other.endswith("_SHARED") and other.split("_")[0] == prefix:
+                allowed.add(other)
+    return allowed
+
+
+def location_brand_codes(location_id, *, policy_dir=DEFAULT_POLICY_DIR):
+    """Коды локации и общего бренда для проверки названий из YAML."""
+    key = " ".join(str(location_id or "").split())
+    if not key:
+        return ()
+    try:
+        common = _read_yaml(Path(policy_dir) / COMMON_POLICY_FILE)
+    except PolicyError:
+        return ()
+    _niches, names, _hashtag_niches = _locations(common)
+    parsed = parse_locations(key)
+    if not parsed and key in names:
+        parsed = [key]
+    return tuple(sorted(_brand_codes(parsed, names)))
+
+
+def location_names_for_location(location_id, *, policy_dir=DEFAULT_POLICY_DIR):
+    """Названия локации и её бренда из ``quality_gate.yaml``."""
+    codes = location_brand_codes(location_id, policy_dir=policy_dir)
+    if not codes:
+        return ()
+    try:
+        common = _read_yaml(Path(policy_dir) / COMMON_POLICY_FILE)
+    except PolicyError:
+        return ()
+    _niches, names, _hashtag_niches = _locations(common)
+    result = []
+    for code in codes:
+        for name in names.get(code, ()):
+            if name and name not in result:
+                result.append(name)
+    return tuple(result)
+
+
+def content_generic_words_for_location(location_id, *, policy_dir=DEFAULT_POLICY_DIR):
+    """Общие слова ниши (например, «салон», «магазин») из её YAML."""
+    try:
+        niche = niche_for_location(location_id, policy_dir=policy_dir)
+        policy = load_content_policy(niche, policy_dir=policy_dir)
+    except PolicyError:
+        return ()
+    return policy.content_generic_words
+
+
+def supply_note_triggers_for_location(location_id, *, policy_dir=DEFAULT_POLICY_DIR):
+    """Признаки «публикуй после подтверждения поставки» из YAML ниши."""
+    try:
+        niche = niche_for_location(location_id, policy_dir=policy_dir)
+        policy = load_content_policy(niche, policy_dir=policy_dir)
+    except PolicyError:
+        return ()
+    return policy.supply_note_triggers
+
+
+def _marker_words(policy):
+    markers = policy.niche_markers or (
+        *policy.service_markers,
+        *policy.product_markers,
+        *policy.specific_product_markers,
+    )
+    return tuple(
+        " ".join(str(marker).lower().replace("ё", "е").split())
+        for marker in markers
+        if str(marker).strip()
+    )
+
+
+def foreign_niche_markers(text, location_id, *, policy_dir=DEFAULT_POLICY_DIR):
+    """Маркеры чужих ниш, найденные в идее; пусто, если тема своя."""
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return ()
+    try:
+        own_niche = niche_for_location(location_id, policy_dir=policy_dir)
+        own_policy = load_content_policy(own_niche, policy_dir=policy_dir)
+    except PolicyError:
+        return ()
+    if any(marker in normalized for marker in _marker_words(own_policy)):
+        return ()
+    found = []
+    for path in sorted(Path(policy_dir).glob("*.yaml")):
+        if path.name == COMMON_POLICY_FILE:
+            continue
+        try:
+            data = _read_yaml(path)
+        except PolicyError:
+            continue
+        niche = str(data.get("niche", "")).strip()
+        if not niche or niche == own_niche:
+            continue
+        markers = _string_list(data, "niche_markers")
+        if not markers:
+            markers = (
+                *_string_list(data, "service_markers"),
+                *_string_list(data, "product_markers"),
+                *_string_list(data, "specific_product_markers"),
+            )
+        for marker in markers:
+            value = " ".join(str(marker).lower().replace("ё", "е").split())
+            if value and value in normalized and marker not in found:
+                found.append(marker)
+    return tuple(found)
 
 
 def clear_policy_cache() -> None:
