@@ -79,6 +79,58 @@ def test_next_post_and_pub_id_and_idea():
     assert idea.idea == "пост про креветки"
 
 
+def test_plan_phrases_with_service_words_mean_plan() -> None:
+    for text in (
+        "на сегодня по плану",
+        "на завтра по плану",
+        "пост на сегодня",
+        "пост на завтра",
+        "сегодня по плану",
+        "план на сегодня",
+        "сделай пост на сегодня",
+    ):
+        request = detect_post_request(text, today=TODAY)
+        assert request.kind == POST_SOURCE_PLAN, text
+    assert detect_post_request("сделай пост на сегодня", today=TODAY).date == TODAY
+    assert detect_post_request("на завтра по плану", today=TODAY).date == date(
+        2026, 12, 11
+    )
+    assert detect_post_request("пост на завтра", today=TODAY).date == date(
+        2026, 12, 11
+    )
+
+
+def test_tomorrow_phrases_with_polite_words_mean_tomorrow() -> None:
+    for text in (
+        "сделаем пост на завтра",
+        "давай сделаем пост на завтра",
+        "хочу пост на завтра",
+        "дайте пост на завтра",
+        "давай на завтра",
+    ):
+        request = detect_post_request(text, today=TODAY)
+        assert request.kind == POST_SOURCE_PLAN, text
+        assert request.date == date(2026, 12, 11), text
+
+
+def test_plan_phrase_with_date_inside_is_parsed() -> None:
+    request = detect_post_request("на 11 декабря по плану", today=TODAY)
+
+    assert request.kind == POST_SOURCE_PLAN
+    assert request.date == date(2026, 12, 11)
+
+
+def test_phrase_with_topic_stays_idea() -> None:
+    for text in (
+        "на сегодня про креветки",
+        "пост про креветки",
+        "сделай пост про веники",
+    ):
+        request = detect_post_request(text, today=TODAY)
+        assert request.kind == POST_SOURCE_IDEA, text
+        assert request.idea == text
+
+
 def test_rows_for_date_filters_location_and_date():
     rows = [
         _row("2026-12-11"),

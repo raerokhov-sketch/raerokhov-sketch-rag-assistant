@@ -1,6 +1,7 @@
 """Content Quality Gate: слои проверки, решение и отчёт."""
 
 import re
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
@@ -28,10 +29,18 @@ from .quality_models import (
     ValidationIssue,
     ValidationReport,
 )
+from .validators import validate_entities
 
 _HASHTAG = re.compile(r"#[^\s#]+")
 _EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _CAPS_WORD = re.compile(r"\b[А-ЯЁA-Z]{4,}\b")
+# Названия из базы знаний могут содержать короткие аббревиатуры («ИПА», «ГОСТ»),
+# поэтому защищённые слова собираются токенами от двух символов.
+_CAPS_TOKEN = re.compile(r"\b[А-ЯЁA-Z]{2,}\b")
+# Минимальная длина очищенного текста для сравнения на повтор: короткие
+# остатки после вырезания CTA и обязательных фраз сравнивать бессмысленно.
+_DUPLICATE_TITLE_MIN_CHARS = 12
+_DUPLICATE_TEXT_MIN_CHARS = 40
 _DEDICATED_FIELDS = frozenset(
     {"title", "text", "cta", "hashtags", "date", "platform", "format"}
 )
@@ -254,15 +263,47 @@ def _similarity(first: str, second: str) -> float:
     return SequenceMatcher(None, _normalize(first), _normalize(second)).ratio()
 
 
+def _strip_boilerplate(value: str, markers: Sequence[str]) -> str:
+    """Убирает хештеги и служебные фразы, чтобы сравнивать только содержание."""
+    cleaned = _HASHTAG.sub(" ", str(value or ""))
+    for marker in markers:
+        token = str(marker or "").strip()
+        if token:
+            cleaned = re.sub(re.escape(token), " ", cleaned, flags=re.IGNORECASE)
+    return _normalize(cleaned)
+
+
+def _duplicate_markers(policy: ContentPolicy, *extra: str) -> list[str]:
+    """Служебные фразы политики и переданные CTA, исключаемые из сравнения."""
+    return [
+        policy.age_marker,
+        *policy.required_disclaimers,
+        AVAILABILITY_PHRASE,
+        AVAILABILITY_CONFIRMATION_PHRASE,
+        *extra,
+    ]
+
+
 def check_duplicate_recent(
     draft: PostDraft,
     recent_publications: list[dict[str, str]] | None,
     policy: ContentPolicy,
 ) -> list[ValidationIssue]:
-    """Ищет близкие повторы темы/заголовка/CTA среди недавних публикаций."""
+    """Ищет близкие повторы заголовка и текста среди недавних публикаций.
+
+    CTA и тема не сравниваются: CTA выдаётся из листа 05 общим для постов
+    локации, а тема плана может повторяться у разных публикаций. Перед
+    сравнением из обоих текстов вырезаются CTA, обязательные дисклеймеры,
+    пометка 18+ и стандартная фраза о наличии, поэтому шаблонные совпадения
+    повтором не считаются.
+    """
     if not recent_publications:
         return []
     threshold = policy.decision.duplicate_threshold
+    fields = (
+        ("title", "заголовок", _DUPLICATE_TITLE_MIN_CHARS),
+        ("text", "текст", _DUPLICATE_TEXT_MIN_CHARS),
+    )
     issues: list[ValidationIssue] = []
     for publication in recent_publications:
         if str(publication.get("location_id", "")).strip() != str(
@@ -274,14 +315,15 @@ def check_duplicate_recent(
             and publication.get("publication_id") == draft.publication_id
         ):
             continue
-        for field_name, label in (
-            ("topic", "тема"),
-            ("title", "заголовок"),
-            ("cta", "CTA"),
-        ):
-            current = str(getattr(draft, field_name, "") or "")
-            previous = str(publication.get(field_name, "") or "")
-            if not current.strip() or not previous.strip():
+        markers = _duplicate_markers(
+            policy,
+            draft.cta,
+            str(publication.get("cta", "")),
+        )
+        for field_name, label, minimum in fields:
+            current = _strip_boilerplate(getattr(draft, field_name, ""), markers)
+            previous = _strip_boilerplate(publication.get(field_name, ""), markers)
+            if len(current) < minimum or len(previous) < minimum:
                 continue
             score = _similarity(current, previous)
             if score < threshold:
@@ -520,6 +562,26 @@ def check_location(
     return issues
 
 
+def check_entity_names(
+    draft: PostDraft,
+    facts: Facts,
+    policy: ContentPolicy,
+) -> list[ValidationIssue]:
+    """Названия в кавычках должны быть подтверждены базой знаний."""
+    text = "\n".join([draft.title or "", draft.text or "", draft.cta or ""])
+    known = [*facts.entity_names(), *facts.protected_names()]
+    return [
+        _issue(
+            policy.fact_severities,
+            "factual",
+            issue.code,
+            issue.message,
+            evidence=issue.fragment,
+        )
+        for issue in validate_entities(text, known, facts.categories())
+    ]
+
+
 def check_supply(
     draft: PostDraft,
     policy: ContentPolicy,
@@ -658,10 +720,34 @@ def check_policy_text(
     return issues
 
 
+def _protected_caps_words(facts: Facts | None) -> frozenset[str]:
+    """Собирает слова названий из базы знаний, которые не считаются КАПСом.
+
+    Источник — только подтверждённые данные локации: названия позиций,
+    категории, производители, CTA и хештеги. Бизнес-списков в коде нет.
+    """
+    if facts is None:
+        return frozenset()
+    values: list[str] = []
+    rows = (*facts.services, *facts.products, *facts.promotions, *facts.topics)
+    for row in rows:
+        for key in ("entity_name", "category", "subcategory", "producer"):
+            values.append(str(row.get(key, "")))
+    values.extend(str(item) for item in facts.cta)
+    values.extend(str(tag) for tag, _geo in facts.hashtags)
+    values.append(str(facts.profile.get("entity_name", "")))
+    words: set[str] = set()
+    for value in values:
+        words.update(_CAPS_TOKEN.findall(value))
+    return frozenset(words)
+
+
 def check_brand_voice(
     draft: PostDraft,
     policy: ContentPolicy,
     judge: JudgeResult | None,
+    *,
+    protected_caps: Sequence[str] = (),
 ) -> list[ValidationIssue]:
     """Проверяет тон, канцелярит, агрессивные CTA и сигналы judge."""
     severities = policy.fact_severities
@@ -697,7 +783,11 @@ def check_brand_voice(
     text = draft.text or ""
     exclamations = text.count("!")
     emojis = len(_EMOJI.findall(text))
-    caps_words = _CAPS_WORD.findall(text)
+    protected = {str(word) for word in protected_caps if str(word).strip()}
+    caps_source = _HASHTAG.sub(" ", text)
+    caps_words = [
+        word for word in _CAPS_WORD.findall(caps_source) if word not in protected
+    ]
     details: list[str] = []
     if exclamations > rule.max_exclamations:
         details.append(f"«!» — {exclamations} при лимите {rule.max_exclamations}")
@@ -906,6 +996,7 @@ def validate_post_draft(
         f"{draft.title}\n{draft.text}\n{draft.cta}",
         facts,
         policy,
+        post_date=_parse_date(draft.date) or validation_today,
     )
     fact_issues = check_facts(claims, facts, policy)
     if no_claims_as_warning:
@@ -916,6 +1007,7 @@ def validate_post_draft(
             for issue in fact_issues
         ]
     issues.extend(fact_issues)
+    issues.extend(check_entity_names(draft, facts, policy))
     issues.extend(check_location(draft, plan_row, facts, policy))
     issues.extend(check_policy_text(draft, policy))
     issues.extend(check_supply(draft, policy, require_supply_note))
@@ -931,7 +1023,14 @@ def validate_post_draft(
             facts_context=_facts_context(facts),
             chat=judge,
         )
-    issues.extend(check_brand_voice(draft, policy, judge_result))
+    issues.extend(
+        check_brand_voice(
+            draft,
+            policy,
+            judge_result,
+            protected_caps=_protected_caps_words(facts),
+        )
+    )
 
     decision, score = compute_decision(issues, judge_result, policy)
     needs_revision_threshold = policy.scoring.thresholds.get("needs_revision", 60.0)

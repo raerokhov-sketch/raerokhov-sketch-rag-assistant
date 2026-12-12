@@ -54,6 +54,76 @@ NEXT_PHRASES = {
     "ближайший пост",
     "пост следующий",
 }
+# Служебные слова запроса «сделай пост по плану»: если после их удаления
+# остаётся только указание дня, запрос трактуется как «пост по плану», а не
+# как тема. Это языковые слова, а не бизнес-данные.
+SERVICE_WORDS = frozenset(
+    {
+        "на",
+        "по",
+        "в",
+        "с",
+        "к",
+        "мне",
+        "нужен",
+        "нужна",
+        "нужно",
+        "нужны",
+        "сделай",
+        "сделать",
+        "сделаем",
+        "сделайте",
+        "сформируем",
+        "подготовим",
+        "давай",
+        "давайте",
+        "дайте",
+        "дай",
+        "хочу",
+        "хотим",
+        "надо",
+        "можно",
+        "подготовь",
+        "подготовить",
+        "опубликуй",
+        "опубликовать",
+        "выложи",
+        "выложить",
+        "сформируй",
+        "сформировать",
+        "составь",
+        "составить",
+        "пожалуйста",
+        "план",
+        "плана",
+        "плану",
+        "плане",
+        "планом",
+        "планы",
+        "планов",
+        "пост",
+        "поста",
+        "посту",
+        "посте",
+        "постом",
+        "посты",
+        "постов",
+        "сегодня",
+        "сегодняшний",
+        "сегодняшняя",
+        "сегодняшнее",
+        "сегодняшние",
+        "сегодняшнего",
+        "завтра",
+        "завтрашний",
+        "завтрашняя",
+        "завтрашнее",
+        "завтрашние",
+        "завтрашнего",
+    }
+)
+_TODAY_STEM = "сегодня"
+_TOMORROW_STEM = "завтра"
 PUB_ID_PATTERN = re.compile(r"^\s*pub[-_]", re.IGNORECASE)
 _NAME_DATE_PATTERNS = (
     re.compile(r"^на\s+(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?$"),
@@ -139,6 +209,35 @@ def parse_target_date(text: str, *, today: date):
     return None
 
 
+def _plan_date_from_service_words(normalized: str, *, today: date):
+    """Дата для запроса «по плану», если содержательной идеи в нём нет.
+
+    «на сегодня по плану», «пост на завтра», «план на сегодня», «сделай пост
+    на завтра» → дата. Если остались слова темы («на сегодня про креветки»),
+    возвращается ``None``: это идея, а не запрос по плану.
+    """
+    tokens = re.findall(r"[а-яa-z0-9.]+", normalized)
+    if not tokens:
+        return None
+    offset: int | None = None
+    content: list[str] = []
+    for token in tokens:
+        if token.startswith(_TODAY_STEM):
+            offset = 0
+            continue
+        if token.startswith(_TOMORROW_STEM):
+            offset = 1
+            continue
+        if token in SERVICE_WORDS:
+            continue
+        content.append(token)
+    if offset is not None and not content:
+        return today + timedelta(days=offset)
+    if not content:
+        return None
+    return parse_target_date(" ".join(content), today=today)
+
+
 def detect_post_request(text: str, *, today: date) -> PostRequest:
     """Определяет: пусто/план/дата, идея или неподдерживаемый pub-…."""
     raw = str(text or "").strip()
@@ -150,6 +249,9 @@ def detect_post_request(text: str, *, today: date) -> PostRequest:
     if normalized in NEXT_PHRASES:
         return PostRequest(kind=POST_SOURCE_PLAN, follow_next=True, raw=raw)
     target = parse_target_date(normalized, today=today)
+    if target is not None:
+        return PostRequest(kind=POST_SOURCE_PLAN, date=target, raw=raw)
+    target = _plan_date_from_service_words(normalized, today=today)
     if target is not None:
         return PostRequest(kind=POST_SOURCE_PLAN, date=target, raw=raw)
     return PostRequest(kind=POST_SOURCE_IDEA, idea=raw, raw=raw)

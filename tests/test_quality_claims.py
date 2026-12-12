@@ -1,6 +1,8 @@
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 import yaml
@@ -140,6 +142,71 @@ class ClaimExtractionTests(unittest.TestCase):
         promotions = [c for c in claims if c.claim_type == "promotion"]
         self.assertTrue(promotions)
         self.assertFalse(promotions[0].confirmed)
+
+    def _promo_facts(self):
+        return replace(
+            facts_zh(),
+            promotions=(
+                {
+                    "entity_name": "Креветки от 5 кг — скидка 15%",
+                    "promo_available": True,
+                    "valid_until": "2026-12-15",
+                    "conditions": "Скидка 15%",
+                    "restrictions": (
+                        "При покупке 5 кг и более креветок Магадан или "
+                        "Креветка северная — скидка 15%"
+                    ),
+                },
+            ),
+        )
+
+    def test_promotion_claim_is_confirmed_by_actual_row(self) -> None:
+        claims = extract_claims(
+            "Акция «Креветки от 5 кг — скидка 15%»: скидка 15% до 15.12.2026.",
+            self._promo_facts(),
+            self.drinks,
+            post_date=date(2026, 12, 1),
+        )
+
+        promotions = [c for c in claims if c.claim_type == "promotion"]
+        self.assertTrue(promotions)
+        self.assertTrue(all(claim.confirmed for claim in promotions))
+
+    def test_promotion_claim_with_other_percent_is_unconfirmed(self) -> None:
+        claims = extract_claims(
+            "Акция «Креветки от 5 кг — скидка 15%»: скидка 20% до 15.12.2026.",
+            self._promo_facts(),
+            self.drinks,
+            post_date=date(2026, 12, 1),
+        )
+
+        promotions = [c for c in claims if c.claim_type == "promotion"]
+        self.assertTrue(promotions)
+        self.assertTrue(any(not claim.confirmed for claim in promotions))
+
+    def test_promotion_claim_after_valid_until_is_unconfirmed(self) -> None:
+        claims = extract_claims(
+            "Акция «Креветки от 5 кг — скидка 15%»: скидка 15% до 20.12.2026.",
+            self._promo_facts(),
+            self.drinks,
+            post_date=date(2026, 12, 1),
+        )
+
+        promotions = [c for c in claims if c.claim_type == "promotion"]
+        self.assertTrue(promotions)
+        self.assertTrue(any(not claim.confirmed for claim in promotions))
+
+    def test_expired_promotion_is_not_a_source(self) -> None:
+        claims = extract_claims(
+            "Акция «Креветки от 5 кг — скидка 15%»: скидка 15%.",
+            self._promo_facts(),
+            self.drinks,
+            post_date=date(2026, 12, 20),
+        )
+
+        promotions = [c for c in claims if c.claim_type == "promotion"]
+        self.assertTrue(promotions)
+        self.assertTrue(all(not claim.confirmed for claim in promotions))
 
     def test_collect_fact_references_is_deduplicated(self) -> None:
         references = collect_fact_references(facts_tk(), "Telegram")

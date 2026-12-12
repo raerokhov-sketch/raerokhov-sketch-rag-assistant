@@ -1,6 +1,7 @@
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -21,8 +22,15 @@ from quality_fixtures import (
     valid_post_zh,
 )
 
-from rag_assistant.content.policies import DEFAULT_POLICY_DIR, clear_policy_cache
-from rag_assistant.content.quality_gate import validate_post_draft
+from rag_assistant.content.policies import (
+    DEFAULT_POLICY_DIR,
+    clear_policy_cache,
+    load_content_policy,
+)
+from rag_assistant.content.quality_gate import (
+    check_duplicate_recent,
+    validate_post_draft,
+)
 
 
 def _codes(report, severity: str | None = None) -> list[str]:
@@ -34,6 +42,23 @@ def _codes(report, severity: str | None = None) -> list[str]:
 
 
 class QualityGateLayerTests(unittest.TestCase):
+    def _promo_facts(self):
+        return replace(
+            facts_zh(),
+            promotions=(
+                {
+                    "entity_name": "Креветки от 5 кг — скидка 15%",
+                    "promo_available": True,
+                    "valid_until": "2026-12-15",
+                    "conditions": "Скидка 15%",
+                    "restrictions": (
+                        "При покупке 5 кг и более креветок Магадан или "
+                        "Креветка северная — скидка 15%"
+                    ),
+                },
+            ),
+        )
+
     def test_valid_post_is_approved(self) -> None:
         report = validate_post_draft(
             valid_post_tk(),
@@ -80,6 +105,98 @@ class QualityGateLayerTests(unittest.TestCase):
                 for issue in report.errors()
             )
         )
+
+    def test_policy_quote_does_not_warn_about_unknown_entity(self) -> None:
+        report = validate_post_draft(
+            valid_post_zh(
+                text=ZH_TEXT.replace("18+", "").strip()
+                + " «Приходите к нам!»",
+            ),
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts_zh(),
+            judge=good_judge,
+            today=TODAY,
+        )
+
+        self.assertNotIn("unknown_entity", _codes(report))
+
+    def test_product_name_typo_is_warning(self) -> None:
+        facts = replace(
+            facts_zh(),
+            products=(
+                *facts_zh().products,
+                {
+                    "entity_name": "Брют Василеостровская 0,5",
+                    "price_value": 400,
+                    "unit": "шт.",
+                    "category": "розлив",
+                },
+            ),
+        )
+        report = validate_post_draft(
+            valid_post_zh(
+                text=ZH_TEXT + " Попробуйте «Брут Василеостровская».",
+            ),
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts,
+            judge=good_judge,
+            today=TODAY,
+        )
+
+        unknown = [
+            issue for issue in report.issues if issue.code == "unknown_entity"
+        ]
+        self.assertEqual(len(unknown), 1)
+        self.assertEqual(unknown[0].severity, "warning")
+        self.assertIn("Брут Василеостровская", unknown[0].evidence or "")
+
+    def test_promotion_row_confirms_post_claims(self) -> None:
+        promo_text = (
+            "Акция «Креветки от 5 кг — скидка 15%»: при покупке 5 кг и более "
+            "креветок Магадан или Креветка северная — скидка 15% до 15.12.2026. "
+            "18+. Наличие уточняйте перед поездкой. "
+        ) * 3
+        report = validate_post_draft(
+            valid_post_zh(text=promo_text),
+            plan_row=plan_row(PLAN_ZH),
+            facts=self._promo_facts(),
+            judge=good_judge,
+            today=TODAY,
+        )
+
+        self.assertNotIn("unconfirmed_claim", _codes(report))
+
+    def test_promotion_row_rejects_other_percent(self) -> None:
+        promo_text = (
+            "Акция «Креветки от 5 кг — скидка 15%»: скидка 20% "
+            "до 15.12.2026. 18+. Наличие уточняйте перед поездкой. "
+        ) * 3
+        report = validate_post_draft(
+            valid_post_zh(text=promo_text),
+            plan_row=plan_row(PLAN_ZH),
+            facts=self._promo_facts(),
+            judge=good_judge,
+            today=TODAY,
+        )
+
+        self.assertIn("unconfirmed_claim", _codes(report, "error"))
+        self.assertEqual(report.decision, "rejected")
+
+    def test_promotion_row_rejects_late_date(self) -> None:
+        promo_text = (
+            "Акция «Креветки от 5 кг — скидка 15%»: скидка 15% "
+            "до 20.12.2026. 18+. Наличие уточняйте перед поездкой. "
+        ) * 3
+        report = validate_post_draft(
+            valid_post_zh(text=promo_text),
+            plan_row=plan_row(PLAN_ZH),
+            facts=self._promo_facts(),
+            judge=good_judge,
+            today=TODAY,
+        )
+
+        self.assertIn("unconfirmed_claim", _codes(report, "error"))
+        self.assertEqual(report.decision, "rejected")
 
     def test_medical_claim_for_beauty_is_error(self) -> None:
         draft = valid_post_tk(text=TK_TEXT + " Процедура лечит.")
@@ -211,6 +328,114 @@ class QualityGateLayerTests(unittest.TestCase):
         )
 
         self.assertNotIn("duplicate_recent", _codes(report))
+
+    def test_duplicate_recent_ignores_shared_cta(self) -> None:
+        recent = [
+            {
+                "publication_id": "pub-old",
+                "date": "2026-12-01",
+                "location_id": "TK",
+                "topic": "Подготовка к визиту",
+                "title": "Как выбрать формат визита",
+                "text": (
+                    "Перед визитом стоит определить желаемый результат. "
+                    "Администратор поможет выбрать мастера и время. "
+                    "Расскажите о своих ожиданиях заранее."
+                ),
+                "cta": "Запишитесь через онлайн-запись салона.",
+            }
+        ]
+        report = validate_post_draft(
+            valid_post_tk(),
+            plan_row=plan_row(PLAN_TK),
+            facts=facts_tk(),
+            judge=good_judge,
+            today=TODAY,
+            recent_publications=recent,
+        )
+
+        self.assertNotIn("duplicate_recent", _codes(report))
+        self.assertEqual(report.decision, "approve")
+
+    def test_duplicate_recent_detects_same_text_with_other_cta(self) -> None:
+        recent = [
+            {
+                "publication_id": "pub-old",
+                "date": "2026-12-01",
+                "location_id": "TK",
+                "topic": "Подготовка к визиту",
+                "title": "Как выбрать формат визита",
+                "text": TK_TEXT,
+                "cta": "Заходите в салон.",
+            }
+        ]
+        report = validate_post_draft(
+            valid_post_tk(),
+            plan_row=plan_row(PLAN_TK),
+            facts=facts_tk(),
+            judge=good_judge,
+            today=TODAY,
+            recent_publications=recent,
+        )
+
+        self.assertIn("duplicate_recent", _codes(report, "warning"))
+
+    def test_duplicate_recent_ignores_boilerplate_only_text(self) -> None:
+        policy = load_content_policy("beauty", policy_dir=DEFAULT_POLICY_DIR)
+        recent = [
+            {
+                "publication_id": "pub-old",
+                "date": "2026-12-01",
+                "location_id": "TK",
+                "title": "Другая тема",
+                "text": "Наличие уточняйте перед поездкой. 18+",
+                "cta": "Запишитесь через онлайн-запись салона.",
+            }
+        ]
+
+        issues = check_duplicate_recent(
+            valid_post_tk(text="Наличие уточняйте перед поездкой. 18+"),
+            recent,
+            policy,
+        )
+
+        self.assertEqual(issues, [])
+
+    def test_caps_in_known_product_name_is_not_tone_excess(self) -> None:
+        facts = replace(
+            facts_zh(),
+            products=(
+                *facts_zh().products,
+                {
+                    "entity_name": "ГОРНЫЙ ВЕТЕР ИПА",
+                    "price_value": 400,
+                    "unit": "л.",
+                    "category": "розлив",
+                },
+            ),
+        )
+        report = validate_post_draft(
+            valid_post_zh(
+                text=ZH_TEXT + " Пиво «ГОРНЫЙ ВЕТЕР ИПА» стоит 400 ₽."
+            ),
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts,
+            judge=good_judge,
+            today=TODAY,
+        )
+
+        self.assertNotIn("tone_excess", _codes(report))
+
+    def test_caps_unknown_word_is_tone_excess(self) -> None:
+        report = validate_post_draft(
+            valid_post_tk(text=TK_TEXT + " СРОЧНО приходите в салон."),
+            plan_row=plan_row(PLAN_TK),
+            facts=facts_tk(),
+            judge=good_judge,
+            today=TODAY,
+        )
+
+        self.assertIn("tone_excess", _codes(report, "warning"))
 
     def test_require_claims_true_without_claims_is_error(self) -> None:
         text = (

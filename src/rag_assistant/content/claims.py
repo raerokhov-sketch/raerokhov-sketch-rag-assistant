@@ -1,7 +1,9 @@
 """Извлечение утверждений поста и их подтверждение в facts."""
 
 import re
+from datetime import date
 
+from ..knowledge.normalize import parse_valid_until
 from .facts import Facts
 from .quality_models import ClaimCheck, ContentPolicy
 
@@ -11,6 +13,11 @@ _PRICE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _PERCENT_PATTERN = re.compile(r"(\d{1,3})\s*%")
+_DMY_DATE_PATTERN = re.compile(r"(?<!\d)(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\d)")
+_DEADLINE_PATTERN = re.compile(
+    r"(?:до|не позднее|действует до|срок до)\s+(\d{1,2}\.\d{1,2}\.\d{4})"
+)
+_PROMO_FIELDS = ("entity_name", "conditions", "restrictions")
 _WORD = re.compile(r"[0-9a-zа-яё]+", re.IGNORECASE)
 MAX_FACT_REFERENCES = 50
 MAX_CTAS = 10
@@ -164,51 +171,218 @@ def _price_claims(text: str, facts: Facts) -> list[ClaimCheck]:
     return claims
 
 
-def _known_promotion_percents(facts: Facts) -> set[str]:
-    percents: set[str] = set()
+def _promo_until(row: dict) -> date | None:
+    """Срок акции из ``valid_until``: ISO или ДД.ММ.ГГГГ."""
+    raw = " ".join(str(row.get("valid_until", "")).split())
+    if not raw:
+        return None
+    iso = parse_valid_until(raw)
+    if iso is None:
+        match = _DMY_DATE_PATTERN.search(raw)
+        if match is not None:
+            day, month, year = match.groups()
+            iso = f"{year}-{int(month):02d}-{int(day):02d}"
+    if iso is None:
+        return None
+    try:
+        return date.fromisoformat(iso)
+    except ValueError:
+        return None
+
+
+def _actual_promotions(facts: Facts, post_date: date) -> list[dict]:
+    """Акции, действующие на дату поста: те же, что попадают в промпт."""
+    actual: list[dict] = []
     for row in facts.promotions:
-        for value in row.values():
-            for match in _PERCENT_PATTERN.finditer(str(value)):
-                percents.add(match.group(1))
-    return percents
+        if row.get("promo_available") is not True:
+            continue
+        until = _promo_until(row)
+        if until is None or until < post_date:
+            continue
+        actual.append(row)
+    return actual
+
+
+def _promotion_fields(row: dict) -> str:
+    """Название, условия и ограничения акции в нормализованном виде."""
+    return _norm(" ".join(str(row.get(key, "")) for key in _PROMO_FIELDS))
+
+
+def _promotion_percents(row: dict) -> set[str]:
+    return {
+        match.group(1) for match in _PERCENT_PATTERN.finditer(_promotion_fields(row))
+    }
+
+
+def _snippet_dates(source: str) -> list[date]:
+    dates: list[date] = []
+    for match in _DMY_DATE_PATTERN.finditer(source):
+        day, month, year = (int(value) for value in match.groups())
+        try:
+            dates.append(date(year, month, day))
+        except ValueError:
+            continue
+    return dates
+
+
+def _matching_promotion(
+    actual: list[dict],
+    source: str,
+    percents: set[str],
+    dates: list[date],
+) -> dict | None:
+    """Акция, к которой относится утверждение из сниппета."""
+    for row in actual:
+        name = _norm(_entity_name(row))
+        if name and name in source:
+            return row
+    for row in actual:
+        if percents and not percents <= _promotion_percents(row):
+            continue
+        if dates:
+            until = _promo_until(row)
+            if until is None or any(moment > until for moment in dates):
+                continue
+        return row
+    return None
+
+
+def _promotion_confirmed(
+    promo: dict | None,
+    percents: set[str],
+    dates: list[date],
+) -> bool:
+    """Подтверждена ли акция: проценты и сроки есть в строке листа 07."""
+    if promo is None:
+        return False
+    if percents and not percents <= _promotion_percents(promo):
+        return False
+    if dates:
+        until = _promo_until(promo)
+        if until is None or any(moment > until for moment in dates):
+            return False
+    return True
 
 
 def _promotion_claims(
     normalized: str,
     facts: Facts,
     markers: tuple[str, ...],
+    actual: list[dict],
 ) -> list[ClaimCheck]:
+    """Акционные утверждения подтверждаются действующими акциями локации."""
     claims: list[ClaimCheck] = []
-    promo_names = facts.promotion_names()
-    known_percents = _known_promotion_percents(facts)
     used: set[str] = set()
     for marker in markers:
         marker_norm = _norm(marker)
-        if not marker_norm or marker_norm not in normalized or marker_norm in used:
+        if not marker_norm or marker_norm == "%":
+            continue
+        if marker_norm not in normalized or marker_norm in used:
             continue
         used.add(marker_norm)
         start = normalized.find(marker_norm)
         source = _snippet(normalized, start, start + len(marker_norm))
-        matched_name = next(
-            (name for name in promo_names if _norm(name) in source),
-            "",
-        )
         percents = {
             match.group(1) for match in _PERCENT_PATTERN.finditer(source)
         }
-        percent_confirmed = not percents or percents <= known_percents
-        confirmed = bool(matched_name) and percent_confirmed
+        dates = _snippet_dates(source)
+        promo = _matching_promotion(actual, source, percents, dates)
+        confirmed = _promotion_confirmed(promo, percents, dates)
+        name = _entity_name(promo) if promo is not None else ""
         claims.append(
             ClaimCheck(
                 claim_type="promotion",
-                value=matched_name or marker,
+                value=name or marker,
                 source_text=source,
                 confirmed=confirmed,
                 evidence=(
-                    f"promotions:{facts.location_id}:{matched_name}"
-                    if confirmed
-                    else None
+                    f"promotions:{facts.location_id}:{name}" if confirmed else None
                 ),
+                fact_source="promotions",
+            )
+        )
+    return claims
+
+
+def _promotion_evidence(facts: Facts, promo: dict | None) -> str | None:
+    if promo is None:
+        return None
+    return f"promotions:{facts.location_id}:{_entity_name(promo)}"
+
+
+def _percent_claims(
+    normalized: str,
+    facts: Facts,
+    actual: list[dict],
+) -> list[ClaimCheck]:
+    """Каждый процент подтверждается Названием, Условиями или Ограничениями."""
+    claims: list[ClaimCheck] = []
+    seen: set[str] = set()
+    for match in _PERCENT_PATTERN.finditer(normalized):
+        value = match.group(1)
+        if value in seen:
+            continue
+        seen.add(value)
+        source = _snippet(normalized, match.start(), match.end())
+        promo = next(
+            (row for row in actual if value in _promotion_percents(row)),
+            None,
+        )
+        claims.append(
+            ClaimCheck(
+                claim_type="promotion",
+                value=_entity_name(promo) if promo is not None else f"{value}%",
+                source_text=source,
+                confirmed=promo is not None,
+                evidence=_promotion_evidence(facts, promo),
+                fact_source="promotions",
+            )
+        )
+    return claims
+
+
+def _deadline_claims(
+    normalized: str,
+    facts: Facts,
+    actual: list[dict],
+) -> list[ClaimCheck]:
+    """Срок «до ДД.ММ.ГГГГ» не может быть позже valid_until акции."""
+    claims: list[ClaimCheck] = []
+    seen: set[str] = set()
+    for match in _DEADLINE_PATTERN.finditer(normalized):
+        raw = match.group(1)
+        if raw in seen:
+            continue
+        seen.add(raw)
+        try:
+            moment = date(
+                int(raw[6:10]), int(raw[3:5]), int(raw[0:2])
+            )
+        except ValueError:
+            continue
+        source = _snippet(normalized, match.start(), match.end())
+        percents = {
+            item.group(1) for item in _PERCENT_PATTERN.finditer(source)
+        }
+        promo = _matching_promotion(actual, source, percents, [moment])
+        confirmed = promo is not None and _promotion_confirmed(promo, percents, [moment])
+        if promo is None:
+            promo = next(
+                (
+                    row
+                    for row in actual
+                    if (_promo_until(row) or date.min) >= moment
+                ),
+                None,
+            )
+            confirmed = promo is not None
+        claims.append(
+            ClaimCheck(
+                claim_type="promotion",
+                value=raw,
+                source_text=source,
+                confirmed=confirmed,
+                evidence=_promotion_evidence(facts, promo) if confirmed else None,
                 fact_source="promotions",
             )
         )
@@ -325,18 +499,24 @@ def extract_claims(
     text: str,
     facts: Facts,
     policy: ContentPolicy,
+    *,
+    post_date: date | None = None,
 ) -> list[ClaimCheck]:
     """Извлекает проверяемые утверждения из текста поста."""
     normalized = _norm(text)
     claims: list[ClaimCheck] = []
     claims.extend(_price_claims(text, facts))
+    actual = _actual_promotions(facts, post_date or date.today())
     claims.extend(
         _promotion_claims(
             normalized,
             facts,
             policy.claim_markers.get("promotion", ()),
+            actual,
         )
     )
+    claims.extend(_percent_claims(normalized, facts, actual))
+    claims.extend(_deadline_claims(normalized, facts, actual))
     claims.extend(_service_claims(text, normalized, facts, policy.service_markers))
     claims.extend(
         _product_claims(
