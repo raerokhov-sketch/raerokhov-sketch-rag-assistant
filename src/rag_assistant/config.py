@@ -9,13 +9,18 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env")
 RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
 DEMO_DATA_DIR = RAW_DATA_DIR / "demo"
+# hnswlib на Windows не открывает файлы индекса по путям с кириллицей
+# (например, C:\Users\Роман Ерохов\...), поэтому по умолчанию ChromaDB
+# хранится в ASCII-каталоге вне профиля пользователя. Путь переопределяется
+# переменной окружения CHROMA_PATH в .env; значение должно быть ASCII-путём.
+DEFAULT_CHROMA_DIR = r"C:\ai_content\chroma"
 CHROMA_DIR = Path(
-    os.getenv("CHROMA_PATH", str(PROJECT_ROOT / "storage" / "chroma"))
-)
+    os.getenv("CHROMA_PATH", "").strip() or DEFAULT_CHROMA_DIR
+).expanduser()
 CHROMA_COLLECTION = "documents"
 KNOWLEDGE_COLLECTION = "knowledge"
 KNOWLEDGE_DIR = PROJECT_ROOT / "storage" / "knowledge"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 # Папки внутри data/raw, которые не участвуют в индексации демо-документов.
 EXCLUDED_RAW_DIRS = frozenset({"demo"})
 

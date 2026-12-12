@@ -13,7 +13,7 @@ from ..knowledge.locations import (
     LOCATION_ZH_S,
     hashtag_allowed_for,
 )
-from .entities import names_match, normalize_name
+from .entities import is_phrase_not_name, names_match, normalize_name
 from .safety import (
     FREE_SLOTS_FORMAT,
     FREE_SLOTS_SAFE_PHRASE,
@@ -326,6 +326,8 @@ def validate_entities(
         normalize_name(category) for category in (categories or []) if category
     ]
     for candidate in _QUOTED.findall(text):
+        if is_phrase_not_name(candidate):
+            continue
         found = any(names_match(candidate, name) for name in names)
         if not found and normalized_categories:
             normalized_candidate = normalize_name(candidate)

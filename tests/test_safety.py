@@ -134,6 +134,23 @@ class AlcoholAndLocationTests(unittest.TestCase):
         self.assertIn("уточняйте", result.text.lower())
 
 
+class ListLayoutTests(unittest.TestCase):
+    def test_forbidden_sentence_removal_keeps_list_lines(self) -> None:
+        result = sanitize_text(
+            "1. Веник дубовый — 700 ₽.\n"
+            "2. Пиво подходит. Когда и с чем лучше употреблять — с мясом.\n"
+            "3. Бокал — 300 ₽.",
+            location_id=LOCATION_ZH_L,
+        )
+
+        lines = [line for line in result.text.splitlines() if line.strip()]
+        self.assertTrue(any("Веник дубовый" in line for line in lines))
+        self.assertTrue(any("Бокал" in line for line in lines))
+        self.assertFalse(any("употреблять" in line.lower() for line in lines))
+        self.assertGreaterEqual(len(lines), 2)
+
+
+
 class PriceExtractionTests(unittest.TestCase):
     def test_extracts_prices_with_currency(self) -> None:
         prices = extract_prices("Стрижка 950 ₽, окрашивание 3 900 руб.")

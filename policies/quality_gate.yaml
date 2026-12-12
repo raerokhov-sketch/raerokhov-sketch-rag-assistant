@@ -50,6 +50,7 @@ fact_severities:
   claims_confirmed: info
   unconfirmed_claim: error
   too_many_unconfirmed_claims: error
+  unknown_entity: warning
   location_mismatch: error
   plan_row_missing: error
   multi_location_unsupported: error

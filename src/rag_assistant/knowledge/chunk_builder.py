@@ -2,11 +2,12 @@
 
 import hashlib
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ..config import SCHEMA_VERSION
 from . import normalize
+from .location_aliases import LocationIndex
 from .locations import (
     LOCATION_ZH_SHARED,
     hashtag_geo_hint,
@@ -80,10 +81,58 @@ def _clean_metadata(metadata: Metadata) -> Metadata:
     }
 
 
-def _prefix(location_id: str, sheet: str, **parts: str) -> str:
+# Служебные и производные поля не влияют на выдачу, поэтому в хеш содержимого
+# не входят. Остальные метаданные (локация, статус, цены, доступность акции)
+# учитываются: их изменение обязано переиндексировать чанк.
+_VOLATILE_METADATA_KEYS = frozenset(
+    {
+        "content_hash",
+        "source_file",
+        "source_revision",
+        "row_number",
+        "schema_version",
+    }
+)
+
+
+def _chunk_content_hash(text: str, metadata: Mapping[str, object]) -> str:
+    """Хеш готового чанка: финальный текст плюс значимые метаданные."""
+    parts = [text]
+    for key in sorted(metadata):
+        if key in _VOLATILE_METADATA_KEYS:
+            continue
+        parts.append(f"{key}={metadata[key]}")
+    return _hash(*parts)
+
+
+def _with_content_hash(chunk: ChunkRecord) -> ChunkRecord:
+    """Пересчитывает content_hash по итоговому тексту чанка; id не меняется."""
+    metadata = dict(chunk.metadata)
+    metadata["content_hash"] = _chunk_content_hash(chunk.text, metadata)
+    return ChunkRecord(id=chunk.id, text=chunk.text, metadata=metadata)
+
+
+def _location_label(
+    location_id: str,
+    labels: Mapping[str, str] | None = None,
+) -> str:
+    """Подпись локации: из политики и листа профиля, иначе встроенная."""
+    if labels:
+        value = str(labels.get(location_id, "")).strip()
+        if value:
+            return value
+    return location_label(location_id)
+
+
+def _prefix(
+    location_id: str,
+    sheet: str,
+    labels: Mapping[str, str] | None = None,
+    **parts: str,
+) -> str:
     items: list[str] = []
     if location_id and location_id != LOCATION_ZH_SHARED:
-        items.append(f"Локация: {location_label(location_id)}")
+        items.append(f"Локация: {_location_label(location_id, labels)}")
     elif location_id == LOCATION_ZH_SHARED:
         items.append("Локация: Жидкий хлеб (общий ассортимент)")
     items.append(f"Лист: {sheet}")
@@ -516,9 +565,11 @@ def _build_promotions(
             if row.get(column):
                 lines.append(f"{column}: {row[column]}")
         if valid_until:
-            lines.append(f"Действует до: {valid_until}")
+            lines.append(f"Действует до: {normalize.format_display_date(valid_until)}")
         elif row.get("Действует до"):
-            lines.append(f"Действует до: {row['Действует до']}")
+            lines.append(
+                f"Действует до: {normalize.format_display_date(row['Действует до'])}"
+            )
         if status:
             lines.append(f"Статус: {status}")
         for location in locations:
@@ -688,16 +739,61 @@ def _build_price(
 
 
 
+def _product_locations(
+    row: dict[str, str],
+    spec: SheetSpec,
+    location_index: LocationIndex | None,
+    row_number: int,
+) -> tuple[list[str], list[str], str]:
+    """Локации товара из колонки «Локации» листа 10.
+
+    Пустое или нераспознанное значение — общий ассортимент (``fixed_location``):
+    позиция не теряется и не приписывается конкретной точке.
+    """
+    fallback = spec.fixed_location or ""
+    default = [fallback] if fallback else [""]
+    column = spec.locations_column
+    if not column or location_index is None or not location_index.aliases:
+        return default, [], "fixed"
+    raw = " ".join(str(row.get(column, "") or "").split())
+    if not raw:
+        return (
+            default,
+            [
+                f"Строка {row_number}: колонка «{column}» пуста — "
+                "позиция считается общей для точек"
+            ],
+            "fallback_shared",
+        )
+    codes, unknown = location_index.resolve(raw)
+    warnings: list[str] = []
+    if unknown:
+        warnings.append(
+            f"Строка {row_number}: не удалось распознать локации "
+            + ", ".join(f"«{token}»" for token in unknown)
+        )
+    if not codes:
+        warnings.append(
+            f"Строка {row_number}: локации не распознаны — "
+            "позиция считается общей для точек"
+        )
+        return default, warnings, "fallback_shared"
+    return codes, warnings, "column"
+
+
 def _build_products(
     table: SheetTable,
     spec: SheetSpec,
     source_file: str,
     revision: str,
+    *,
+    location_index: LocationIndex | None = None,
 ) -> tuple[list[ChunkRecord], list[str]]:
     chunks: list[ChunkRecord] = []
     warnings: list[str] = []
     aggregates: list[_AggregateItem] = []
     used_keys: set[str] = set()
+    labels = location_index.labels if location_index is not None else None
     for offset, row in enumerate(table.rows):
         row_number = _row_number(row, table, offset)
         name, raw_name = normalize.normalize_entity_name(
@@ -714,6 +810,15 @@ def _build_products(
         unit = row.get("Ед. измерения", "")
         price = normalize.parse_price(row.get("Розничная цена"))
         pairing = row.get("Когда и с чем лучше употреблять", "")
+        locations, location_warnings, location_source = _product_locations(
+            row, spec, location_index, row_number
+        )
+        warnings.extend(location_warnings)
+        locations_raw = (
+            " ".join(str(row.get(spec.locations_column, "") or "").split())
+            if spec.locations_column
+            else ""
+        )
 
         lines = [f"Товар: {name}."]
         if code:
@@ -739,58 +844,63 @@ def _build_products(
         used_keys.add(key)
 
         row_hash = _hash(*(row.get(column, "") for column in table.headers))
-        metadata = _base_metadata(
-            spec, table, source_file, revision, row_number, row_hash, ROW_CHUNK,
-        )
-        metadata.update(
-            {
-                "location_id": spec.fixed_location or "",
-                "entity_id": code,
-                "entity_name": name,
-                "category": direction,
-                "product_code": code,
-                "producer": producer,
-                "alcohol_strength": strength,
-                "unit": unit,
-                "price_value": price,
-            }
-        )
-        if pairing:
-            metadata["pairing_internal"] = True
-            metadata["pairing_note"] = pairing
-        if raw_name:
-            metadata["raw_entity_name"] = raw_name
-        chunks.append(
-            ChunkRecord(
-                id=_chunk_id(spec.key, ROW_CHUNK, key),
-                text=_prefix(
-                    spec.fixed_location or "",
-                    table.title,
-                    **{"Направление": direction},
-                )
-                + "\n"
-                + "\n".join(lines),
-                metadata=_clean_metadata(metadata),
+        for location in locations:
+            metadata = _base_metadata(
+                spec, table, source_file, revision, row_number, row_hash, ROW_CHUNK,
             )
-        )
-        if direction:
-            price_text = ""
-            if price is not None:
-                price_text = f" — {normalize.format_price(price)} ₽"
-                if unit:
-                    price_text += f"/{unit}"
-            aggregates.append(
-                _AggregateItem(
-                    group_key=direction,
-                    group_label=direction,
-                    line=f"- {name}{price_text}",
-                    content_hash=row_hash,
-                    extra={
-                        "location_id": spec.fixed_location or "",
-                        "category": direction,
-                    },
+            metadata.update(
+                {
+                    "location_id": location,
+                    "entity_id": code,
+                    "entity_name": name,
+                    "category": direction,
+                    "product_code": code,
+                    "producer": producer,
+                    "alcohol_strength": strength,
+                    "unit": unit,
+                    "price_value": price,
+                    "location_source": location_source,
+                }
+            )
+            if locations_raw:
+                metadata["locations_raw"] = locations_raw
+            if pairing:
+                metadata["pairing_internal"] = True
+                metadata["pairing_note"] = pairing
+            if raw_name:
+                metadata["raw_entity_name"] = raw_name
+            chunks.append(
+                ChunkRecord(
+                    id=_chunk_id(spec.key, ROW_CHUNK, f"{location}|{key}"),
+                    text=_prefix(
+                        location,
+                        table.title,
+                        labels,
+                        **{"Направление": direction},
+                    )
+                    + "\n"
+                    + "\n".join(lines),
+                    metadata=_clean_metadata(metadata),
                 )
             )
+            if direction:
+                price_text = ""
+                if price is not None:
+                    price_text = f" — {normalize.format_price(price)} ₽"
+                    if unit:
+                        price_text += f"/{unit}"
+                aggregates.append(
+                    _AggregateItem(
+                        group_key=f"{direction}|{location}",
+                        group_label=direction,
+                        line=f"- {name}{price_text}",
+                        content_hash=row_hash,
+                        extra={
+                            "location_id": location,
+                            "category": direction,
+                        },
+                    )
+                )
     chunks.extend(
         _build_aggregates(
             aggregates,
@@ -994,12 +1104,24 @@ def build_sheet_chunks(
     spec: SheetSpec,
     source_file: str,
     source_revision: str,
+    *,
+    location_index: LocationIndex | None = None,
 ) -> SheetBuild:
     """Собирает атомарные и агрегированные чанки для одного листа."""
     builder = _dispatch_builders().get(spec.key)
     if builder is None:
         raise ValueError(f"Нет обработчика для листа «{spec.key}».")
-    chunks, warnings = builder(table, spec, source_file, source_revision)
+    if spec.locations_column:
+        chunks, warnings = builder(
+            table,
+            spec,
+            source_file,
+            source_revision,
+            location_index=location_index,
+        )
+    else:
+        chunks, warnings = builder(table, spec, source_file, source_revision)
+    chunks = [_with_content_hash(chunk) for chunk in chunks]
     return SheetBuild(
         title=table.title,
         sheet_key=spec.key,

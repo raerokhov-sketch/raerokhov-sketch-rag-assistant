@@ -33,6 +33,7 @@ class SheetSpec:
     aggregate_columns: tuple[str, ...] = ()
     active_statuses: tuple[str, ...] = ()
     split_multiple_locations: bool = False
+    locations_column: str | None = None
     max_group_rows: int = 12
     index_for_knowledge: bool = True
 
@@ -41,6 +42,10 @@ class SheetSpec:
             raise ValueError(f"Неизвестный режим локации: {self.location_mode}")
         if self.location_mode == "fixed" and not self.fixed_location:
             raise ValueError("Для fixed-локации нужно указать fixed_location.")
+        if self.locations_column and self.location_mode == "none":
+            raise ValueError(
+                "Колонка локаций несовместима с location_mode='none'."
+            )
 
 
 SHEET_SPECS: tuple[SheetSpec, ...] = (
@@ -124,6 +129,9 @@ SHEET_SPECS: tuple[SheetSpec, ...] = (
         niche_default="Магазин напитков",
         exclude_from_text=("Когда и с чем лучше употреблять",),
         aggregate_columns=("Направление ТГ",),
+        # «Локации» из листа 10: позиция индексируется для указанных точек.
+        # Пустое значение трактуется как общий ассортимент (fixed_location).
+        locations_column="Локации",
     ),
     SheetSpec(
         key="templates",

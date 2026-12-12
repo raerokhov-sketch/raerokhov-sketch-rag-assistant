@@ -19,6 +19,7 @@ from .duplicates import (
 )
 from .entities import replace_unknown_entities, sanitize_unknown_products
 from .facts import Facts, assess_request_coverage, collect_facts
+from .json_utils import loads_lenient
 from .plan_parser import drafts_from_slots
 from .modes import (
     check_request,
@@ -156,7 +157,7 @@ def _extract_json(raw: str) -> dict | None:
     if start == -1 or end == -1 or end <= start:
         return None
     try:
-        data = json.loads(raw[start : end + 1])
+        data = loads_lenient(raw[start : end + 1])
     except json.JSONDecodeError:
         return None
     return data if isinstance(data, dict) else None
@@ -724,18 +725,31 @@ class ContentAssistant:
                     ),
                 )
             )
+        entity_issues = [*entities.issues, *products.issues]
+        unknown_name_issues = [
+            issue
+            for issue in [*issues, *entity_issues]
+            if issue.code in {"unknown_entity", "unknown_product"}
+        ]
+        if mode == "ideas":
+            # В режиме идей предупреждение о незнакомом названии не блокирует
+            # выдачу: статус «Требует правки» ставится только за критичное.
+            blocking_entity_issues = [
+                issue for issue in entity_issues if issue.critical
+            ]
+            unknown_name_issues = [
+                issue for issue in unknown_name_issues if issue.critical
+            ]
+        else:
+            blocking_entity_issues = entity_issues
         requires_fix = (
             any(issue.critical for issue in issues)
             or bool(entities.replaced)
-            or bool(entities.issues)
+            or bool(blocking_entity_issues)
             or bool(products.fixes)
-            or bool(products.issues)
             or season.changed
             or bool(season.issues)
-            or any(
-                issue.code in {"unknown_entity", "unknown_product"}
-                for issue in issues
-            )
+            or bool(unknown_name_issues)
         )
         status = STATUS_FIX if requires_fix else STATUS_READY
         text = fixed_text

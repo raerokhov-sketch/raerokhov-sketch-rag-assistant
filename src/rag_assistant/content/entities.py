@@ -10,6 +10,8 @@ ENTITY_LINE_MARKER = "ИСПОЛЬЗОВАННЫЕ_ПОЗИЦИИ:"
 _PUNCTUATION = re.compile(r"[«»\"'`.,:;!?()\[\]{}—–-]+")
 _WORD = re.compile(r"[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]{3,}")
 _WORD_SPLIT = re.compile(r"[^0-9a-zа-я]+")
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+_LIST_MARKER = re.compile(r"\d{1,2}[.)]")
 # Корни товарных слов, которые часто появляются в галлюцинациях модели.
 PRODUCT_ROOTS = (
     "сельд",
@@ -106,6 +108,41 @@ def normalize_name(value: str) -> str:
 def _words(value: str) -> list[str]:
     """Слова названия в нормализованном виде."""
     return [word for word in _WORD_SPLIT.split(normalize_name(value)) if word]
+
+
+# Слова CTA и вежливых фраз: кавычки вокруг них — не название товара.
+_CTA_WORDS = frozenset(
+    {
+        "приходите",
+        "приезжайте",
+        "заходите",
+        "загляните",
+        "заезжайте",
+        "записывайтесь",
+        "забронируйте",
+        "звоните",
+        "пишите",
+        "делитесь",
+        "выбирайте",
+        "пробуйте",
+        "уточняйте",
+        "уточните",
+        "ждем",
+    }
+)
+
+
+def is_phrase_not_name(value: str) -> bool:
+    """True для CTA-фраз и предложений: это не название товара или услуги."""
+    text = str(value or "").strip()
+    if not text:
+        return True
+    if any(marker in text for marker in "!?") or text.endswith("."):
+        return True
+    words = _words(text)
+    if not words:
+        return True
+    return any(word in _CTA_WORDS for word in words)
 
 
 def _stem(word: str) -> str:
@@ -286,6 +323,8 @@ def replace_unknown_entities(
     issues: list[Issue] = []
 
     for candidate in declared:
+        if is_phrase_not_name(candidate):
+            continue
         if _is_protected(candidate, protected_names):
             continue
         if _is_generic(candidate, known_names):
@@ -353,23 +392,43 @@ def sanitize_unknown_products(
     known_names: list[str],
     categories: list[str],
 ) -> EntityResult:
-    """Удаляет предложения с неподтверждёнными товарами и объясняет правку."""
+    """Удаляет предложения с неподтверждёнными товарами и объясняет правку.
+
+    Переносы строк сохраняются: пункты списков не склеиваются в одну строку.
+    """
     unknown = find_unknown_products(text, known_names, categories)
     if not unknown:
         return EntityResult(text=text)
 
-    kept: list[str] = []
+    kept_lines: list[str] = []
     fixes: list[str] = []
-    for sentence in re.split(r"(?<=[.!?\n])\s+", text):
-        lowered = sentence.lower()
-        matched = next((word for word in unknown if word in lowered), "")
-        if matched:
-            fixes.append(
-                f"удалено предложение «{sentence.strip()}» "
-                f"(товара «{matched}» нет в базе знаний)"
+    for line in str(text).split("\n"):
+        kept: list[str] = []
+        pending_marker = ""
+        for sentence in _SENTENCE_SPLIT.split(line):
+            stripped = sentence.strip()
+            if not stripped:
+                continue
+            if _LIST_MARKER.fullmatch(stripped):
+                pending_marker = f"{pending_marker} {stripped}".strip()
+                continue
+            candidate = (
+                f"{pending_marker} {stripped}".strip()
+                if pending_marker
+                else stripped
             )
-            continue
-        kept.append(sentence)
+            pending_marker = ""
+            lowered = candidate.lower()
+            matched = next((word for word in unknown if word in lowered), "")
+            if matched:
+                fixes.append(
+                    f"удалено предложение «{candidate}» "
+                    f"(товара «{matched}» нет в базе знаний)"
+                )
+                continue
+            kept.append(candidate)
+        if kept:
+            kept_lines.append(" ".join(kept))
 
     issues = tuple(
         Issue(
@@ -384,7 +443,7 @@ def sanitize_unknown_products(
         for word in unknown
     )
     return EntityResult(
-        text=" ".join(kept).strip(),
+        text="\n".join(kept_lines).strip(),
         fixes=tuple(fixes),
         issues=issues,
     )

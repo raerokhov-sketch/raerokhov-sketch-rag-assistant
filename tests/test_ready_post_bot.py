@@ -95,7 +95,7 @@ class RecordingGenerator:
         self.calls.append((dict(plan_row), dict(kwargs)))
         notes = ""
         if kwargs.get("catalog_miss"):
-            notes = "В каталоге не найдено позиции из идеи"
+            notes = "! В каталоге не найдено позиции из идеи"
         return valid_post_tk(
             plan_id=plan_row.get("plan_id", ""),
             date=plan_row.get("date", ""),
@@ -260,8 +260,90 @@ def test_idea_without_catalog_uses_synthetic_row_and_warning():
     assert validate.calls[0][1]["no_claims_as_warning"] is True
     session = bot._sessions.get(CHAT_ID)
     assert session.pending_post.source_mode == POST_SOURCE_MODE_IDEA
-    assert "Рекомендации:" in messages[0].text
+    assert "Рекомендации:" not in messages[0].text
+    assert "Что проверить:" in messages[0].text
     assert "каталоге не найдено" in messages[0].text
+
+
+def _bot_with_notes(notes: str, rows=None):
+    """Бот, у которого генератор возвращает заданные notes."""
+
+    def generate(plan_row, **kwargs):
+        return valid_post_tk(
+            plan_id=plan_row.get("plan_id", ""),
+            date=plan_row.get("date", ""),
+            location_id=plan_row.get("location_id", "TK"),
+            topic=plan_row.get("topic", "Тема"),
+            title=plan_row.get("topic", "Тема"),
+            notes=notes,
+        )
+
+    writer = FakeWriter(rows)
+    validate = RecordingValidate()
+    bot = TelegramBot(
+        writer_factory=lambda: writer,
+        post_generator_factory=lambda: generate,
+        facts_factory=lambda location_id, platform="Telegram": facts_tk(),
+        allowed_user_ids=(USER_ID,),
+    )
+    return bot, writer, validate
+
+
+def test_preview_shows_only_technical_warnings():
+    tomorrow = project_today() + timedelta(days=1)
+    bot, _writer, validate = _bot_with_notes(
+        "Модель советует уточнить ассортимент\n"
+        "! Тема требует подтверждения поставки",
+        rows=[_row(tomorrow.isoformat())],
+    )
+
+    with _env(validate):
+        _open(bot)
+        messages = bot.handle(_message("на завтра"))
+
+    text = messages[0].text
+    assert "Что проверить:" in text
+    assert "Тема требует подтверждения поставки" in text
+    assert "Модель советует" not in text
+    assert "Рекомендации:" not in text
+
+
+def test_stock_phrase_after_preview_is_declined_without_regeneration():
+    tomorrow = project_today() + timedelta(days=1)
+    bot, _writer, validate = _bot_with_notes(
+        "", rows=[_row(tomorrow.isoformat())]
+    )
+
+    with _env(validate):
+        _open(bot)
+        preview = bot.handle(_message("на завтра"))
+        assert "Черновик поста" in preview[0].text
+        answer = bot.handle(_message("все товары в наличии"))
+
+    assert "Не могу подтвердить наличие" in answer[0].text
+    assert "post:" in str(answer[0].reply_markup)
+    session = bot._sessions.get(CHAT_ID)
+    assert session.pending_post is not None
+    assert session.awaiting_post_confirmation is True
+
+
+def test_confirm_word_after_preview_approves_post():
+    tomorrow = project_today() + timedelta(days=1)
+    bot, _writer, validate = _bot_with_notes(
+        "", rows=[_row(tomorrow.isoformat())]
+    )
+
+    with _env(validate), patch(
+        "rag_assistant.bot.handlers.approve_post",
+        return_value={"publication_id": "pub-test"},
+    ) as approve:
+        _open(bot)
+        bot.handle(_message("на завтра"))
+        messages = bot.handle(_message("утверждаю"))
+
+    assert approve.call_count == 1
+    assert "Пост утверждён" in messages[0].text
+
 
 
 def test_foreign_niche_requires_confirmation():

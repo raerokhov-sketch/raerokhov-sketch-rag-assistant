@@ -307,6 +307,50 @@ class ContentModesTests(unittest.TestCase):
         )
         self.assertEqual(reply.status, STATUS_FIX)
 
+    def test_idea_mode_keeps_ready_status_for_name_warnings(self) -> None:
+        from unittest.mock import patch
+
+        from rag_assistant.content.entities import EntityResult
+        from rag_assistant.content.safety import Issue
+
+        warning = Issue(
+            code="unknown_entity",
+            severity="warning",
+            message="Названия нет в базе знаний",
+            fragment="Ламинирование",
+        )
+
+        def fake_entities(*args, **kwargs):
+            return EntityResult(text="Идея без правок", issues=(warning,))
+
+        def fake_products(text, *args, **kwargs):
+            return EntityResult(text=text)
+
+        facts = collect_facts(LOCATION_TK)
+        with patch.object(
+            assistant_module, "replace_unknown_entities", fake_entities
+        ), patch.object(
+            assistant_module, "sanitize_unknown_products", fake_products
+        ):
+            ideas = self.assistant._finalize(
+                "ideas",
+                LOCATION_TK,
+                "Идея про ламинирование",
+                facts,
+                cached=False,
+            )
+            post = self.assistant._finalize(
+                "post",
+                LOCATION_TK,
+                "Идея про ламинирование",
+                facts,
+                cached=False,
+            )
+
+        self.assertEqual(ideas.status, STATUS_READY)
+        self.assertEqual(post.status, STATUS_FIX)
+
+
     def test_daily_plan_contains_free_slots(self) -> None:
         reply = self.assistant.plan(LOCATION_TK, date(2026, 11, 30), 1)
 

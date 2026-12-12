@@ -20,3 +20,7 @@ storage/demo_security.txt
 output/
 *.out
 *.err
+
+chroma/
+storage/chroma/
+chroma_broken_*/

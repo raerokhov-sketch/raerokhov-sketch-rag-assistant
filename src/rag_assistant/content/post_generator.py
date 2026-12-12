@@ -10,6 +10,7 @@ from ..knowledge.locations import (
 )
 from .drafts import POST_SOURCE_MODE_PLAN, PostDraft, save_post_draft
 from .facts import Facts, collect_facts
+from .json_utils import loads_lenient
 from .policies import (
     DEFAULT_POLICY_DIR,
     load_content_policy,
@@ -55,7 +56,7 @@ def _extract_json(raw: str) -> dict:
     if start == -1 or end <= start:
         raise PostGenerationError("LLM вернула ответ без JSON.")
     try:
-        data = json.loads(raw[start : end + 1])
+        data = loads_lenient(raw[start : end + 1])
     except json.JSONDecodeError as exc:
         raise PostGenerationError(f"LLM вернула некорректный JSON: {exc}") from exc
     if not isinstance(data, dict):
@@ -129,6 +130,14 @@ def _sanitize_cta(
         cta = replacement
     if cta and cta.lower() not in " ".join(text.split()).lower():
         text = f"{text.rstrip()}\n\n{cta}".strip()
+    if cta:
+        pattern = re.compile(re.escape(cta), re.IGNORECASE)
+        occurrences = list(pattern.finditer(text))
+        if len(occurrences) > 1:
+            for match in reversed(occurrences[1:]):
+                text = (text[: match.start()] + text[match.end() :]).strip()
+            text = re.sub(r"\n{3,}", "\n\n", text)
+            warnings.append("Повтор CTA удалён: CTA остаётся один раз.")
     return cta, text
 
 
@@ -137,11 +146,25 @@ def _ensure_disclaimers(
     required: tuple[str, ...],
     warnings: list[str],
 ) -> str:
+    """Каждый дисклеймер — отдельной строкой в конце текста, один раз."""
+    lines = text.strip().splitlines()
     for disclaimer in required:
-        if disclaimer and disclaimer not in text:
-            text = f"{text.rstrip()}\n\n{disclaimer}".strip()
+        disclaimer = str(disclaimer or "").strip()
+        if not disclaimer:
+            continue
+        if any(line.strip() == disclaimer for line in lines):
+            continue
+        pattern = re.compile(rf"(?<!\w){re.escape(disclaimer)}(?!\w)")
+        if pattern.search("\n".join(lines)):
+            lines = [
+                " ".join(pattern.sub(" ", line).split()).rstrip(" ,;:—-")
+                for line in lines
+            ]
+            warnings.append(f"Дисклеймер «{disclaimer}» вынесен отдельной строкой.")
+        else:
             warnings.append(f"Добавлен обязательный дисклеймер «{disclaimer}».")
-    return text
+        lines.extend(["", disclaimer])
+    return "\n".join(lines).strip()
 
 
 def _normalize_tag(value: str) -> str:

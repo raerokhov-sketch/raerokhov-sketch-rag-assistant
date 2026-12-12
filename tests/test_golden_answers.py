@@ -30,7 +30,11 @@ SHOP_CASES = (
     ("Что есть из разливных напитков?", "products", "розлив"),
     ("Есть ли живые раки?", "products", "Раки"),
     ("Где находится магазин в Скрипово?", "profile", "Лесная"),
-    ("Какие акции действуют в Лукьяново?", "promotions", "Акции отсутствуют"),
+    (
+        "Какие акции действуют в Лукьяново?",
+        "promotions",
+        ("От 3 литров пенного дешевле", "Экономия при предзаказе"),
+    ),
 )
 
 
@@ -60,11 +64,13 @@ class ShopGoldenTests(unittest.TestCase):
     def test_shop_questions(self) -> None:
         for question, sheet_key, expected in SHOP_CASES:
             location = LOCATION_ZH_S if "Скрипово" in question else LOCATION_ZH_L
+            expected_values = (expected,) if isinstance(expected, str) else expected
             with self.subTest(question=question):
                 text = _texts(question, location, sheet_key)
-                self.assertIn(expected, text)
+                for value in expected_values:
+                    self.assertIn(value, text)
 
-    def test_shared_assortment_is_visible_to_both_stores(self) -> None:
+    def test_assortment_is_visible_per_locations_column(self) -> None:
         for location in (LOCATION_ZH_L, LOCATION_ZH_S):
             with self.subTest(location=location):
                 hits = search_knowledge(
@@ -76,8 +82,25 @@ class ShopGoldenTests(unittest.TestCase):
                 )
                 self.assertTrue(hits)
                 self.assertTrue(
-                    all(hit.metadata["location_id"] == "ZH_SHARED" for hit in hits)
+                    all(
+                        hit.metadata["location_id"] in {location, "ZH_SHARED"}
+                        for hit in hits
+                    )
                 )
+
+    def test_banya_assortment_is_not_visible_in_other_store(self) -> None:
+        for location, expected in ((LOCATION_ZH_L, True), (LOCATION_ZH_S, False)):
+            with self.subTest(location=location):
+                hits = search_knowledge(
+                    "веники для бани",
+                    top_k=5,
+                    location_id=location,
+                    sheet_key="products",
+                    chunk_kind="row",
+                )
+                names = [str(hit.metadata.get("entity_name", "")) for hit in hits]
+                has_broom = any("веник" in name.lower() for name in names)
+                self.assertEqual(has_broom, expected)
 
 
 if __name__ == "__main__":

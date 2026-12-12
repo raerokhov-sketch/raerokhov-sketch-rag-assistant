@@ -419,6 +419,42 @@ class PostGeneratorTests(unittest.TestCase):
         self.assertNotIn("делитесь в комментариях", draft.text.lower())
         self.assertEqual(draft.cta, "Запишитесь через онлайн-запись.")
 
+    def test_18_plus_is_standalone_line(self) -> None:
+        draft = generate_post(
+            PLAN_ZH,
+            facts=_zh_facts(),
+            llm=_llm(
+                _response(
+                    text="Дрова — 700 ₽ за упаковку. " * 8
+                    + "Ждём гостей 18+ без спешки.",
+                    cta="Наличие уточняйте перед поездкой.",
+                    hashtags="#РазливноеЛукьяново #Крафт #РядомСерпуховом",
+                )
+            ),
+            today=TODAY,
+        )
+
+        lines = [line.strip() for line in draft.text.splitlines()]
+        self.assertIn("18+", lines)
+        self.assertEqual(draft.text.count("18+"), 1)
+
+    def test_cta_is_not_duplicated(self) -> None:
+        cta = "Наличие уточняйте перед поездкой."
+        draft = generate_post(
+            PLAN_ZH,
+            facts=_zh_facts(),
+            llm=_llm(
+                _response(
+                    text=f"Дрова — 700 ₽ за упаковку. {cta} " * 8,
+                    cta=cta,
+                    hashtags="#РазливноеЛукьяново #Крафт #РядомСерпуховом",
+                )
+            ),
+            today=TODAY,
+        )
+
+        self.assertEqual(draft.text.count(cta), 1)
+
     def test_hashtags_limited_and_address_tags_removed(self) -> None:
         draft = generate_post(
             PLAN_ZH,
@@ -438,6 +474,29 @@ class PostGeneratorTests(unittest.TestCase):
         self.assertLessEqual(len(draft.hashtags.split()), 4)
         self.assertIn("адресные", draft.notes)
 
+
+    def test_invalid_backslash_escape_is_repaired(self) -> None:
+        text = "Креветка Магадан в\\м 70/90 — 2500 ₽. " * 8
+        payload = (
+            '{"title": "Креветка Магадан", '
+            f'"text": "{text}", '
+            '"hashtags": "#РазливноеЛукьяново #Крафт #РядомСерпуховом", '
+            '"cta": "Наличие уточняйте перед поездкой.", '
+            '"visual_description": "Нейтральный фон.", "notes": ""}'
+        )
+
+        draft = generate_post(
+            PLAN_ZH, facts=_zh_facts(), llm=_llm(payload), today=TODAY
+        )
+
+        self.assertIn("в\\м 70/90", draft.text)
+
+    def test_valid_escapes_are_kept(self) -> None:
+        from rag_assistant.content.post_generator import _extract_json
+
+        data = _extract_json('{"text": "первая\\nвторая \\"цитата\\""}')
+
+        self.assertEqual(data["text"], 'первая\nвторая "цитата"')
 
     def test_catalog_miss_is_passed_to_prompt_and_notes(self) -> None:
         captured: list = []

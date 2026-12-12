@@ -102,6 +102,16 @@ class ReplacementTests(unittest.TestCase):
 
         self.assertTrue(any(issue.critical for issue in result.issues))
 
+    def test_cta_phrase_is_not_an_entity(self) -> None:
+        result = replace_unknown_entities(
+            f"Ждём вас каждый день!\n{ENTITY_LINE_MARKER} Приходите к нам!",
+            KNOWN,
+            CATEGORIES,
+        )
+
+        self.assertEqual(result.issues, ())
+        self.assertEqual(result.fixes, ())
+
     def test_price_is_checked_against_specific_entity(self) -> None:
         price_map = {
             "Женская стрижка (длина до 25 см)": {"950", "1050"},

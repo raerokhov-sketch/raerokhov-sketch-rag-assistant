@@ -124,6 +124,24 @@ class TextValidationTests(unittest.TestCase):
         self.assertEqual(issues[0].code, "unknown_entity")
         self.assertFalse(issues[0].critical)
 
+    def test_product_name_typo_is_detected(self) -> None:
+        issues = validate_entities(
+            "Попробуйте «Брут Василеостровская»",
+            ["Брют Василеостровская 0,5"],
+        )
+
+        self.assertEqual([issue.code for issue in issues], ["unknown_entity"])
+        self.assertEqual(issues[0].fragment, "Брут Василеостровская")
+
+    def test_cta_phrases_are_not_treated_as_names(self) -> None:
+        issues = validate_entities(
+            "«Приходите к нам!», «Заезжайте по пути на дачу», "
+            "«Наличие уточняйте перед поездкой»",
+            ["Опарыш белый"],
+        )
+
+        self.assertEqual(issues, [])
+
     def test_hashtags_use_only_bank_and_matching_geo(self) -> None:
         geo = {
             "#БьютиМенжинского": LOCATION_TK,

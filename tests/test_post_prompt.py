@@ -1,9 +1,14 @@
 import unittest
 from datetime import date
+from unittest.mock import patch
 
-from rag_assistant.content.facts import Facts
+from rag_assistant.content.facts import Facts, assess_request_coverage
+from rag_assistant.knowledge.search import KnowledgeHit
 from rag_assistant.content.post_prompt import (
     CATALOG_MISS_RULE,
+    DISCLAIMER_LAYOUT_RULE,
+    PROMO_NO_PRODUCTS_RULE,
+    PROMO_VERBATIM_RULE,
     PUBLICATION_TIME_RULE,
     SUPPLY_CONFIRMATION_RULE,
     TEMPLATES_WARNING,
@@ -236,6 +241,367 @@ class PostPromptTests(unittest.TestCase):
         )
 
         self.assertIn(TEMPLATES_WARNING, prepared.warnings)
+
+
+class ProductsSelectionTests(unittest.TestCase):
+    PLAN_ZH = {
+        "plan_id": "plan-ZH-2026-12-08-test",
+        "location_id": "ZH_L",
+        "date": "2026-12-08",
+        "format": "Пост",
+        "topic": "Креветки к пиву",
+        "idea": "Креветки",
+        "status": "draft",
+    }
+    PRODUCTS = (
+        {"entity_name": "Сидр тестовый", "price_value": 200, "unit": "л."},
+        {
+            "entity_name": "Креветки сушёные тестовые",
+            "price_value": 145,
+            "unit": "кг.",
+            "category": "Закуска",
+        },
+        {
+            "entity_name": "Креветка Северная тестовая",
+            "price_value": 2500,
+            "unit": "кг.",
+            "category": "Закуска",
+        },
+        {"entity_name": "Веник тестовый", "price_value": 700, "unit": "шт."},
+    )
+
+    def _facts(self) -> Facts:
+        return _facts(location_id="ZH_L", products=self.PRODUCTS, promotions=())
+
+    def test_topic_products_come_first_and_forms_are_matched(self) -> None:
+        prepared = collect_prompt_facts(
+            self.PLAN_ZH, self._facts(), platform="Telegram", today=POST_DATE
+        )
+
+        names = [row["entity_name"] for row in prepared.products]
+        self.assertEqual(
+            sorted(names[:2]),
+            sorted(
+                ["Креветка Северная тестовая", "Креветки сушёные тестовые"]
+            ),
+        )
+
+    def test_selection_is_deterministic_and_limited(self) -> None:
+        from rag_assistant.content.post_prompt import select_products
+
+        first = select_products(self.PLAN_ZH, self._facts().products, limit=2)
+        second = select_products(self.PLAN_ZH, self._facts().products, limit=2)
+
+        self.assertEqual(
+            [row["entity_name"] for row in first],
+            [row["entity_name"] for row in second],
+        )
+        self.assertEqual(len(first), 2)
+
+    def test_unit_with_trailing_dot_is_rendered_without_dot(self) -> None:
+        system, user = build_post_prompt(
+            self.PLAN_ZH, self._facts(), platform="Telegram", today=POST_DATE
+        )
+
+        self.assertIn("145 ₽/кг", user)
+        self.assertNotIn("145 ₽/кг.", user)
+
+    def test_iso_valid_until_is_supported(self) -> None:
+        self.assertEqual(
+            parse_valid_until("2027-03-31", post_date=POST_DATE), date(2027, 3, 31)
+        )
+        self.assertEqual(
+            parse_valid_until("2027-03-31T00:00:00", post_date=POST_DATE),
+            date(2027, 3, 31),
+        )
+
+    def test_other_date_formats_are_supported(self) -> None:
+        self.assertEqual(
+            parse_valid_until("31/12/2027", post_date=POST_DATE), date(2027, 12, 31)
+        )
+        self.assertEqual(
+            parse_valid_until("31-12-2027", post_date=POST_DATE), date(2027, 12, 31)
+        )
+        self.assertEqual(
+            parse_valid_until("31.12.27", post_date=POST_DATE), date(2027, 12, 31)
+        )
+        self.assertEqual(
+            parse_valid_until("31 декабря 2027", post_date=POST_DATE),
+            date(2027, 12, 31),
+        )
+        self.assertEqual(
+            parse_valid_until("31 декабря", post_date=POST_DATE), date(2026, 12, 31)
+        )
+
+    def test_promotion_with_iso_date_is_included(self) -> None:
+        facts = _facts(
+            location_id="ZH_L",
+            promotions=(
+                {
+                    "entity_name": "Акция с ISO",
+                    "promo_available": True,
+                    "valid_until": "2027-03-31",
+                },
+            ),
+        )
+
+        prepared = collect_prompt_facts(
+            self.PLAN_ZH, facts, platform="Telegram", today=POST_DATE
+        )
+
+        self.assertEqual(
+            [row["entity_name"] for row in prepared.promotions], ["Акция с ISO"]
+        )
+        self.assertFalse(
+            any("не удалось разобрать" in item for item in prepared.warnings)
+        )
+
+    def test_expired_iso_promotion_is_excluded(self) -> None:
+        facts = _facts(
+            location_id="ZH_L",
+            promotions=(
+                {
+                    "entity_name": "Истёкшая акция",
+                    "promo_available": True,
+                    "valid_until": "2026-11-30",
+                },
+            ),
+        )
+
+        prepared = collect_prompt_facts(
+            self.PLAN_ZH, facts, platform="Telegram", today=POST_DATE
+        )
+
+        self.assertEqual(prepared.promotions, ())
+        self.assertTrue(
+            any("истекла" in item for item in prepared.warnings)
+        )
+
+    def test_unparsable_date_warning_lists_formats(self) -> None:
+        facts = _facts(
+            location_id="ZH_L",
+            promotions=(
+                {
+                    "entity_name": "Без даты",
+                    "promo_available": True,
+                    "valid_until": "по договорённости",
+                },
+            ),
+        )
+
+        prepared = collect_prompt_facts(
+            self.PLAN_ZH, facts, platform="Telegram", today=POST_DATE
+        )
+
+        self.assertTrue(
+            any("поддержаны форматы" in item for item in prepared.warnings)
+        )
+
+    def test_promotion_block_shows_human_date(self) -> None:
+        facts = _facts(
+            location_id="ZH_L",
+            promotions=(
+                {
+                    "entity_name": "Акция с ISO",
+                    "promo_available": True,
+                    "valid_until": "2027-03-31",
+                },
+            ),
+        )
+
+        _system, user = build_post_prompt(
+            self.PLAN_ZH, facts, platform="Telegram", today=POST_DATE
+        )
+
+        self.assertIn("Действует до: 31.03.2027", user)
+        self.assertNotIn("2027-03-31", user)
+
+    def test_facts_context_shows_human_valid_until(self) -> None:
+        facts = _facts(
+            promotions=(
+                {
+                    "entity_name": "Акция с ISO",
+                    "promo_available": True,
+                    "valid_until": "2027-12-31",
+                },
+                {
+                    "entity_name": "Акция с датой-ячейкой",
+                    "promo_available": True,
+                    "valid_until": "2027-12-31 00:00:00",
+                },
+            ),
+        )
+
+        context = facts.context()
+
+        self.assertIn("Акция с ISO (до 31.12.2027)", context)
+        self.assertIn("Акция с датой-ячейкой (до 31.12.2027)", context)
+        self.assertNotIn("2027-12-31", context)
+        self.assertNotIn("00:00:00", context)
+
+
+class PromotionIdeaTests(unittest.TestCase):
+    """Акционная идея: полный блок акций, без каталога товаров."""
+
+    PLAN = {
+        "plan_id": "plan-ZH-2026-12-08-promo",
+        "location_id": "ZH_L",
+        "date": "2026-12-08",
+        "format": "Пост",
+        "topic": "Пост про акции",
+        "idea": "Акции и скидки для гостей",
+        "status": "draft",
+    }
+    PROMOTIONS = (
+        {
+            "entity_name": "От 3 литров пенного дешевле",
+            "promo_available": True,
+            "valid_until": "2027-12-31",
+            "conditions": "Скидка 10%",
+            "restrictions": "При одновременной покупке 3 литров разливного пива",
+        },
+        {
+            "entity_name": "Экономия при предзаказе",
+            "promo_available": True,
+            "valid_until": "2027-12-31",
+            "conditions": "Скидка 10%",
+            "restrictions": "При заказе ящика пива за 7 дней",
+        },
+    )
+    PRODUCTS = ({"entity_name": "IPA Starovar", "price_value": 350, "unit": "л."},)
+
+    def _facts(self) -> Facts:
+        return _facts(
+            location_id="ZH_L",
+            products=self.PRODUCTS,
+            promotions=self.PROMOTIONS,
+        )
+
+    def test_prompt_has_full_promotions_without_catalog(self) -> None:
+        system, user = build_post_prompt(
+            self.PLAN, self._facts(), platform="Telegram", today=POST_DATE
+        )
+
+        self.assertIn("От 3 литров пенного дешевле", user)
+        self.assertIn("Экономия при предзаказе", user)
+        self.assertEqual(user.count("Условия: Скидка 10%"), 2)
+        self.assertEqual(user.count("Действует до: 31.12.2027"), 2)
+        self.assertIn("При одновременной покупке 3 литров разливного пива", user)
+        self.assertNotIn("В каталоге не найдено", user)
+        self.assertNotIn("IPA Starovar", user)
+        self.assertNotIn("350 ₽", user)
+        self.assertIn(PROMO_VERBATIM_RULE, system)
+        self.assertIn(PROMO_NO_PRODUCTS_RULE, system)
+        self.assertIn(DISCLAIMER_LAYOUT_RULE, system)
+        self.assertNotIn(CATALOG_MISS_RULE, system)
+
+    def test_promo_idea_ignores_catalog_miss_flag(self) -> None:
+        prepared = collect_prompt_facts(
+            self.PLAN,
+            self._facts(),
+            platform="Telegram",
+            today=POST_DATE,
+            catalog_miss=True,
+        )
+
+        self.assertTrue(prepared.promo_intent)
+        self.assertEqual(len(prepared.promotions), 2)
+        self.assertEqual(prepared.products, ())
+        self.assertFalse(
+            any("В каталоге не найдено" in warning for warning in prepared.warnings)
+        )
+        self.assertFalse(
+            any("Нет активных услуг/товаров" in warning for warning in prepared.warnings)
+        )
+
+    def test_coverage_for_promo_idea_checks_promotions_sheet(self) -> None:
+        hits = [
+            KnowledgeHit(
+                text="",
+                distance=0.0,
+                metadata={
+                    "promo_available": True,
+                    "valid_until": "2027-12-31",
+                    "entity_name": "Экономия при предзаказе",
+                },
+            )
+        ]
+        with (
+            patch(
+                "rag_assistant.content.facts.find_by_metadata", return_value=hits
+            ) as find,
+            patch("rag_assistant.content.facts.search_knowledge") as search,
+        ):
+            coverage = assess_request_coverage(
+                "пост про акции", "ZH_L", collection=object()
+            )
+
+        self.assertTrue(coverage.covered)
+        self.assertEqual(coverage.best_entity, "Экономия при предзаказе")
+        self.assertEqual(find.call_args.kwargs["sheet_key"], "promotions")
+        search.assert_not_called()
+
+    def test_coverage_without_promotions_is_not_covered(self) -> None:
+        with patch("rag_assistant.content.facts.find_by_metadata", return_value=[]):
+            coverage = assess_request_coverage(
+                "акции и скидки", "ZH_L", collection=object()
+            )
+
+        self.assertFalse(coverage.covered)
+
+
+class SupplyNoteTests(unittest.TestCase):
+    PLAN = {
+        "plan_id": "plan-TK-2026-12-08-test",
+        "location_id": "TK",
+        "date": "2026-12-08",
+        "format": "Пост",
+        "topic": "Ассортимент к выходным",
+        "idea": "Ассортимент",
+        "status": "draft",
+    }
+
+    def _facts(self, notes: str) -> Facts:
+        return _facts(
+            topics=(
+                {
+                    "entity_name": "Чего не хватает в ассортименте",
+                    "notes": (notes,),
+                },
+            )
+        )
+
+    def test_negated_note_does_not_require_confirmation(self) -> None:
+        facts = self._facts("Не обещать поставку по итогам опроса")
+
+        self.assertFalse(supply_note_required(self.PLAN, facts, ("поставк",)))
+
+    def test_positive_note_still_requires_confirmation(self) -> None:
+        facts = self._facts("Публиковать после подтверждения поставки")
+
+        self.assertTrue(supply_note_required(self.PLAN, facts, ("поставк",)))
+
+    def test_generic_word_does_not_link_topic(self) -> None:
+        facts = _facts(
+            location_id="ZH_L",
+            topics=(
+                {
+                    "entity_name": "Магазин у дома",
+                    "notes": ("Подтвердить поставку",),
+                },
+            ),
+        )
+        plan = {
+            "plan_id": "",
+            "location_id": "ZH_L",
+            "date": "2026-12-08",
+            "format": "Пост",
+            "topic": "Магазин к выходным",
+            "idea": "Магазин",
+            "status": "draft",
+        }
+
+        self.assertFalse(supply_note_required(plan, facts, ("поставк",)))
 
 
 if __name__ == "__main__":

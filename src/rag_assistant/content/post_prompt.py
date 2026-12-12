@@ -2,13 +2,22 @@
 
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 
 from ..knowledge.locations import LOCATION_TK, ZH_LOCATIONS, hashtag_allowed_for
-from .entities import contains_name
-from .facts import Facts
+from .entities import contains_name, normalize_name, words_match
+from .facts import Facts, has_promotion_intent
+from .policies import DEFAULT_POLICY_DIR, content_generic_words_for_location
+from .post_source import MONTHS_GENITIVE
 
-_DATE_IN_TEXT = re.compile(r"\d{2}\.\d{2}(?:\.\d{4})?")
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_NUMERIC_DATE = re.compile(r"(?<!\d)(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?(?!\d)")
+_NAME_DATE = re.compile(r"(?<!\d)(\d{1,2})\s+([а-я]+)(?:\s+(\d{4}))?(?!\d)")
+_MONTHS_BY_NAME = {title: number for number, title in MONTHS_GENITIVE.items()}
+SUPPORTED_DATE_FORMATS = (
+    "ГГГГ-ММ-ДД (ISO), ДД.ММ.ГГГГ, ДД.ММ.ГГ, ДД/ММ/ГГГГ, ДД-ММ-ГГГГ, "
+    "ДД.ММ, «31 декабря 2027», «31 декабря»"
+)
 VISUAL_RULE = (
     "visual_description — только текстовое описание визуала; "
     "не генерируй изображение."
@@ -31,7 +40,66 @@ SUPPLY_CONFIRMATION_RULE = (
     "«Наличие уточняйте перед поездкой», не пиши «свежие», «в наличии», "
     "«поступили» и другие маркеры наличия."
 )
+PROMO_VERBATIM_RULE = (
+    "Акционная идея: используй акции из блока «Действующие акции» дословно — "
+    "название, условия и размер скидки (например, «Скидка 10%») и срок "
+    "«действует до ДД.ММ.ГГГГ». Не заменяй цифры и условия общими словами "
+    "«дешевле», «экономия», «выгодно» и не придумывай новых условий."
+)
+PROMO_NO_PRODUCTS_RULE = (
+    "В акционном посте не перечисляй товары и их цены, если они не названы "
+    "в условиях акции."
+)
+DISCLAIMER_LAYOUT_RULE = (
+    "Пометку «18+» и обязательный дисклеймер выводи отдельной строкой в конце "
+    "текста, один раз. CTA — один раз, отдельной строкой, не дублируй его в тексте."
+)
 TOPICS_LIMIT = 10
+PRODUCTS_LIMIT = 12
+# Служебные слова темы: не участвуют в подборе товаров (языковые, не бизнес-данные).
+PRODUCT_STOPWORDS = frozenset(
+    {
+        "для",
+        "про",
+        "как",
+        "что",
+        "чем",
+        "или",
+        "под",
+        "при",
+        "без",
+        "это",
+        "наш",
+        "наши",
+        "наше",
+        "свой",
+        "свои",
+        "ваш",
+        "ваши",
+        "его",
+        "их",
+        "все",
+        "еще",
+        "уже",
+        "тоже",
+        "также",
+        "очень",
+        "самый",
+        "самые",
+        "пост",
+        "поста",
+        "тема",
+        "темы",
+        "идея",
+        "идеи",
+        "день",
+        "дня",
+        "дню",
+        "который",
+        "которая",
+        "которые",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -42,6 +110,7 @@ class PromptFacts:
     services: tuple[dict, ...] = ()
     products: tuple[dict, ...] = ()
     promotions: tuple[dict, ...] = ()
+    promo_intent: bool = False
     cta: tuple[str, ...] = ()
     hashtags: tuple[str, ...] = ()
     season_note: str = ""
@@ -50,22 +119,64 @@ class PromptFacts:
     warnings: tuple[str, ...] = ()
 
 
-def parse_valid_until(value: object, *, post_date: date) -> date | None:
-    """Парсит «Действует до»: dd.mm.yyyy или dd.mm; иначе None."""
-    text = " ".join(str(value or "").split())
-    match = _DATE_IN_TEXT.search(text)
-    if match is None:
+def _valid_date(
+    day: int,
+    month: int,
+    year: int | None,
+    post_date: date,
+) -> date | None:
+    """Дата из разобранных частей; без года берётся год поста."""
+    if day < 1 or day > 31 or month < 1 or month > 12:
         return None
-    raw = match.group(0)
-    for fmt in ("%d.%m.%Y", "%d.%m.%y", "%d.%m"):
+    try:
+        return date(year if year else post_date.year, month, day)
+    except ValueError:
+        return None
+
+
+def parse_valid_until(value: object, *, post_date: date) -> date | None:
+    """Парсит «Действует до» в поддерживаемых форматах, иначе ``None``.
+
+    Поддержаны ISO (``2027-03-31``), ``31.03.2027``, ``31.03.27``, ``31.03``,
+    ``31/03/2027``, ``31-03-2027``, ``31 декабря 2027``, ``31 декабря``.
+    Если год не указан, подставляется год поста: дата не выдумывается.
+    """
+    text = " ".join(str(value or "").split())
+    if not text:
+        return None
+    iso_match = _ISO_DATE.match(text)
+    if iso_match is not None:
         try:
-            parsed = datetime.strptime(raw, fmt)
+            return date.fromisoformat(iso_match.group(0))
         except ValueError:
-            continue
-        if fmt == "%d.%m":
-            parsed = parsed.replace(year=post_date.year)
-        return parsed.date()
+            return None
+    numeric = _NUMERIC_DATE.search(text)
+    if numeric is not None:
+        day_text, month_text, year_text = numeric.groups()
+        if len(day_text) < 2 and not year_text:
+            return None
+        year: int | None = None
+        if year_text:
+            year = int(year_text)
+            if len(year_text) == 2:
+                year += 2000
+        return _valid_date(int(day_text), int(month_text), year, post_date)
+    named = _NAME_DATE.search(text.lower().replace("ё", "е"))
+    if named is not None:
+        month = _MONTHS_BY_NAME.get(named.group(2))
+        if month is None:
+            return None
+        year = int(named.group(3)) if named.group(3) else None
+        return _valid_date(int(named.group(1)), month, year, post_date)
     return None
+
+
+def format_valid_until(value: object, *, post_date: date) -> str:
+    """Человекочитаемая дата «Действует до» для промпта и фактов."""
+    parsed = parse_valid_until(value, post_date=post_date)
+    if parsed is None:
+        return " ".join(str(value or "").split())
+    return parsed.strftime("%d.%m.%Y")
 
 
 def _post_date(plan_row: dict[str, str], fallback: date) -> date:
@@ -73,6 +184,62 @@ def _post_date(plan_row: dict[str, str], fallback: date) -> date:
         return date.fromisoformat(str(plan_row.get("date", "")).strip())
     except ValueError:
         return fallback
+
+
+def _topic_words(plan_row: dict) -> list[str]:
+    """Слова темы и идеи для лексического подбора товаров."""
+    text = normalize_name(
+        f"{plan_row.get('topic', '')} {plan_row.get('idea', '')}"
+    )
+    return [
+        word
+        for word in text.split()
+        if len(word) >= 3 and word not in PRODUCT_STOPWORDS
+    ]
+
+
+def _matches_row(words: list[str], value: object) -> bool:
+    row_words = [
+        word for word in normalize_name(value).split() if len(word) >= 3
+    ]
+    return any(
+        words_match(word, row_word) for word in words for row_word in row_words
+    )
+
+
+def select_products(
+    plan_row: dict,
+    products: tuple[dict, ...],
+    *,
+    limit: int = PRODUCTS_LIMIT,
+    only_matches: bool = False,
+) -> tuple[dict, ...]:
+    """Отбирает товары под тему: сначала совпадения слов, затем остальные.
+
+    Товары уже отфильтрованы по локации (``facts.products``), поэтому здесь
+    только лексическое сравнение названия и категории с темой/идеей.
+    Порядок детерминированный: релевантность, затем название.
+    ``only_matches`` отключает запасной список: для акционной идеи берутся
+    только товары, напрямую совпавшие с темой.
+    """
+    if not products:
+        return ()
+    words = _topic_words(plan_row)
+    ranked: list[tuple[int, str, int, dict]] = []
+    for index, row in enumerate(products):
+        name = str(row.get("entity_name", ""))
+        category = str(row.get("category", ""))
+        score = 0
+        if words:
+            if _matches_row(words, name):
+                score += 2
+            elif _matches_row(words, category):
+                score += 1
+        if only_matches and score == 0:
+            continue
+        ranked.append((-score, normalize_name(name), index, row))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+    return tuple(item[3] for item in ranked[: max(1, limit)])
 
 
 def _active_services(facts: Facts) -> tuple[dict, ...]:
@@ -99,7 +266,8 @@ def _actual_promotions(
             warnings.append(
                 "Акция «"
                 + str(row.get("entity_name", ""))
-                + "» исключена: не удалось разобрать «Действует до»."
+                + "» исключена: не удалось разобрать «Действует до» "
+                + f"(поддержаны форматы: {SUPPORTED_DATE_FORMATS})."
             )
             continue
         if until < post_date:
@@ -118,6 +286,31 @@ def _norm(text: object) -> str:
     return " ".join(str(text or "").lower().replace("ё", "е").split())
 
 
+# Отрицание перед триггером («не обещать поставку») — это инструкция,
+# а не требование подтверждения поставки. Слова языковые, не бизнес-данные.
+NEGATION_WORDS = frozenset({"не", "нет", "без", "нельзя", "кроме"})
+NEGATION_PREFIXES = ("запрещ", "избег", "нельз")
+
+
+def _is_negated(sentence: str) -> bool:
+    for token in _norm(sentence).split():
+        if token in NEGATION_WORDS:
+            return True
+        if any(token.startswith(prefix) for prefix in NEGATION_PREFIXES):
+            return True
+    return False
+
+
+def _has_positive_trigger(text: str, triggers: list[str]) -> bool:
+    """Триггер найден в предложении без отрицания."""
+    for sentence in re.split(r"(?<=[.!?])\s+", str(text or "")):
+        if _is_negated(sentence):
+            continue
+        if any(contains_name(sentence, trigger) for trigger in triggers):
+            return True
+    return False
+
+
 def supply_note_required(plan_row: dict, facts: Facts, triggers) -> bool:
     """Нужно ли подтверждение поставки по заметке из листа идей."""
     values = [_norm(trigger) for trigger in triggers if _norm(trigger)]
@@ -128,14 +321,22 @@ def supply_note_required(plan_row: dict, facts: Facts, triggers) -> bool:
             str(plan_row.get(key, "")) for key in ("topic", "idea", "notes")
         )
     )
-    if any(contains_name(fields, trigger) for trigger in values):
+    if _has_positive_trigger(fields, values):
         return True
+    generic = {
+        _norm(word)
+        for word in content_generic_words_for_location(
+            str(plan_row.get("location_id", "") or facts.location_id),
+            policy_dir=facts.policy_dir or DEFAULT_POLICY_DIR,
+        )
+        if _norm(word)
+    }
     idea_words = [
         word
         for word in _norm(
             f"{plan_row.get('topic', '')} {plan_row.get('idea', '')}"
         ).split()
-        if len(word) >= 4
+        if len(word) >= 4 and word not in generic
     ]
     if not idea_words:
         return False
@@ -148,16 +349,14 @@ def supply_note_required(plan_row: dict, facts: Facts, triggers) -> bool:
         if not name_words:
             continue
         related = any(
-            word in name_word or name_word in word
+            words_match(word, name_word)
             for word in idea_words
             for name_word in name_words
         )
         if not related:
             continue
-        notes = _norm(
-            " ".join(str(note) for note in (row.get("notes") or ()))
-        )
-        if any(contains_name(notes, trigger) for trigger in values):
+        notes = " ".join(str(note) for note in (row.get("notes") or ()))
+        if _has_positive_trigger(notes, values):
             return True
     return False
 
@@ -176,9 +375,20 @@ def collect_prompt_facts(
     post_date = _post_date(plan_row, today)
     warnings: list[str] = list(facts.warnings)
     location_id = str(plan_row.get("location_id", facts.location_id))
+    promo_intent = has_promotion_intent(
+        " ".join(str(plan_row.get(key, "")) for key in ("topic", "idea", "notes"))
+    )
     services = _active_services(facts) if location_id == LOCATION_TK else ()
-    products = tuple(facts.products) if location_id in ZH_LOCATIONS else ()
-    if not services and not products:
+    products = (
+        select_products(
+            plan_row, tuple(facts.products), only_matches=promo_intent
+        )
+        if location_id in ZH_LOCATIONS
+        else ()
+    )
+    promotions = _actual_promotions(facts, post_date, warnings)
+    promo_post = promo_intent and bool(promotions)
+    if not services and not products and not promo_post:
         warnings.append(
             "Нет активных услуг/товаров для поста: факты не подтверждены."
         )
@@ -194,7 +404,6 @@ def collect_prompt_facts(
                 f"Услуга «{name}» из идеи недоступна (Скоро/неактивна): "
                 "не включена, нужен ближайший подтверждённый вариант."
             )
-    promotions = _actual_promotions(facts, post_date, warnings)
     hashtags = tuple(
         tag
         for tag, geo in facts.hashtags
@@ -204,7 +413,7 @@ def collect_prompt_facts(
         warnings.append("Нет разрешённых хештегов для платформы/локации.")
     if not templates:
         warnings.append(TEMPLATES_WARNING)
-    if catalog_miss:
+    if catalog_miss and not promo_post:
         warnings.append(
             "В каталоге не найдено позиции из идеи: пост без утверждения "
             "наличия и цены."
@@ -224,6 +433,7 @@ def collect_prompt_facts(
         services=services,
         products=products,
         promotions=promotions,
+        promo_intent=promo_intent,
         cta=tuple(facts.all_cta()),
         hashtags=hashtags,
         season_note=facts.season_note,
@@ -263,7 +473,7 @@ def _products_block(products: tuple[dict, ...]) -> list[str]:
     for row in products:
         name = str(row.get("entity_name", "")).strip()
         price = row.get("price_value")
-        unit = str(row.get("unit", "")).strip()
+        unit = str(row.get("unit", "")).strip().rstrip(".")
         price_text = (
             f" — {price} ₽" + (f"/{unit}" if unit else "")
             if price is not None
@@ -273,12 +483,24 @@ def _products_block(products: tuple[dict, ...]) -> list[str]:
     return lines
 
 
-def _promotions_block(promotions: tuple[dict, ...]) -> list[str]:
+def _promotions_block(
+    promotions: tuple[dict, ...],
+    post_date: date,
+) -> list[str]:
+    """Акции целиком: название, условия, ограничения и срок действия."""
     lines: list[str] = []
     for row in promotions:
         name = str(row.get("entity_name", "")).strip()
-        until = str(row.get("valid_until", "")).strip()
-        lines.append(f"- {name}" + (f" (до {until})" if until else ""))
+        lines.append(f"- {name}")
+        conditions = str(row.get("conditions", "")).strip()
+        if conditions:
+            lines.append(f"  Условия: {conditions}")
+        restrictions = str(row.get("restrictions", "")).strip()
+        if restrictions:
+            lines.append(f"  Ограничения: {restrictions}")
+        until = format_valid_until(row.get("valid_until", ""), post_date=post_date)
+        if until:
+            lines.append(f"  Действует до: {until}")
     return lines
 
 
@@ -323,6 +545,8 @@ def build_post_prompt(
         supply_rule_text += " Маркеры наличия: " + ", ".join(
             f"«{marker}»" for marker in supply_markers
         ) + "."
+    promo_post = prepared.promo_intent and bool(prepared.promotions)
+    catalog_rule_active = catalog_miss and not promo_post
     system = (
         "Ты — редактор контента для соцсетей.\n"
         "Используй только факты из блока «Подтверждённые факты».\n"
@@ -342,9 +566,13 @@ def build_post_prompt(
         "Все цены указаны в рублях. Пиши цену в формате '700 ₽'. "
         "Не переводи и не пересчитывай, не округляй, не придумывай "
         "цены, скидки и комплекты.\n"
-        "Назови минимум один активный товар или услугу, связанные с темой, "
-        "с точным названием и ценой, если они есть в подтверждённых фактах.\n"
-        "CTA — только один, только из разрешённого списка; не используй "
+        + (
+            PROMO_VERBATIM_RULE + "\n" + PROMO_NO_PRODUCTS_RULE + "\n"
+            if promo_post
+            else "Назови минимум один активный товар или услугу, связанные с темой, "
+            "с точным названием и ценой, если они есть в подтверждённых фактах.\n"
+        )
+        + "CTA — только один, только из разрешённого списка; не используй "
         "«ссылка в профиле», «по ссылке в профиле», "
         "«делитесь в комментариях», «пишите в комментариях».\n"
         "Хештеги — ровно 3–4, только из разрешённого списка; "
@@ -359,9 +587,10 @@ def build_post_prompt(
             if required_disclaimers
             else ""
         )
-        + (CATALOG_MISS_RULE + "\n" if catalog_miss else "")
+        + (CATALOG_MISS_RULE + "\n" if catalog_rule_active else "")
         + (supply_rule_text + "\n" if require_supply_note else "")
         + PUBLICATION_TIME_RULE + "\n"
+        + DISCLAIMER_LAYOUT_RULE + "\n"
         + f"{VISUAL_RULE}\n"
         "visual_description — один конкретный кадр, не серия и не «примеры работ», "
         "если фото нет.\n"
@@ -390,7 +619,7 @@ def build_post_prompt(
         blocks.extend(_products_block(prepared.products))
     if prepared.promotions:
         blocks.append("Действующие акции:")
-        blocks.extend(_promotions_block(prepared.promotions))
+        blocks.extend(_promotions_block(prepared.promotions, post_date))
     if prepared.topics:
         blocks.append("Темы и подсказки из базы знаний:")
         blocks.extend(_topics_block(prepared.topics))
@@ -447,8 +676,10 @@ def build_post_prompt(
             "- Хештеги — 3–4 только из разрешённого списка; без адресных тегов.",
             "- Не добавляй факты, которых нет выше.",
             "- Если данных не хватает — не придумывай, укажи в notes.",
+            DISCLAIMER_LAYOUT_RULE,
+            *([PROMO_VERBATIM_RULE, PROMO_NO_PRODUCTS_RULE] if promo_post else []),
             PUBLICATION_TIME_RULE,
-            *([CATALOG_MISS_RULE] if catalog_miss else []),
+            *([CATALOG_MISS_RULE] if catalog_rule_active else []),
             *([supply_rule_text] if require_supply_note else []),
             VISUAL_RULE,
         ]

@@ -96,6 +96,24 @@ class FindSpecTests(unittest.TestCase):
                 location_mode="fixed",
             )
 
+    def test_products_spec_reads_locations_column(self) -> None:
+        spec = find_spec("10_Товары Жидкого Хлеба")
+
+        self.assertEqual(spec.locations_column, "Локации")
+        self.assertEqual(spec.fixed_location, LOCATION_ZH_SHARED)
+        self.assertIsNone(find_spec("09_Прайс Точки красоты").locations_column)
+
+    def test_locations_column_requires_location_aware_mode(self) -> None:
+        with self.assertRaises(ValueError):
+            SheetSpec(
+                key="broken",
+                title_hint="Сломанный",
+                required_columns=("Название",),
+                name_column="Название",
+                location_mode="none",
+                locations_column="Локации",
+            )
+
     def test_unknown_location_mode_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             SheetSpec(

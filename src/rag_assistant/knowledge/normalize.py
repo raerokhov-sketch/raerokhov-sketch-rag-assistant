@@ -6,6 +6,8 @@ _DATE_IN_STATUS = re.compile(
     r"до\s+(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})",
     re.IGNORECASE,
 )
+# Excel отдаёт дату ячейкой, а clean_text превращает её в «2027-12-31 00:00:00».
+_ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?!\d)")
 _SINGLE_QUOTES = ("'",)
 _DOUBLE_QUOTES = ('"',)
 
@@ -60,12 +62,31 @@ def parse_price(value: object) -> int | float | None:
 
 
 def parse_valid_until(value: str) -> str | None:
-    """Извлекает дату из статуса вида «до 31.12.2027» → «2027-12-31»."""
-    match = _DATE_IN_STATUS.search(value or "")
+    """Извлекает дату в ISO: «до 31.12.2027», «2027-12-31 00:00:00» → «2027-12-31».
+
+    Ячейка-дата в Excel приходит строкой с временем, поэтому ISO-формат
+    тоже приводится к дате без времени: в метаданных всегда хранится ISO.
+    """
+    text = " ".join(str(value or "").split())
+    iso_match = _ISO_DATE.match(text)
+    if iso_match is not None:
+        year, month, day = iso_match.groups()
+        return f"{year}-{month}-{day}"
+    match = _DATE_IN_STATUS.search(text)
     if not match:
         return None
     day, month, year = match.groups()
     return f"{year}-{int(month):02d}-{int(day):02d}"
+
+
+def format_display_date(value: str | None) -> str:
+    """ISO-дата → «ДД.ММ.ГГГГ» для текстов; иное значение возвращается как есть."""
+    text = " ".join(str(value or "").split())
+    iso_match = _ISO_DATE.match(text)
+    if iso_match is None:
+        return text
+    year, month, day = iso_match.groups()
+    return f"{day}.{month}.{year}"
 
 
 def format_price(value: int | float | None) -> str:

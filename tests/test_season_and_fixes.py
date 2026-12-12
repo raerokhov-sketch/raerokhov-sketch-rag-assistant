@@ -155,6 +155,20 @@ class AvailabilityTests(unittest.TestCase):
         )
 
 
+    def test_availability_rewrite_keeps_list_lines(self) -> None:
+        result = sanitize_text(
+            "1. Веник дубовый есть в наличии.\n2. Бокал есть в наличии.",
+            location_id=LOCATION_ZH_L,
+        )
+
+        lines = [line for line in result.text.splitlines() if line.strip()]
+        self.assertGreaterEqual(len(lines), 2)
+        self.assertTrue(any("Веник" in line for line in lines))
+        self.assertTrue(any("Бокал" in line for line in lines))
+        self.assertNotIn("есть в наличии", result.text)
+
+
+
 class ProductTests(unittest.TestCase):
     def test_unknown_products_are_detected(self) -> None:
         unknown = find_unknown_products(
@@ -182,6 +196,19 @@ class ProductTests(unittest.TestCase):
         self.assertIn("Заходите за снеками", result.text)
         self.assertTrue(result.fixes)
         self.assertEqual(result.issues[0].code, "unknown_product")
+
+
+    def test_unknown_product_removal_keeps_list_lines(self) -> None:
+        result = sanitize_unknown_products(
+            "1. Попробуйте сельдь по-датски.\n2. Заходите за снеками.",
+            NAMES,
+            CATEGORIES,
+        )
+
+        lines = [line for line in result.text.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Заходите за снеками", lines[0])
+
 
 
 class CtaValidationTests(unittest.TestCase):

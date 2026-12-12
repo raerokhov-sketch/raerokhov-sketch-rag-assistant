@@ -135,6 +135,8 @@ FORBIDDEN_LOCATION_CONTEXT = "серпухов"
 ALLOWED_SERPUKHOV_PHRASE = "рядом с серпуховом"
 
 _SENTENCE_SEPARATOR = re.compile(r"(?<=[.!?…])\s+")
+_LIST_MARKER = re.compile(r"\d{1,2}[.)]")
+
 _PRICE_PATTERN = re.compile(r"\d[\d\s\u00a0]*(?:[.,]\d+)?\s*(?:₽|руб)")
 
 
@@ -300,15 +302,34 @@ def _remove_forbidden_sentences(
         *PRESSURE_MARKERS,
         *VISUAL_FORBIDDEN_MARKERS,
     )
-    kept: list[str] = []
-    for sentence in _SENTENCE_SEPARATOR.split(text.strip()):
-        lowered = sentence.lower()
-        matched = next((marker for marker in markers if marker in lowered), "")
-        if matched:
-            removed.append(f"удалено предложение «{sentence.strip()}» ({matched})")
-            continue
-        kept.append(sentence)
-    return " ".join(kept).strip(), removed
+    kept_lines: list[str] = []
+    for line in str(text).strip().split("\n"):
+        kept: list[str] = []
+        pending_marker = ""
+        for sentence in _SENTENCE_SEPARATOR.split(line):
+            stripped = sentence.strip()
+            if not stripped:
+                continue
+            if _LIST_MARKER.fullmatch(stripped):
+                pending_marker = f"{pending_marker} {stripped}".strip()
+                continue
+            candidate = (
+                f"{pending_marker} {stripped}".strip()
+                if pending_marker
+                else stripped
+            )
+            pending_marker = ""
+            matched = next(
+                (marker for marker in markers if marker in candidate.lower()),
+                "",
+            )
+            if matched:
+                removed.append(f"удалено предложение «{candidate}» ({matched})")
+                continue
+            kept.append(candidate)
+        if kept:
+            kept_lines.append(" ".join(kept))
+    return "\n".join(kept_lines).strip(), removed
 
 
 def _availability_markers(location_id, policy_dir=None):
@@ -362,21 +383,26 @@ def _neutralize_availability(text, markers):
     )
     if not pattern.search(text):
         return text, False
-    result = []
+    result_lines: list[str] = []
     changed = False
     phrase_present = "уточня" in text.lower()
-    for sentence in _SENTENCE_SEPARATOR.split(text.strip()):
-        if not pattern.search(sentence) or "уточня" in sentence.lower():
-            result.append(sentence)
-            continue
-        changed = True
-        add_phrase = not phrase_present
-        result.append(
-            _rewrite_availability_sentence(sentence, pattern, add_phrase)
-        )
-        if add_phrase:
-            phrase_present = True
-    return " ".join(part for part in result if part).strip(), changed
+    for line in str(text).strip().split("\n"):
+        result: list[str] = []
+        for sentence in _SENTENCE_SEPARATOR.split(line):
+            if not pattern.search(sentence) or "уточня" in sentence.lower():
+                result.append(sentence)
+                continue
+            changed = True
+            add_phrase = not phrase_present
+            result.append(
+                _rewrite_availability_sentence(sentence, pattern, add_phrase)
+            )
+            if add_phrase:
+                phrase_present = True
+        joined = " ".join(part for part in result if part).strip()
+        if joined:
+            result_lines.append(joined)
+    return "\n".join(result_lines).strip(), changed
 
 
 def sanitize_text(text: str, *, location_id: str, policy_dir=None) -> SanitizeResult:

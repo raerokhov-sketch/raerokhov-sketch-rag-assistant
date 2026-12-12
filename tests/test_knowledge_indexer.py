@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import Workbook
 
@@ -13,6 +14,7 @@ def _write_workbook(
     *,
     price: int = 950,
     include_topics: bool = True,
+    product_locations: str = "Тестоград, Тестополь",
 ) -> None:
     workbook = Workbook()
 
@@ -156,6 +158,8 @@ def _write_workbook(
             "Когда и с чем лучше употреблять",
             "Ед. измерения",
             "Розничная цена",
+            "Наличие",
+            "Локации",
         ]
     )
     products.append(
@@ -169,6 +173,8 @@ def _write_workbook(
             "Мясо, пицца",
             "л.",
             350,
+            "В наличии",
+            product_locations,
         ]
     )
 
@@ -231,11 +237,23 @@ class _EmbedCounter:
 
 
 class IndexKnowledgeTests(unittest.TestCase):
+    POLICY = """\
+schema_version: 1
+locations:
+  X1: {niche: test, names: ["Тестоград"]}
+  X2: {niche: test, names: ["Тестополь"]}
+"""
+
     def setUp(self) -> None:
         self._temporary = tempfile.TemporaryDirectory()
         self.root = Path(self._temporary.name)
         self.path = self.root / "knowledge.xlsx"
         self.manifest_path = self.root / "manifest.json"
+        self.policy_dir = self.root / "policies"
+        self.policy_dir.mkdir()
+        (self.policy_dir / "quality_gate.yaml").write_text(
+            self.POLICY, encoding="utf-8"
+        )
         self.collection = _FakeCollection()
         self.embed = _EmbedCounter()
         _write_workbook(self.path)
@@ -249,6 +267,7 @@ class IndexKnowledgeTests(unittest.TestCase):
             collection=self.collection,
             manifest_path=self.manifest_path,
             embed=self.embed,
+            policy_dir=self.policy_dir,
             **kwargs,
         )
 
@@ -281,6 +300,46 @@ class IndexKnowledgeTests(unittest.TestCase):
         self.assertEqual(result.embedded, 0)
         self.assertEqual(result.unchanged, result.total_chunks)
         self.assertEqual(len(self.embed.texts), texts_after_first)
+
+    def test_formatting_change_reindexes_only_affected_chunks(self) -> None:
+        self._index()
+        self.collection.upsert_history.clear()
+        self.embed.texts.clear()
+
+        with patch(
+            "rag_assistant.knowledge.normalize.format_display_date",
+            return_value="31 декабря 2027",
+        ):
+            result = self._index()
+
+        self.assertTrue(result.changed)
+        self.assertEqual(result.embedded, 1)
+        self.assertEqual(result.unchanged, result.total_chunks - 1)
+        self.assertEqual(len(self.collection.upsert_history), 1)
+        updated_ids = self.collection.upsert_history[0]
+        self.assertEqual(len(updated_ids), 1)
+        updated_index = self.collection.ids.index(updated_ids[0])
+        updated = self.collection.metadatas[updated_index]
+        self.assertEqual(updated["sheet_key"], "promotions")
+        self.assertEqual(updated["location_id"], "TK")
+        self.assertIn("31 декабря 2027", self.embed.texts[0])
+
+    def test_repeated_sync_after_formatting_change_reports_no_changes(self) -> None:
+        self._index()
+        with patch(
+            "rag_assistant.knowledge.normalize.format_display_date",
+            return_value="31 декабря 2027",
+        ):
+            self._index()
+            self.collection.upsert_history.clear()
+            self.embed.texts.clear()
+            result = self._index()
+
+        self.assertFalse(result.changed)
+        self.assertEqual(result.embedded, 0)
+        self.assertEqual(result.unchanged, result.total_chunks)
+        self.assertEqual(self.embed.texts, [])
+        self.assertEqual(self.collection.upsert_history, [])
 
     def test_changed_row_reindexes_only_its_chunks(self) -> None:
         self._index()
@@ -323,6 +382,44 @@ class IndexKnowledgeTests(unittest.TestCase):
             if metadata.get("sheet_key") == "topics"
         ]
         self.assertEqual(remaining, [])
+
+    def test_products_are_split_by_locations_column(self) -> None:
+        self._index()
+
+        products = [
+            metadata
+            for metadata in self.collection.metadatas
+            if metadata.get("sheet_key") == "products"
+        ]
+        rows = [
+            metadata for metadata in products if metadata.get("chunk_kind") == "row"
+        ]
+        self.assertEqual(sorted(row["location_id"] for row in rows), ["X1", "X2"])
+        for row in rows:
+            self.assertEqual(row["locations_raw"], "Тестоград, Тестополь")
+            self.assertEqual(row["location_source"], "column")
+
+    def test_location_change_reindexes_only_products_chunks(self) -> None:
+        self._index()
+        self.collection.upsert_history.clear()
+        self.collection.deleted_history.clear()
+        self.embed.texts.clear()
+
+        _write_workbook(self.path, product_locations="Тестоград")
+        result = self._index()
+
+        # Осталась одна строка товара: её метаданные локаций изменились, поэтому
+        # переиндексируется только она. Агрегированный чанк X1 по тексту и
+        # значимым метаданным не изменился и эмбеддинг не пересоздаёт.
+        self.assertEqual(result.embedded, 1)
+        self.assertEqual(len(self.collection.deleted_history), 1)
+        self.assertEqual(len(self.collection.deleted_history[0]), 2)
+        locations = sorted(
+            metadata["location_id"]
+            for metadata in self.collection.metadatas
+            if metadata.get("sheet_key") == "products"
+        )
+        self.assertEqual(locations, ["X1", "X1"])
 
     def test_manifest_is_saved(self) -> None:
         result = self._index()

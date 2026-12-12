@@ -137,6 +137,31 @@ POST_IDEA_DECLINE_TEXT = (
 POST_IDEA_CONFIRM_PREFIXES = ("подтвержд",)
 POST_IDEA_CONFIRM_WORDS = {"да", "верно", "все верно", "ок", "хорошо"}
 POST_IDEA_DECLINE_WORDS = {"нет", "отмена", "не надо", "другая идея"}
+POST_CONFIRM_WORDS = {
+    "утверждаю",
+    "утвердить",
+    "подтверждаю",
+    "approve",
+    "да",
+}
+POST_CONFIRM_PREFIXES = ("утвержд", "подтвержд")
+# Просьбы подтвердить наличие после превью: фактов наличия в индексе нет.
+POST_STOCK_PHRASES = (
+    "все товары в наличии",
+    "все в наличии",
+    "в наличии",
+    "подтверждаю наличие",
+    "подтвердить наличие",
+)
+POST_STOCK_UNSUPPORTED_TEXT = (
+    "Не могу подтвердить наличие: колонка «Наличие» не входит в "
+    "проиндексированные факты, а политика требует формулировку "
+    "«Наличие уточняйте перед поездкой». Черновик не изменён."
+)
+POST_CONFIRM_HINT_TEXT = (
+    "Черновик готов. Отправьте «утверждаю», чтобы записать его в лист 11, "
+    "или воспользуйтесь кнопками «Перегенерировать»/«Отмена»."
+)
 
 
 @dataclass(frozen=True)
@@ -322,6 +347,12 @@ class TelegramBot:
             session.mode == "plan" and session.pending_plans
         ):
             return self._edit_pending_plan(int(chat_id), session, text)
+        if (
+            session.awaiting_post_confirmation
+            and session.pending_post
+            and session.mode == "post"
+        ):
+            return self._handle_post_confirmation_text(int(chat_id), session, text)
         if (
             session.awaiting_post_idea_confirmation
             and session.mode == "post"
@@ -669,6 +700,32 @@ class TelegramBot:
             chat_id, session, session.location_id, text
         )
 
+    def _handle_post_confirmation_text(self, chat_id: int, session, text: str):
+        """Текст после превью: подтверждение, вежливый отказ по наличию, подсказка."""
+        normalized = " ".join(text.lower().replace("ё", "е").split())
+        report = session.pending_post_report
+        allow_approve = getattr(report, "decision", "") == "approve"
+        confirmed = normalized in POST_CONFIRM_WORDS or normalized.startswith(
+            POST_CONFIRM_PREFIXES
+        )
+        if confirmed:
+            return self._approve_pending_post(chat_id, session)
+        if any(phrase in normalized for phrase in POST_STOCK_PHRASES):
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    POST_STOCK_UNSUPPORTED_TEXT,
+                    keyboards.post_actions(allow_approve=allow_approve),
+                )
+            ]
+        return [
+            OutgoingMessage(
+                chat_id,
+                POST_CONFIRM_HINT_TEXT,
+                keyboards.post_actions(allow_approve=allow_approve),
+            )
+        ]
+
     def _generate_idea_post(
         self, chat_id: int, session, location_id: str, idea: str
     ):
@@ -845,7 +902,16 @@ class TelegramBot:
             f"Визуал: {draft.visual_description or '—'}",
         ]
         if draft.notes:
-            lines.extend(["", f"Рекомендации: {draft.notes}"])
+            technical = [
+                line.strip()
+                for line in str(draft.notes).splitlines()
+                if line.strip().startswith("!")
+            ]
+            if technical:
+                lines.extend(["", "Что проверить:"])
+                lines.extend(
+                    f"- {line.lstrip('!').strip()}" for line in technical
+                )
         status = STATUS_READY if report.decision == "approve" else STATUS_FIX
         lines.extend(
             [

@@ -12,6 +12,7 @@ from ..knowledge.locations import (
     hashtag_allowed_for,
     location_label,
 )
+from ..knowledge.normalize import format_display_date, parse_valid_until
 from ..knowledge.search import KnowledgeHit, find_by_metadata, search_knowledge
 from .calendar import season_context
 from .policies import (
@@ -23,6 +24,15 @@ from .policies import (
 from .safety import AVAILABILITY_PHRASE
 
 MAX_ROWS_PER_SHEET = 400
+
+# Идея про акции: проверяем лист 07, а не каталог товаров.
+PROMOTION_INTENT_KEYS = ("акци", "скидк", "предзаказ", "спецпредложение")
+
+
+def has_promotion_intent(text: object) -> bool:
+    """True, если тема или идея просит акции, скидки или спецпредложение."""
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    return any(key in normalized for key in PROMOTION_INTENT_KEYS)
 
 
 @dataclass(frozen=True)
@@ -201,12 +211,12 @@ class Facts:
 
         if self.products:
             lines = [
-                "Товары (общий ассортимент; наличие не подтверждено, используйте "
+                "Товары локации (наличие не подтверждено, используйте "
                 f"формулировку «{AVAILABILITY_PHRASE}»):"
             ]
             for row in self.products:
                 price = row.get("price_value")
-                unit = row.get("unit", "")
+                unit = str(row.get("unit", "")).strip().rstrip(".")
                 if price is not None:
                     price_text = f"{price} ₽" + (f"/{unit}" if unit else "")
                 else:
@@ -220,7 +230,7 @@ class Facts:
         if self.promotions_available:
             lines = ["Действующие акции (подтверждены в базе):"]
             for row in self.promotions_available:
-                until = row.get("valid_until", "")
+                until = format_display_date(row.get("valid_until", ""))
                 lines.append(
                     f"— {row.get('entity_name', '')}"
                     + (f" (до {until})" if until else "")
@@ -273,6 +283,9 @@ _STRUCTURAL_ROW_KEYS = {
     "Статус",
 }
 
+# Поля акции, которые хранятся только в тексте чанка, а не в метаданных.
+_PROMOTION_TEXT_KEYS = {"Условия": "conditions", "Ограничения": "restrictions"}
+
 
 def _row_notes(text: str) -> tuple[str, ...]:
     """Дополнительные поля строки чанка как есть: «Что подготовить…» и др."""
@@ -287,6 +300,23 @@ def _row_notes(text: str) -> tuple[str, ...]:
         if line not in notes:
             notes.append(line)
     return tuple(notes)
+
+
+def _promotion_rows(hits: list[KnowledgeHit]) -> tuple[dict, ...]:
+    """Метаданные акции плюс условия и ограничения из текста чанка."""
+    rows: list[dict] = []
+    for hit in hits:
+        row = dict(hit.metadata)
+        for raw_line in str(hit.text or "").splitlines():
+            line = raw_line.strip()
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            label = _PROMOTION_TEXT_KEYS.get(key.strip())
+            if label and value.strip() and not row.get(label):
+                row[label] = value.strip()
+        rows.append(row)
+    return tuple(rows)
 
 
 def _topic_rows(hits: list[KnowledgeHit]) -> tuple[dict, ...]:
@@ -329,7 +359,10 @@ def assess_request_coverage(
 
     Если ближайшая позиция далеко по эмбеддингам, ассистент обязан
     запросить уточнение, а не придумывать товар или услугу.
+    Для идей про акции проверяется лист 07, а не каталог товаров.
     """
+    if has_promotion_intent(request):
+        return _promotion_coverage(location_id, collection)
     sheet_key = "price" if location_id == LOCATION_TK else "products"
     hits = search_knowledge(
         request,
@@ -347,6 +380,31 @@ def assess_request_coverage(
         best_entity=str(best.metadata.get("entity_name", "")),
         distance=best.distance,
     )
+
+
+def _promotion_coverage(location_id: str, collection) -> Coverage:
+    """Покрытие акционной идеи: есть ли актуальные акции листа 07."""
+    hits = find_by_metadata(
+        sheet_key="promotions",
+        location_id=location_id,
+        chunk_kind="row",
+        collection=collection,
+        top_k=MAX_ROWS_PER_SHEET,
+    )
+    today_iso = date.today().isoformat()
+    for hit in hits:
+        metadata = hit.metadata
+        if metadata.get("promo_available") is not True:
+            continue
+        until = parse_valid_until(str(metadata.get("valid_until", "")))
+        if until is not None and until < today_iso:
+            continue
+        return Coverage(
+            covered=True,
+            best_entity=str(metadata.get("entity_name", "")),
+            distance=0.0,
+        )
+    return Coverage(covered=False)
 
 
 
@@ -392,6 +450,7 @@ def collect_facts(
     product_hits = (
         find_by_metadata(
             sheet_key="products",
+            location_id=location_id,
             chunk_kind="row",
             collection=collection,
             top_k=limit,
@@ -468,7 +527,7 @@ def collect_facts(
         profile=dict(profile),
         services=_metadata_rows(service_hits),
         products=_metadata_rows(product_hits),
-        promotions=_metadata_rows(promotion_hits),
+        promotions=_promotion_rows(promotion_hits),
         topics=_topic_rows(topic_hits),
         cta=tuple(str(hit.metadata.get("entity_name", "")) for hit in cta_hits),
         hashtags=tuple(hashtags),

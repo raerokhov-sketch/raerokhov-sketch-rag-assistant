@@ -9,7 +9,14 @@ from openpyxl import load_workbook
 
 from ..config import KNOWLEDGE_COLLECTION
 from ..vector_store import embed_texts, get_collection
-from .chunk_builder import ChunkRecord, SheetBuild, build_sheet_chunks, table_from_sheet
+from .chunk_builder import (
+    ChunkRecord,
+    SheetBuild,
+    SheetTable,
+    build_sheet_chunks,
+    table_from_sheet,
+)
+from .location_aliases import LocationIndex, extend_with_rows, load_location_index
 from .manifest import (
     KnowledgeManifest,
     SheetManifest,
@@ -100,11 +107,15 @@ def _sheet_stats(build: SheetBuild) -> SheetStats:
 def prepare_index(
     path: Path,
     source_file: str | None = None,
+    *,
+    policy_dir: Path | None = None,
 ) -> tuple[list[SheetBuild], KnowledgeManifest, list[str], list[str]]:
     """Собирает чанки и манифест без обращения к ChromaDB и API эмбеддингов."""
     path = Path(path)
     source_name = source_file or path.name
-    builds, warnings, skipped, _pending = collect_builds(path, source_name)
+    builds, warnings, skipped, _pending = collect_builds(
+        path, source_name, policy_dir=policy_dir
+    )
     chunks = [chunk for build in builds for chunk in build.chunks]
     if not chunks:
         raise ValueError(
@@ -131,9 +142,25 @@ def prepare_index(
         },
     )
     return builds, manifest, warnings, skipped
+def _build_location_index(
+    policy_dir: Path | None,
+    tables: Sequence[tuple[object, SheetTable]],
+) -> LocationIndex:
+    """Собирает индекс локаций из политики и листа профиля."""
+    index = load_location_index(policy_dir)
+    profile_rows: Sequence[dict[str, str]] = ()
+    for spec, table in tables:
+        if getattr(spec, "key", "") == "profile":
+            profile_rows = table.rows
+            break
+    return extend_with_rows(index, profile_rows)
+
+
 def collect_builds(
     path: Path,
     source_file: str,
+    *,
+    policy_dir: Path | None = None,
 ) -> tuple[list[SheetBuild], list[str], list[str], list[str]]:
     """Читает книгу и собирает чанки по всем описанным листам.
 
@@ -144,6 +171,7 @@ def collect_builds(
     warnings: list[str] = []
     skipped: list[str] = []
     pending: list[str] = []
+    prepared: list[tuple[object, SheetTable]] = []
     try:
         for sheet in workbook.worksheets:
             spec = find_spec(sheet.title)
@@ -180,14 +208,25 @@ def collect_builds(
                     f"Лист «{sheet.title}»: нет строк данных, индексация пропущена."
                 )
                 continue
-            revision = _table_content_hash(table.headers, table.rows)
-            build = build_sheet_chunks(table, spec, source_file, revision)
-            builds.append(build)
-            warnings.extend(
-                f"«{sheet.title}»: {warning}" for warning in build.warnings
-            )
+            prepared.append((spec, table))
     finally:
         workbook.close()
+
+    location_index = _build_location_index(policy_dir, prepared)
+    warnings.extend(location_index.warnings)
+    for spec, table in prepared:
+        revision = _table_content_hash(table.headers, table.rows)
+        build = build_sheet_chunks(
+            table,
+            spec,
+            source_file,
+            revision,
+            location_index=location_index,
+        )
+        builds.append(build)
+        warnings.extend(
+            f"«{table.title}»: {warning}" for warning in build.warnings
+        )
     return builds, warnings, skipped, pending
 
 
@@ -206,9 +245,13 @@ def _existing_state(collection) -> tuple[list[str], dict[str, dict]]:
 def describe_index(
     path: Path,
     source_file: str | None = None,
+    *,
+    policy_dir: Path | None = None,
 ) -> IndexResult:
     """Описывает базу знаний без записи в ChromaDB и без эмбеддингов."""
-    builds, manifest, warnings, skipped = prepare_index(path, source_file)
+    builds, manifest, warnings, skipped = prepare_index(
+        path, source_file, policy_dir=policy_dir
+    )
     return IndexResult(
         source_file=manifest.source_file,
         knowledge_version=manifest.knowledge_version,
@@ -231,12 +274,15 @@ def index_knowledge(
     embed: Callable[[Sequence[str]], list[list[float]]] | None = None,
     batch_size: int = 64,
     force: bool = False,
+    policy_dir: Path | None = None,
 ) -> IndexResult:
     """Индексирует базу знаний, обновляя только изменившиеся строки."""
     path = Path(path)
     if batch_size < 1:
         raise ValueError("Размер пакета эмбеддингов должен быть положительным.")
-    builds, manifest, warnings, skipped = prepare_index(path, source_file)
+    builds, manifest, warnings, skipped = prepare_index(
+        path, source_file, policy_dir=policy_dir
+    )
     source_name = manifest.source_file
     chunks: list[ChunkRecord] = [chunk for build in builds for chunk in build.chunks]
 
