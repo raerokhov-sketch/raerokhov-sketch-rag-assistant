@@ -1,2 +1,0 @@
-token_present True
-token_rotated False

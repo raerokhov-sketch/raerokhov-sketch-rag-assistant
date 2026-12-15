@@ -1,2 +1,0 @@
-count 760
-sources ['google/03_╨С╨░╨╖╨░_╨╖╨╜╨░╨╜╨╕╨╣.xlsx', 'google/brief.md', 'google/system_prompt.md']

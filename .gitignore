@@ -24,3 +24,14 @@ output/
 chroma/
 storage/chroma/
 chroma_broken_*/
+
+# Отладочные логи прогонов (пишутся скриптами из scripts/)
+storage/*.txt
+
+# Резервные и сломанные копии индекса Chroma
+storage/chroma_backup*/
+chroma_backup*/
+
+# Защита от случайного коммита БД и индексов
+*.sqlite3
+*.pickle
