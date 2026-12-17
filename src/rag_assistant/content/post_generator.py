@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from ..knowledge.locations import (
     ZH_LOCATIONS,
 )
+from .dates import project_today
 from .drafts import POST_SOURCE_MODE_PLAN, PostDraft, save_post_draft
 from .facts import Facts, collect_facts
 from .json_utils import loads_lenient
@@ -305,7 +306,7 @@ def load_recent_publications(
     today: date | None = None,
 ) -> list[dict[str, str]]:
     """Читает последние публикации локации из листа 11 через SheetsWriter."""
-    cutoff = (today or date.today()) - timedelta(days=max(0, days))
+    cutoff = (today or project_today()) - timedelta(days=max(0, days))
     recent: list[dict[str, str]] = []
     for row in writer.read_publications():
         if str(row.get("location_id", "")).strip() != str(location_id).strip():

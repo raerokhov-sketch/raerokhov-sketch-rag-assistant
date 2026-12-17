@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..knowledge.locations import parse_locations
 from .claims import collect_fact_references, extract_claims
+from .dates import project_today
 from .drafts import PostDraft
 from .entities import contains_name
 from .safety import (
@@ -1058,7 +1059,7 @@ def validate_post_draft(
     recent_publications: list[dict[str, str]] | None = None,
 ) -> ValidationReport:
     """Прогоняет пост через все слои и возвращает отчёт с доказательствами."""
-    validation_today = today or date.today()
+    validation_today = today or project_today()
     resolved_policy_dir = (
         Path(policy_dir) if policy_dir is not None else DEFAULT_POLICY_DIR
     )

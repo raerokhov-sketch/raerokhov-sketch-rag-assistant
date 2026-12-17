@@ -11,6 +11,7 @@ from ..cache import SQLiteAnswerCache
 from ..config import CHAT_MODEL, create_openai_client
 from ..knowledge.manifest import load_manifest
 from .calendar import sanitize_season
+from .dates import project_today
 from .duplicates import (
     EMPTY_REGISTRY_WARNING,
     PublicationCandidate,
@@ -290,7 +291,7 @@ class ContentAssistant:
         regen_nonce: int = 0,
         extra_instruction: str = "",
     ) -> Reply:
-        start = start or date.today()
+        start = start or project_today()
         slots = build_schedule(location_id, start, days)
         free_slots = build_free_slots(location_id, start, days)
         facts = self._facts(location_id)
@@ -689,7 +690,7 @@ class ContentAssistant:
         products = sanitize_unknown_products(
             entities.text, facts.entity_names(), facts.categories()
         )
-        season = sanitize_season(products.text, date.today())
+        season = sanitize_season(products.text, project_today())
         sanitized = sanitize_text(season.text, location_id=location_id)
         fixed_text, hashtag_fixes = replace_unknown_hashtags(
             sanitized.text, location_id, facts.hashtag_geo()

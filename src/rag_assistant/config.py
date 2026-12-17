@@ -34,6 +34,15 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
 CHAT_TEMPERATURE = float(os.getenv("CHAT_TEMPERATURE", "0"))
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2").strip() or "gpt-image-2"
 TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "whisper-1").strip() or "whisper-1"
+# Подсказка для Whisper: словарь названий и частых фраз локаций.
+DEFAULT_TRANSCRIBE_PROMPT = (
+    "Жидкий хлеб, Лукьяново, Скрипово, Точка Красоты, свободные окошки, "
+    "раки, разливное пиво, маникюр, пост на завтра, утверждаю"
+)
+TRANSCRIBE_PROMPT = (
+    os.getenv("TRANSCRIBE_PROMPT", DEFAULT_TRANSCRIBE_PROMPT).strip()
+    or DEFAULT_TRANSCRIBE_PROMPT
+)
 # Обязательный вопрос о визуале перед подготовкой поста/черновиков в боте.
 VISUAL_GATE = os.getenv("VISUAL_GATE", "true").strip().lower() in {"1", "true", "yes"}
 PROJECT_TIMEZONE = os.getenv("PROJECT_TIMEZONE", "Europe/Moscow").strip() or "Europe/Moscow"

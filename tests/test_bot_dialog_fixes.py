@@ -23,6 +23,10 @@ from rag_assistant.bot.handlers import (
     TelegramBot,
 )
 from rag_assistant.bot.intents import parse_voice_intent
+from rag_assistant.bot.handlers import VOICE_UNRECOGNIZED_TEXT
+from rag_assistant.config import DEFAULT_TRANSCRIBE_PROMPT, TRANSCRIBE_PROMPT
+from rag_assistant.content.assistant import Reply
+from rag_assistant.content.voice import transcribe_voice
 from rag_assistant.bot.visual_state import VisualPending, VisualStateStore
 from rag_assistant.content.dates import project_today, resolve_date
 from rag_assistant.content.media_bank import MediaResolution
@@ -485,6 +489,323 @@ class DateResolveTests(unittest.TestCase):
 
     def test_post_source_project_today_matches(self) -> None:
         self.assertEqual(post_project_today(), project_today())
+
+
+FROZEN_EVENING_MSK = datetime(2026, 12, 17, 16, 9, tzinfo=timezone.utc)  # 19:09 МСК
+FROZEN_LATE_MSK = datetime(2026, 12, 17, 20, 59, tzinfo=timezone.utc)  # 23:59 МСК
+
+
+def _freeze_today(moment: datetime):
+    """Фиксирует «сегодня» бота на моменте времени (МСК считает код проекта)."""
+    return patch(
+        "rag_assistant.bot.handlers.project_today",
+        side_effect=lambda now=None: project_today(now=moment),
+    )
+
+
+def _plan_row_for(plan_id: str, date_value: str, topic: str) -> dict:
+    return {
+        "plan_id": plan_id,
+        "location_id": "TK",
+        "period_start": date_value,
+        "period_end": date_value,
+        "date": date_value,
+        "day_of_week": "Пятница",
+        "format": "Пост",
+        "topic": topic,
+        "idea": "Идея",
+        "free_slots": "",
+        "status": "draft",
+        "publication_id": "",
+        "notes": "",
+    }
+
+
+def _dated_rows() -> list[dict]:
+    return [
+        _plan_row_for("plan-past", "2026-12-12", "Прошлая тема"),
+        _plan_row_for("plan-today", "2026-12-17", "Тема на сегодня"),
+        _plan_row_for("plan-tomorrow", "2026-12-18", "Тема на завтра"),
+        _plan_row_for("plan-after", "2026-12-19", "Тема на послезавтра"),
+    ]
+
+
+def _dialog_bot(*, rows=None, assistant=None, transcriber=None, fetcher=None):
+    generator = _RecordingGenerator()
+    bot = TelegramBot(
+        assistant=assistant,
+        writer_factory=lambda: _FakeWriter(
+            rows if rows is not None else _dated_rows()
+        ),
+        post_generator_factory=lambda: generator,
+        facts_factory=lambda location_id, platform="Telegram": facts_tk(),
+        visual_gate=False,
+        media_resolver_factory=lambda: _FakeResolver(),
+        voice_fetcher_factory=(lambda: fetcher) if fetcher is not None else None,
+        voice_transcriber_factory=(
+            (lambda: transcriber) if transcriber is not None else None
+        ),
+        allowed_user_ids=(USER_ID,),
+    )
+    return bot, generator
+
+
+def _button_data(markup: dict | None) -> list[str]:
+    if not markup:
+        return []
+    return [
+        button.get("callback_data", "")
+        for row in markup.get("inline_keyboard", [])
+        for button in row
+    ]
+
+
+class DateDialogTests(unittest.TestCase):
+    """Даты в «Готовом посте» и «Черновике поста»: цепочка handle(update) → ответ."""
+
+    def test_post_mode_date_phrases_use_project_today(self) -> None:
+        cases = (
+            ("на завтра", "2026-12-18"),
+            ("послезавтра", "2026-12-19"),
+            ("на 19 декабря", "2026-12-19"),
+            ("Сделай готовый пост на завтра", "2026-12-18"),
+            ("Сделай черновик поста на завтра по точке красоты", "2026-12-18"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                bot, generator = _dialog_bot()
+                with _freeze_today(FROZEN_EVENING_MSK), _env():
+                    bot.handle(_cb("mode:post"))
+                    bot.handle(_cb("loc:TK"))
+                    messages = bot.handle(_msg(text))
+                self.assertEqual(len(generator.calls), 1)
+                self.assertEqual(generator.calls[0]["date"], expected)
+                self.assertIn(f"Дата: {expected}", messages[0].text)
+                session = bot._sessions.get(CHAT_ID)
+                self.assertEqual(session.pending_post.date, expected)
+
+    def test_draft_mode_date_phrases_use_project_today(self) -> None:
+        cases = (
+            ("на завтра", "2026-12-18"),
+            ("послезавтра", "2026-12-19"),
+            ("на 19 декабря", "2026-12-19"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                bot, generator = _dialog_bot()
+                with _freeze_today(FROZEN_EVENING_MSK), _env():
+                    bot.handle(_cb("mode:draft"))
+                    shown = bot.handle(_cb("loc:TK"))
+                    messages = bot.handle(_msg(text))
+                self.assertIn("gp:plan-tomorrow", _button_data(shown[0].reply_markup))
+                self.assertEqual(len(generator.calls), 1)
+                self.assertEqual(generator.calls[0]["date"], expected)
+                self.assertIn(f"Дата: {expected}", messages[0].text)
+                session = bot._sessions.get(CHAT_ID)
+                self.assertEqual(session.pending_post.date, expected)
+
+    def test_late_evening_msk_tomorrow_is_next_day(self) -> None:
+        self.assertEqual(project_today(now=FROZEN_LATE_MSK), date(2026, 12, 17))
+        for mode in ("post", "draft"):
+            with self.subTest(mode=mode):
+                bot, generator = _dialog_bot()
+                with _freeze_today(FROZEN_LATE_MSK), _env():
+                    bot.handle(_cb(f"mode:{mode}"))
+                    bot.handle(_cb("loc:TK"))
+                    messages = bot.handle(_msg("на завтра"))
+                self.assertEqual(generator.calls[0]["date"], "2026-12-18")
+                self.assertIn("Дата: 2026-12-18", messages[0].text)
+
+
+    def test_draft_mode_hides_past_rows_and_defaults_to_future(self) -> None:
+        bot, _generator = _dialog_bot()
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            bot.handle(_cb("mode:draft"))
+            shown = bot.handle(_cb("loc:TK"))
+
+        data = _button_data(shown[0].reply_markup)
+        self.assertNotIn("gp:plan-past", data)
+        self.assertNotIn("2026-12-12", str(shown[0].reply_markup))
+        choices = [item for item in data if item.startswith("gp:")]
+        self.assertEqual(
+            choices, ["gp:plan-today", "gp:plan-tomorrow", "gp:plan-after"]
+        )
+
+    def test_past_row_is_not_offered_in_draft_mode(self) -> None:
+        rows = [_plan_row_for("plan-past", "2026-12-12", "Прошлая тема")]
+        bot, generator = _dialog_bot(rows=rows)
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            bot.handle(_cb("mode:draft"))
+            shown = bot.handle(_cb("loc:TK"))
+
+        self.assertIn("Нет draft-планов", shown[0].text)
+        self.assertNotIn("plan-past", str(shown[0].reply_markup))
+        self.assertEqual(generator.calls, [])
+
+    def test_past_row_is_not_default_for_plan_request(self) -> None:
+        rows = [_plan_row_for("plan-past", "2026-12-12", "Прошлая тема")]
+        bot, generator = _dialog_bot(rows=rows)
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            bot.handle(_cb("mode:draft"))
+            bot.handle(_cb("loc:TK"))
+            messages = bot.handle(_msg("по плану"))
+
+        self.assertEqual(generator.calls, [])
+        self.assertIn("строки плана нет", messages[0].text)
+
+
+class _VoiceAssistant:
+    """Фейковый ассистент: запоминает, куда ушёл распознанный текст."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def quick(self, location_id, request):
+        self.calls.append(("quick", location_id, request))
+        return Reply(
+            mode="quick",
+            location_id=location_id,
+            text="Ответ ассистента",
+            status="Готов к проверке",
+        )
+
+
+class VoiceGuardTests(unittest.TestCase):
+    """Защита от галлюцинаций Whisper: диалог handle(update) → ответ."""
+
+    def _run_voice(self, text: str, *, duration=4):
+        assistant = _VoiceAssistant()
+        fetcher = _FakeFetcher(content=b"OggS")
+        transcriber_calls: list = []
+
+        def transcriber(audio, filename="voice.ogg"):
+            transcriber_calls.append((audio, filename))
+            return text
+
+        bot, _generator = _dialog_bot(
+            assistant=assistant, transcriber=transcriber, fetcher=fetcher
+        )
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:TK"))
+        update = {
+            "message": {
+                "chat": {"id": CHAT_ID},
+                "from": {"id": USER_ID},
+                "voice": {"file_id": "voice-1", "duration": duration},
+            }
+        }
+        messages = bot.handle(update)
+        return bot, messages, assistant, fetcher, transcriber_calls
+
+    def _assert_refused(self, text: str, *, duration=4):
+        bot, messages, assistant, fetcher, transcriber_calls = self._run_voice(
+            text, duration=duration
+        )
+        self.assertEqual(messages[0].text, VOICE_UNRECOGNIZED_TEXT)
+        self.assertEqual(assistant.calls, [])
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.mode, "quick")
+        self.assertEqual(session.location_id, "TK")
+        self.assertTrue(session.awaiting_text)
+        return fetcher, transcriber_calls
+
+    def test_text_shorter_than_three_words_is_refused(self) -> None:
+        self._assert_refused("Привет")
+        self._assert_refused("два слова")
+
+    def test_known_hallucination_phrases_are_refused(self) -> None:
+        for text in (
+            "Редактор субтитров А.Синецкая Корректор А.Егорова",
+            "РЕДАКТОР СУБТИТРОВ И.Иванов",
+            "Текст проверил корректор издания",
+            "Скоро будет продолжение следует тут",
+            "Субтитры сделал наш мастер",
+            "Спасибо за просмотр дорогие друзья",
+        ):
+            with self.subTest(text=text):
+                self._assert_refused(text)
+
+    def test_voice_shorter_than_one_second_is_refused_without_audio(self) -> None:
+        for duration in (0, 0.5):
+            with self.subTest(duration=duration):
+                fetcher, transcriber_calls = self._assert_refused(
+                    "что нового в салоне", duration=duration
+                )
+                self.assertEqual(fetcher.calls, [])
+                self.assertEqual(transcriber_calls, [])
+
+    def test_meaningful_phrase_is_recognised_and_routed(self) -> None:
+        bot, messages, assistant, _fetcher, _calls = self._run_voice(
+            "что нового в салоне", duration=4
+        )
+
+        self.assertEqual(
+            messages[0].text, f"{VOICE_RECOGNIZED_PREFIX}что нового в салоне"
+        )
+        self.assertEqual(assistant.calls, [("quick", "TK", "что нового в салоне")])
+
+    def test_voice_command_is_not_treated_as_hallucination(self) -> None:
+        _bot, messages, _assistant, _fetcher, _calls = self._run_voice(
+            "/start", duration=4
+        )
+
+        self.assertEqual(messages[0].text, f"{VOICE_RECOGNIZED_PREFIX}/start")
+        self.assertIn("Контент-ассистент", messages[1].text)
+
+
+class _FakeTranscriptionClient:
+    """Фейковый OpenAI-клиент: запоминает аргументы transcriptions.create."""
+
+    def __init__(self, text: str = "на завтра") -> None:
+        self.text = text
+        self.calls: list[dict] = []
+        self.audio = SimpleNamespace(
+            transcriptions=SimpleNamespace(create=self._create)
+        )
+
+    def _create(self, **kwargs):
+        self.calls.append(dict(kwargs))
+        return SimpleNamespace(text=self.text)
+
+
+PROMPT_VOCABULARY = (
+    "Жидкий хлеб",
+    "Лукьяново",
+    "Скрипово",
+    "Точка Красоты",
+    "свободные окошки",
+    "раки",
+    "разливное пиво",
+    "маникюр",
+    "пост на завтра",
+    "утверждаю",
+)
+
+
+class VoicePromptTests(unittest.TestCase):
+    """Подсказка Whisper и язык распознавания уходят в клиент."""
+
+    def test_default_prompt_contains_vocabulary(self) -> None:
+        for word in PROMPT_VOCABULARY:
+            self.assertIn(word, DEFAULT_TRANSCRIBE_PROMPT)
+
+    def test_transcribe_passes_language_and_prompt(self) -> None:
+        client = _FakeTranscriptionClient()
+
+        result = transcribe_voice(b"OggS", client=client, model="whisper-1")
+
+        self.assertEqual(result.text, "на завтра")
+        call = client.calls[0]
+        self.assertEqual(call["language"], "ru")
+        self.assertEqual(call["prompt"], TRANSCRIBE_PROMPT)
+        self.assertEqual(call["model"], "whisper-1")
+
+    def test_prompt_can_be_overridden(self) -> None:
+        client = _FakeTranscriptionClient()
+
+        transcribe_voice(b"OggS", client=client, prompt="раки и Лукьяново")
+
+        self.assertEqual(client.calls[0]["prompt"], "раки и Лукьяново")
 
 
 if __name__ == "__main__":

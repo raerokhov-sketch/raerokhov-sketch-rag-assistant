@@ -9,12 +9,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
-from ..config import TRANSCRIBE_MODEL
+from ..config import TRANSCRIBE_MODEL, TRANSCRIBE_PROMPT
 
 VOICE_FILENAME = "voice.ogg"
 VOICE_MIME = "audio/ogg"
 DEFAULT_LANGUAGE = "ru"
+DEFAULT_PROMPT = TRANSCRIBE_PROMPT
+# Известные «галлюцинации» Whisper на тишине и шуме: такой текст нельзя
+# маршрутизировать как запрос пользователя.
+HALLUCINATION_PHRASES = (
+    "редактор субтитров",
+    "корректор",
+    "продолжение следует",
+    "субтитры сделал",
+    "спасибо за просмотр",
+)
+MIN_VOICE_WORDS = 3
+MIN_VOICE_DURATION_SECONDS = 1.0
+_WORD = re.compile(r"[0-9a-zа-я]+")
 
 
 class VoiceError(RuntimeError):
@@ -37,6 +51,31 @@ def _response_text(response: object) -> str:
     return " ".join(str(value or "").split())
 
 
+def voice_duration_seconds(duration: object) -> float | None:
+    """Длительность голосового в секундах из поля Telegram ``duration``."""
+    if duration is None:
+        return None
+    try:
+        return float(duration)
+    except (TypeError, ValueError):
+        return None
+
+
+def looks_like_hallucination(text: str, *, duration: object = None) -> bool:
+    """True, если распознанный текст — галлюцинация Whisper.
+
+    Условия: голосовое короче секунды, известная служебная фраза субтитров
+    или меньше трёх слов. Такой текст нельзя маршрутизировать как запрос.
+    """
+    seconds = voice_duration_seconds(duration)
+    if seconds is not None and seconds < MIN_VOICE_DURATION_SECONDS:
+        return True
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if any(phrase in normalized for phrase in HALLUCINATION_PHRASES):
+        return True
+    return len(_WORD.findall(normalized)) < MIN_VOICE_WORDS
+
+
 def transcribe_voice(
     audio: bytes,
     *,
@@ -44,6 +83,7 @@ def transcribe_voice(
     model: str | None = None,
     client=None,
     language: str = DEFAULT_LANGUAGE,
+    prompt: str | None = None,
 ) -> TranscriptionResult:
     """Распознаёт голосовое сообщение (ogg/opus) в текст."""
     if not audio:
@@ -51,16 +91,22 @@ def transcribe_voice(
     resolved_model = " ".join(str(model or TRANSCRIBE_MODEL).split())
     if not resolved_model:
         raise VoiceError("Не задана модель распознавания (TRANSCRIBE_MODEL).")
+    resolved_prompt = " ".join(
+        str(prompt if prompt is not None else TRANSCRIBE_PROMPT).split()
+    )
     if client is None:
         from ..config import create_openai_client
 
         client = create_openai_client()
+    request: dict[str, object] = {
+        "model": resolved_model,
+        "file": (filename, audio, VOICE_MIME),
+        "language": language or DEFAULT_LANGUAGE,
+    }
+    if resolved_prompt:
+        request["prompt"] = resolved_prompt
     try:
-        response = client.audio.transcriptions.create(
-            model=resolved_model,
-            file=(filename, audio, VOICE_MIME),
-            language=language,
-        )
+        response = client.audio.transcriptions.create(**request)
     except Exception as exc:  # noqa: BLE001
         raise VoiceError(f"Распознавание речи недоступно: {exc}") from exc
     text = _response_text(response)

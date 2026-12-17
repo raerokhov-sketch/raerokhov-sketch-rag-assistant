@@ -6,6 +6,7 @@ from pathlib import Path
 from ..config import DRIVE_CACHE_DIR
 from ..sheets.schema import PLAN_COLUMNS, PUBLICATION_COLUMNS
 from ..sheets.writer import SheetsWriter, WriteOutcome
+from .dates import project_today
 from .drafts import (
     ContentPlanDraft,
     PLAN_STATUS_APPROVED,
@@ -138,7 +139,7 @@ def approve_post(
     ``today`` — только для проверки даты поста; ``created_at`` — только для
     значения колонки created_at. В Excel пишет SheetsWriter, не openpyxl.
     """
-    validation_today = today or date.today()
+    validation_today = today or project_today()
     record_created_at = created_at or utc_now()
 
     resolved_plan_row = plan_row

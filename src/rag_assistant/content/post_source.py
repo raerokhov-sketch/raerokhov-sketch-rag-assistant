@@ -27,22 +27,37 @@ POST_SOURCE_UNSUPPORTED = "unsupported"
 ROW_STATUS_DRAFT = "draft"
 ROW_STATUS_APPROVED = "approved"
 FREE_SLOTS_TOPIC = "Свободные окна"
-PAST_DATE_GRACE_DAYS = 0
-
-MONTHS_GENITIVE = {
-    1: "января",
-    2: "февраля",
-    3: "марта",
-    4: "апреля",
-    5: "мая",
-    6: "июня",
-    7: "июля",
-    8: "августа",
-    9: "сентября",
-    10: "октября",
-    11: "ноября",
-    12: "декабря",
-}
+# Слова-названия режимов и локаций: не тема поста, а служебный контекст.
+MODE_WORDS = frozenset(
+    {
+        "готовый",
+        "готовая",
+        "готовое",
+        "готовые",
+        "готового",
+        "готовым",
+        "черновик",
+        "черновика",
+        "черновику",
+        "черновике",
+        "черновиком",
+        "черновики",
+        "драфт",
+        "набросок",
+        "вариант",
+        "варианты",
+    }
+)
+# Основы названий локаций («Точка Красоты», «Жидкий хлеб», деревни).
+LOCATION_WORD_STEMS = (
+    "точк",
+    "красот",
+    "салон",
+    "жидк",
+    "хлеб",
+    "лукьянов",
+    "скрипов",
+)
 NEXT_PHRASES = {
     "следующий пост",
     "следующий",
@@ -59,6 +74,7 @@ SERVICE_WORDS = frozenset(
         "в",
         "с",
         "к",
+        "для",
         "мне",
         "нужен",
         "нужна",
@@ -119,15 +135,8 @@ SERVICE_WORDS = frozenset(
 )
 _TODAY_STEM = "сегодня"
 _TOMORROW_STEM = "завтра"
+_AFTER_TOMORROW_STEM = "послезавтра"
 PUB_ID_PATTERN = re.compile(r"^\s*pub[-_]", re.IGNORECASE)
-_NAME_DATE_PATTERNS = (
-    re.compile(r"^на\s+(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?$"),
-    re.compile(r"^(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?$"),
-)
-_NUMERIC_DATE_PATTERNS = (
-    re.compile(r"^на\s+(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?$"),
-    re.compile(r"^(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?$"),
-)
 
 
 @dataclass(frozen=True)
@@ -163,13 +172,18 @@ def _plan_date_from_service_words(normalized: str, *, today: date):
     offset: int | None = None
     content: list[str] = []
     for token in tokens:
+        if token.startswith(_AFTER_TOMORROW_STEM):
+            offset = 2
+            continue
         if token.startswith(_TODAY_STEM):
             offset = 0
             continue
         if token.startswith(_TOMORROW_STEM):
             offset = 1
             continue
-        if token in SERVICE_WORDS:
+        if token in SERVICE_WORDS or token in MODE_WORDS:
+            continue
+        if token.startswith(LOCATION_WORD_STEMS):
             continue
         content.append(token)
     if offset is not None and not content:
@@ -218,6 +232,34 @@ def rows_for_date(rows, location_id: str, target: date):
     ]
 
 
+def _row_date(row: dict) -> date | None:
+    """Дата строки листа 12 (ISO) или ``None``, если поле некорректно."""
+    try:
+        return date.fromisoformat(str(row.get("date", "")).strip())
+    except ValueError:
+        return None
+
+
+def draft_rows(rows, location_id: str, today: date) -> list[dict]:
+    """Draft-строки листа 12 локации с датой не в прошлом.
+
+    Для режима «Черновик поста»: строки в прошлом скрыты и не могут стать
+    выбором по умолчанию; порядок — по дате, затем по ``plan_id``.
+    """
+    candidates = []
+    for row in rows:
+        if not _row_location_matches(row, location_id):
+            continue
+        if str(row.get("status", "")).strip().lower() != ROW_STATUS_DRAFT:
+            continue
+        row_date = _row_date(row)
+        if row_date is None or row_date < today:
+            continue
+        candidates.append((row_date, str(row.get("plan_id", "")), dict(row)))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in candidates]
+
+
 def next_row(rows, location_id: str, today: date):
     """Ближайшая будущая draft-строка локации; approved пропускается."""
     candidates = []
@@ -227,11 +269,8 @@ def next_row(rows, location_id: str, today: date):
         status = str(row.get("status", "")).strip().lower()
         if status not in {"", ROW_STATUS_DRAFT}:
             continue
-        try:
-            row_date = date.fromisoformat(str(row.get("date", "")).strip())
-        except ValueError:
-            continue
-        if row_date < today:
+        row_date = _row_date(row)
+        if row_date is None or row_date < today:
             continue
         candidates.append((row_date, str(row.get("plan_id", "")), dict(row)))
     if not candidates:

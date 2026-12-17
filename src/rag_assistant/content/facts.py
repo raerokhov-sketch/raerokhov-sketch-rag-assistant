@@ -15,6 +15,7 @@ from ..knowledge.locations import (
 from ..knowledge.normalize import format_display_date, parse_valid_until
 from ..knowledge.search import KnowledgeHit, find_by_metadata, search_knowledge
 from .calendar import season_context
+from .dates import project_today
 from .policies import (
     DEFAULT_POLICY_DIR,
     content_generic_words_for_location,
@@ -391,7 +392,7 @@ def _promotion_coverage(location_id: str, collection) -> Coverage:
         collection=collection,
         top_k=MAX_ROWS_PER_SHEET,
     )
-    today_iso = date.today().isoformat()
+    today_iso = project_today().isoformat()
     for hit in hits:
         metadata = hit.metadata
         if metadata.get("promo_available") is not True:
@@ -531,7 +532,7 @@ def collect_facts(
         topics=_topic_rows(topic_hits),
         cta=tuple(str(hit.metadata.get("entity_name", "")) for hit in cta_hits),
         hashtags=tuple(hashtags),
-        season_note=season_context(today or date.today()),
+        season_note=season_context(today or project_today()),
         warnings=tuple(warnings),
         policy_dir=resolved_policy_dir,
     )

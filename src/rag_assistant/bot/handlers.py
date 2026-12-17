@@ -60,9 +60,11 @@ from ..content.post_generator import (
 from ..content.post_prompt import supply_note_required
 from ..content.post_source import (
     POST_SOURCE_IDEA,
+    POST_SOURCE_PLAN,
     POST_SOURCE_UNSUPPORTED,
     build_idea_row,
     detect_post_request,
+    draft_rows,
     next_row,
     parse_target_date,
     project_today,
@@ -70,13 +72,18 @@ from ..content.post_source import (
 )
 from ..content.post_style import load_post_style
 from ..content.safety import FREE_SLOTS_FORMAT
-from ..content.voice import VoiceError, transcribe_voice
+from ..content.voice import (
+    MIN_VOICE_DURATION_SECONDS,
+    VoiceError,
+    looks_like_hallucination,
+    transcribe_voice,
+    voice_duration_seconds,
+)
 from ..content.quality_gate import validate_post_draft
 from ..content.sheet_writer import approve_post
 from ..content.quality_models import QualityGateError
 from ..content.quality_reports import save_validation_report
 from ..sheets.errors import PlanDateConflictError, SheetsError
-from ..content.dates import resolve_date
 from . import actions as visual_actions_registry
 from . import keyboards
 from .client import split_message
@@ -259,6 +266,9 @@ VOICE_RECOGNIZED_PREFIX = "🎤 Распознано: "
 VOICE_DOWNLOAD_ERROR_TEXT = "Не удалось загрузить голосовое сообщение: {error}"
 VOICE_TRANSCRIBE_ERROR_TEXT = "Не удалось распознать голосовое сообщение: {error}"
 VOICE_EMPTY_TEXT = "Не удалось распознать речь. Попробуйте записать ещё раз."
+VOICE_UNRECOGNIZED_TEXT = (
+    "Не удалось разобрать голосовое, повторите или напишите текстом."
+)
 
 
 def _parse_visual_answer(text: str) -> str | None:
@@ -607,9 +617,14 @@ class TelegramBot:
 
         text = str(message.get("text") or "").strip()
         session = self._sessions.get(int(chat_id))
-        voice = message.get("voice") or message.get("audio")
-        if not text and isinstance(voice, dict) and voice.get("file_id"):
-            return self._handle_voice_message(int(chat_id), session, voice)
+        voice = message.get("voice")
+        audio = message.get("audio")
+        is_voice = isinstance(voice, dict) and bool(voice.get("file_id"))
+        media = voice if is_voice else audio
+        if not text and isinstance(media, dict) and media.get("file_id"):
+            return self._handle_voice_message(
+                int(chat_id), session, media, is_voice=is_voice
+            )
         photo_payload = _photo_payload(message)
         if not text and photo_payload is not None:
             return self._handle_photo_message(
@@ -781,10 +796,22 @@ class TelegramBot:
         return " ".join(str(getattr(result, "text", result) or "").split())
 
     def _handle_voice_message(
-        self, chat_id: int, session, voice: dict
+        self, chat_id: int, session, voice: dict, *, is_voice: bool = True
     ) -> list[OutgoingMessage]:
         """Голосовое → «🎤 Распознано: …» → та же маршрутизация, что для текста."""
         file_id = str(voice.get("file_id") or "")
+        # Голосовое короче секунды — тишина: аудио не разбираем и не маршрутизируем.
+        duration = voice_duration_seconds(voice.get("duration"))
+        if (
+            is_voice
+            and duration is not None
+            and duration < MIN_VOICE_DURATION_SECONDS
+        ):
+            return [
+                OutgoingMessage(
+                    chat_id, VOICE_UNRECOGNIZED_TEXT, keyboards.after_reply_menu()
+                )
+            ]
         try:
             filename, audio = self._download_voice(file_id)
         except Exception as exc:
@@ -809,6 +836,19 @@ class TelegramBot:
             return [
                 OutgoingMessage(
                     chat_id, VOICE_EMPTY_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        # Защита от галлюцинаций Whisper (тишина, шум, титры): короткий текст
+        # и служебные фразы не маршрутизируем; режим, локация и состояние
+        # сессии не меняются. Служебные команды («/start», «/cancel») — команды.
+        if (
+            is_voice
+            and not text.startswith("/")
+            and looks_like_hallucination(text, duration=duration)
+        ):
+            return [
+                OutgoingMessage(
+                    chat_id, VOICE_UNRECOGNIZED_TEXT, keyboards.after_reply_menu()
                 )
             ]
         recognised = OutgoingMessage(
@@ -1075,12 +1115,7 @@ class TelegramBot:
         try:
             writer = self._writer_factory() if self._writer_factory else None
             rows = (
-                [
-                    row
-                    for row in writer.read_plans()
-                    if str(row.get("status", "")).strip().lower() == "draft"
-                    and row.get("location_id") == location_id
-                ]
+                draft_rows(writer.read_plans(), location_id, self._today())
                 if writer is not None
                 else []
             )
@@ -1096,7 +1131,10 @@ class TelegramBot:
                     keyboards.after_reply_menu(),
                 )
             ]
-        session.awaiting_text = False
+        # Строки в прошлом скрыты (draft_rows), порядок — по дате: первая
+        # кнопка всегда ближайшая будущая строка. Текст тоже принимаем:
+        # дата («на завтра») выбирает строку плана на эту дату.
+        session.awaiting_text = True
         session.pending_post = None
         session.pending_post_plan = None
         session.pending_post_report = None
@@ -2535,6 +2573,12 @@ class TelegramBot:
             call = lambda: self.assistant.quick(location_id, text)
         elif mode == "draft":
             draft_session = self._sessions.get(chat_id)
+            # Дата («на завтра», «на 19 декабря») в «Черновике поста» выбирает
+            # строку контент-плана на эту дату — как в «Готовом посте».
+            if detect_post_request(text, today=self._today()).kind == POST_SOURCE_PLAN:
+                return self._handle_post_request(
+                    chat_id, draft_session, location_id, text
+                )
             if self._visual_gate and not draft_session.visual_mode:
                 return self._ask_visual_question(
                     chat_id,
