@@ -11,7 +11,12 @@ from ..knowledge.locations import parse_locations
 from .claims import collect_fact_references, extract_claims
 from .drafts import PostDraft
 from .entities import contains_name
-from .safety import AVAILABILITY_CONFIRMATION_PHRASE, AVAILABILITY_PHRASE
+from .safety import (
+    AVAILABILITY_CONFIRMATION_PHRASE,
+    AVAILABILITY_PHRASE,
+    FREE_SLOTS_FORMAT,
+    FREE_SLOTS_SAFE_PHRASE,
+)
 from .facts import Facts, collect_facts
 from .policies import (
     DEFAULT_POLICY_DIR,
@@ -29,7 +34,7 @@ from .quality_models import (
     ValidationIssue,
     ValidationReport,
 )
-from .validators import validate_entities
+from .validators import validate_entities, validate_free_slots
 
 _HASHTAG = re.compile(r"#[^\s#]+")
 _EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
@@ -957,6 +962,86 @@ def compose_notes(
     return notes
 
 
+def _normalize_slot_times(value: object) -> str:
+    """Нормализует время и тире для сверки окон с подтверждёнными."""
+    text = _normalize(value)
+    for dash in ("–", "—", "−"):
+        text = text.replace(dash, "-")
+    return text.replace(" ", "")
+
+
+def confirm_free_slots_claims(
+    claims: list[ClaimCheck],
+    plan_row: dict | None,
+) -> list[ClaimCheck]:
+    """Для «Свободных окошек» время подтверждается блоком ``free_slots`` плана.
+
+    Часы работы салона (профиль) не содержат вечерних и утренних окон, поэтому
+    диапазоны из подтверждённого отчёта по занятости считаются фактом только
+    при точном совпадении с ``free_slots`` / ``idea`` строки-основания.
+    """
+    if not plan_row:
+        return claims
+    confirmed = _normalize_slot_times(
+        f"{plan_row.get('free_slots', '')} {plan_row.get('idea', '')}"
+    )
+    result: list[ClaimCheck] = []
+    for claim in claims:
+        if claim.claim_type == "hours":
+            key = _normalize_slot_times(claim.value)
+            if key and key in confirmed:
+                claim = replace(
+                    claim,
+                    confirmed=True,
+                    evidence=f"free_slots:{plan_row.get('location_id', '')}:{claim.value}",
+                    fact_source="free_slots",
+                )
+        result.append(claim)
+    return result
+
+
+def check_free_slots(
+    draft: PostDraft,
+    plan_row: dict | None,
+    policy: ContentPolicy,
+) -> list[ValidationIssue]:
+    """Формат «Свободные окошки»: validate_free_slots и безопасная формулировка."""
+    if (draft.format or "").strip() != FREE_SLOTS_FORMAT:
+        return []
+    issues: list[ValidationIssue] = []
+    confirmed_text = ""
+    if plan_row:
+        confirmed_text = (
+            f"{plan_row.get('free_slots', '')}\n{plan_row.get('idea', '')}"
+        )
+    for item in validate_free_slots(draft.text or "", confirmed_text):
+        issues.append(
+            ValidationIssue(
+                layer="policy",
+                severity="error" if item.critical else "warning",
+                code=item.code,
+                message=item.message,
+                evidence=item.fragment or None,
+            )
+        )
+    combined = _normalize(f"{draft.text or ''}\n{draft.cta or ''}")
+    if _normalize(FREE_SLOTS_SAFE_PHRASE) not in combined:
+        issues.append(
+            _issue(
+                policy.fact_severities,
+                "policy",
+                "free_slots_safe_phrase_missing",
+                (
+                    f"Для формата «{FREE_SLOTS_FORMAT}» нужна безопасная "
+                    f"формулировка «{FREE_SLOTS_SAFE_PHRASE}»"
+                ),
+                evidence=FREE_SLOTS_SAFE_PHRASE,
+                default="warning",
+            )
+        )
+    return issues
+
+
 def validate_post_draft(
     draft: PostDraft,
     *,
@@ -998,6 +1083,8 @@ def validate_post_draft(
         policy,
         post_date=_parse_date(draft.date) or validation_today,
     )
+    if (draft.format or "").strip() == FREE_SLOTS_FORMAT:
+        claims = confirm_free_slots_claims(claims, plan_row)
     fact_issues = check_facts(claims, facts, policy)
     if no_claims_as_warning:
         fact_issues = [
@@ -1011,6 +1098,7 @@ def validate_post_draft(
     issues.extend(check_location(draft, plan_row, facts, policy))
     issues.extend(check_policy_text(draft, policy))
     issues.extend(check_supply(draft, policy, require_supply_note))
+    issues.extend(check_free_slots(draft, plan_row, policy))
     issues.extend(
         check_duplicate_recent(draft, recent_publications, policy)
     )

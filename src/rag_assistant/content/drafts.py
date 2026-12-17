@@ -153,6 +153,8 @@ class PostDraft:
     notes: str = ""
     source_mode: str = POST_SOURCE_MODE_PLAN
     status: str = POST_STATUS_DRAFT
+    visual_source: str = ""
+    visual_paths: tuple[str, ...] = ()
 
     @property
     def content_hash(self) -> str:
@@ -194,6 +196,8 @@ class PostDraft:
             "source_mode": self.source_mode,
             "content_hash": self.content_hash,
             "notes": self.notes,
+            "visual_source": self.visual_source,
+            "visual_paths": list(self.visual_paths),
         }
 
     @classmethod
@@ -213,6 +217,10 @@ class PostDraft:
             notes=str(data.get("notes", "")),
             source_mode=str(data.get("source_mode", "")) or POST_SOURCE_MODE_PLAN,
             status=str(data.get("status", "")) or POST_STATUS_DRAFT,
+            visual_source=str(data.get("visual_source", "") or ""),
+            visual_paths=tuple(
+                str(item) for item in (data.get("visual_paths") or ())
+            ),
         )
 
 

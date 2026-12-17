@@ -6,11 +6,15 @@
 """
 
 from collections.abc import Mapping
+import json
+from pathlib import Path
 
 import requests
 
 API_BASE = "https://api.telegram.org"
 MAX_MESSAGE_LENGTH = 4096
+MAX_CAPTION_LENGTH = 1024
+MAX_VOICE_BYTES = 20 * 1024 * 1024
 
 
 class TelegramError(RuntimeError):
@@ -74,6 +78,126 @@ class TelegramClient:
             post=True,
         )
 
+    def send_photo(
+        self,
+        chat_id: int,
+        photo_path: str | Path,
+        *,
+        caption: str | None = None,
+        reply_markup: Mapping | None = None,
+    ) -> dict:
+        """Отправляет одно изображение файлом (multipart)."""
+        path = Path(photo_path)
+        if not path.is_file():
+            raise TelegramError(f"Файл изображения не найден: {path}")
+        data: dict[str, object] = {"chat_id": chat_id}
+        if caption:
+            data["caption"] = str(caption)[:MAX_CAPTION_LENGTH]
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(dict(reply_markup), ensure_ascii=False)
+        url = f"{API_BASE}/bot{self._token}/sendPhoto"
+        try:
+            with path.open("rb") as stream:
+                response = self._session.post(
+                    url,
+                    data=data,
+                    files={"photo": (path.name, stream, "image/png")},
+                    timeout=self._timeout,
+                )
+        except requests.RequestException as exc:
+            raise TelegramError(f"Не удалось связаться с Telegram: {exc}") from exc
+        return self._check_response(response)
+
+    def send_media_group(self, chat_id: int, photo_paths: list[str | Path]) -> dict:
+        """Отправляет группу изображений (альбом) файлами."""
+        paths = [Path(item) for item in photo_paths]
+        if not paths:
+            raise ValueError("Нет файлов для отправки.")
+        for path in paths:
+            if not path.is_file():
+                raise TelegramError(f"Файл изображения не найден: {path}")
+        media: list[dict[str, str]] = []
+        url = f"{API_BASE}/bot{self._token}/sendMediaGroup"
+        streams = []
+        try:
+            files: dict[str, tuple[str, object, str]] = {}
+            for index, path in enumerate(paths):
+                stream = path.open("rb")
+                streams.append(stream)
+                key = f"photo{index}"
+                files[key] = (path.name, stream, "image/png")
+                media.append({"type": "photo", "media": f"attach://{key}"})
+            data = {
+                "chat_id": str(chat_id),
+                "media": json.dumps(media, ensure_ascii=False),
+            }
+            try:
+                response = self._session.post(
+                    url, data=data, files=files, timeout=self._timeout
+                )
+            except requests.RequestException as exc:
+                raise TelegramError(f"Не удалось связаться с Telegram: {exc}") from exc
+        finally:
+            for stream in streams:
+                stream.close()
+        return self._check_response(response)
+
+    def get_file(self, file_id: str) -> dict:
+        """Возвращает метаданные файла Telegram (``file_path`` и размер)."""
+        payload = self._call("getFile", {"file_id": file_id})
+        result = payload.get("result") or {}
+        if not isinstance(result, dict) or not result.get("file_path"):
+            raise TelegramError("Telegram не вернул путь к файлу.")
+        return result
+
+    def download_file(
+        self,
+        file_path: str,
+        *,
+        max_bytes: int = MAX_VOICE_BYTES,
+    ) -> bytes:
+        """Скачивает файл Telegram (голосовое ogg/opus), лимит 20 МБ."""
+        if not str(file_path).strip():
+            raise ValueError("Путь к файлу Telegram не должен быть пустым.")
+        url = f"{API_BASE}/file/bot{self._token}/{file_path}"
+        try:
+            response = self._session.get(url, timeout=self._timeout)
+        except requests.RequestException as exc:
+            raise TelegramError(f"Не удалось скачать файл Telegram: {exc}") from exc
+        if response.status_code >= 400:
+            raise TelegramError(
+                f"Telegram вернул ошибку {response.status_code} при скачивании файла."
+            )
+        content = response.content
+        if len(content) > max_bytes:
+            raise TelegramError("Файл больше 20 МБ: Telegram не отдаёт такие файлы.")
+        if not content:
+            raise TelegramError("Telegram вернул пустой файл.")
+        return content
+
+    def fetch_voice(
+        self,
+        file_id: str,
+        *,
+        max_bytes: int = MAX_VOICE_BYTES,
+    ) -> tuple[str, bytes]:
+        """getFile + скачивание: возвращает ``(file_path, content)``."""
+        metadata = self.get_file(file_id)
+        declared_size = int(metadata.get("file_size") or 0)
+        if declared_size > max_bytes:
+            raise TelegramError("Файл больше 20 МБ: загрузка недоступна.")
+        file_path = str(metadata["file_path"])
+        return file_path, self.download_file(file_path, max_bytes=max_bytes)
+
+    def fetch_file(
+        self,
+        file_id: str,
+        *,
+        max_bytes: int = MAX_VOICE_BYTES,
+    ) -> tuple[str, bytes]:
+        """getFile + скачивание любого файла (фото, документ): ``(file_path, content)``."""
+        return self.fetch_voice(file_id, max_bytes=max_bytes)
+
     def _call(
         self,
         method: str,
@@ -90,6 +214,9 @@ class TelegramClient:
         except requests.RequestException as exc:
             raise TelegramError(f"Не удалось связаться с Telegram: {exc}") from exc
 
+        return self._check_response(response)
+
+    def _check_response(self, response) -> dict:
         if response.status_code >= 400:
             raise TelegramError(
                 f"Telegram вернул ошибку {response.status_code}: {response.text[:300]}"

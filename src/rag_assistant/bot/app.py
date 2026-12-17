@@ -4,14 +4,39 @@
 """
 
 import time
+from pathlib import Path
 
 from ..config import (
     TELEGRAM_ALLOWED_USER_IDS,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_POLL_TIMEOUT,
+    VISUAL_GATE,
 )
 from .client import TelegramClient, TelegramError
-from .handlers import TelegramBot, _default_plan_edit_llm, _default_writer
+from .handlers import (
+    TelegramBot,
+    _default_media_resolver,
+    _default_plan_edit_llm,
+    _default_writer,
+)
+
+
+def _send_photos(client: TelegramClient, message) -> None:
+    """Отправляет приложенные к ответу изображения (одно или альбомом)."""
+    photos = [
+        str(item)
+        for item in (getattr(message, "photo_paths", ()) or ())
+        if Path(str(item)).is_file()
+    ]
+    if not photos:
+        return
+    try:
+        if len(photos) == 1:
+            client.send_photo(message.chat_id, photos[0])
+        else:
+            client.send_media_group(message.chat_id, photos)
+    except TelegramError as exc:
+        print(f"Не удалось отправить изображение: {exc}")
 
 
 def run_bot(
@@ -32,6 +57,9 @@ def run_bot(
             allowed_user_ids=TELEGRAM_ALLOWED_USER_IDS,
             writer_factory=_default_writer,
             plan_edit_llm_factory=_default_plan_edit_llm,
+            visual_gate=VISUAL_GATE,
+            media_resolver_factory=_default_media_resolver,
+            voice_fetcher_factory=lambda: client,
         )
 
     timeout = poll_timeout or TELEGRAM_POLL_TIMEOUT
@@ -63,5 +91,7 @@ def run_bot(
                         )
                     except TelegramError as exc:
                         print(f"Не удалось отправить сообщение: {exc}")
+                        continue
+                    _send_photos(client, message)
     except KeyboardInterrupt:
         print("\nБот остановлен.")

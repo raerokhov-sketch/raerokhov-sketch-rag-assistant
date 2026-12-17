@@ -152,6 +152,80 @@ def run_generate_post(
     return draft
 
 
+def run_generate_free_slots_post(
+    date_value: str | None = None,
+    schedule_path: str | None = None,
+    platform: str = "Telegram",
+):
+    """Собирает «Свободные окошки» из отчёта по занятости; Sheets не пишет."""
+    from datetime import date as date_cls
+
+    from .content.facts import collect_facts
+    from .content.free_slots import (
+        OccupancyReportError,
+        build_free_slots_draft,
+        build_free_slots_plan_row,
+        load_schedule_for_day,
+    )
+    from .content.post_source import project_today
+    from .content.quality_gate import validate_post_draft
+    from .content.quality_reports import save_validation_report
+    from .knowledge.locations import LOCATION_TK
+
+    if date_value:
+        try:
+            target = date_cls.fromisoformat(str(date_value).strip())
+        except ValueError:
+            print(f"Некорректная дата: {date_value!r}. Ожидается ГГГГ-ММ-ДД.")
+            return None
+    else:
+        target = project_today()
+    try:
+        today_report, tomorrow_report = load_schedule_for_day(target, schedule_path)
+    except FileNotFoundError as exc:
+        print(f"{exc}\nПубликация не создаётся.")
+        return None
+    except OccupancyReportError as exc:
+        print(f"Не удалось прочитать отчёт по занятости: {exc}")
+        return None
+
+    facts = collect_facts(LOCATION_TK, platform=platform)
+    draft = build_free_slots_draft(
+        LOCATION_TK,
+        today=target,
+        today_report=today_report,
+        tomorrow_report=tomorrow_report,
+        facts=facts,
+        platform=platform,
+    )
+    if draft is None:
+        print("Свободных окон нет ни сегодня, ни завтра утром — публикация не создаётся.")
+        return None
+    plan_row = build_free_slots_plan_row(
+        LOCATION_TK,
+        today=target,
+        today_report=today_report,
+        tomorrow_report=tomorrow_report,
+    )
+    report = validate_post_draft(
+        draft,
+        plan_row=plan_row,
+        facts=facts,
+        today=project_today(),
+    )
+    report_path = save_validation_report(report, draft.publication_id)
+    print(f"Черновик: {_draft_path(draft.publication_id)}")
+    print(f"publication_id: {draft.publication_id}")
+    print(f"Заголовок: {draft.title}")
+    print(draft.text)
+    print(f"CTA: {draft.cta}")
+    print(f"Хештеги: {draft.hashtags}")
+    print(f"decision: {report.decision}, score: {report.score:.1f}")
+    _print_issues(report)
+    print(f"Отчёт: {report_path}")
+    return draft
+
+
 def run_validate_post(publication_id: str):
     """Проверяет сохранённый черновик через Content Quality Gate."""
     from .content.drafts import load_post_draft

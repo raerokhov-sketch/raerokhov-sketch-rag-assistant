@@ -246,6 +246,45 @@ def _run_registry_check(query: str) -> None:
 
 
 
+def _run_media_inspect() -> None:
+    """Показывает реестр медиа из Excel: записи, ссылки и предупреждения."""
+    from .content.media_bank import (
+        DEFAULT_MEDIA_REGISTRY,
+        format_media_inspection,
+        load_media_index,
+    )
+
+    try:
+        index = load_media_index(DEFAULT_MEDIA_REGISTRY)
+    except FileNotFoundError as exc:
+        print(f"{exc}\nСначала выполните knowledge-sync или knowledge-inspect.")
+        return
+    print(format_media_inspection(index))
+
+
+def _run_media_sync() -> None:
+    """Раскрывает папки Диска из реестра медиа и скачивает изображения в кеш."""
+    from .content.media_bank import (
+        DEFAULT_MEDIA_REGISTRY,
+        MEDIA_CACHE_DIR,
+        MediaResolver,
+        format_media_sync,
+        load_media_index,
+    )
+    from .drive.public_provider import PublicDriveProvider
+
+    try:
+        index = load_media_index(DEFAULT_MEDIA_REGISTRY)
+    except FileNotFoundError as exc:
+        print(f"{exc}\nСначала выполните knowledge-sync или knowledge-inspect.")
+        return
+    resolver = MediaResolver(
+        index, provider=PublicDriveProvider(), cache_dir=MEDIA_CACHE_DIR
+    )
+    report = resolver.sync()
+    print(format_media_sync(report))
+
+
 def _run_chat() -> None:
     """Консольный контент-ассистент с шестью режимами."""
     from .content.chat import run_chat
@@ -311,6 +350,8 @@ def main() -> None:
             "knowledge-stats",
             "registry-import",
             "registry-check",
+            "media-inspect",
+            "media-sync",
             "chat",
             "bot",
             "generate-post",
@@ -337,14 +378,34 @@ def main() -> None:
         default="Telegram",
         help="платформа для generate-post",
     )
+    parser.add_argument(
+        "--free-slots",
+        action="store_true",
+        help="generate-post: собрать «Свободные окошки» из отчёта по занятости",
+    )
+    parser.add_argument(
+        "--date",
+        default="",
+        help="дата публикации для generate-post --free-slots (ГГГГ-ММ-ДД)",
+    )
+    parser.add_argument(
+        "--schedule",
+        default="",
+        help="путь к JSON отчёта по занятости (по умолчанию data/free_slots/schedule.json)",
+    )
     args = parser.parse_args()
     if args.mode == "registry-check":
         _run_registry_check(args.query)
         return
     if args.mode == "generate-post":
-        from .cli import run_generate_post
+        from .cli import run_generate_free_slots_post, run_generate_post
 
-        run_generate_post(args.plan_id or None, args.platform)
+        if args.free_slots:
+            run_generate_free_slots_post(
+                args.date or None, args.schedule or None, args.platform
+            )
+        else:
+            run_generate_post(args.plan_id or None, args.platform)
         return
     if args.mode in {"validate-post", "approve-post"}:
         if not args.publication_id:
@@ -367,6 +428,8 @@ def main() -> None:
         "knowledge-sync": _run_knowledge_sync,
         "knowledge-stats": _run_knowledge_stats,
         "registry-import": _run_registry_import,
+        "media-inspect": _run_media_inspect,
+        "media-sync": _run_media_sync,
         "chat": _run_chat,
         "bot": _run_bot,
         "all": _run_all,

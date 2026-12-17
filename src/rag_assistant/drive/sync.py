@@ -39,6 +39,43 @@ class SyncResult:
         }
 
 
+def write_bytes_atomic(target: Path, content: bytes) -> None:
+    """Атомарно записывает файл через временный ``.tmp`` рядом с целевым."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(f"{target.suffix}.tmp")
+    temporary.write_bytes(content)
+    os.replace(temporary, target)
+
+
+def store_downloaded(
+    target: Path,
+    downloaded: DownloadedFile,
+    label: str,
+) -> SyncResult:
+    """Сохраняет скачанный файл в кеш, если его содержимое изменилось.
+
+    Общий хелпер для ``DriveSync`` и медиабанка: сравнение идёт по SHA-256
+    содержимого, поэтому повторное скачивание не перезаписывает файл.
+    """
+    target = Path(target)
+    current = file_sha256(target) if target.exists() else None
+    if current == downloaded.sha256:
+        return SyncResult(
+            status=STATUS_UNCHANGED,
+            path=target,
+            sha256=current,
+            message=f"{label}: изменений нет",
+        )
+    write_bytes_atomic(target, downloaded.content)
+    return SyncResult(
+        status=STATUS_DOWNLOADED,
+        path=target,
+        sha256=downloaded.sha256,
+        message=f"{label}: скачан {target.name}",
+    )
+
+
 def file_sha256(path: Path) -> str:
     """Считает SHA-256 содержимого файла."""
     digest = hashlib.sha256()
@@ -123,21 +160,7 @@ class DriveSync:
         downloaded: DownloadedFile,
         label: str,
     ) -> SyncResult:
-        current = file_sha256(target) if target.exists() else None
-        if current == downloaded.sha256:
-            return SyncResult(
-                status=STATUS_UNCHANGED,
-                path=target,
-                sha256=current,
-                message=f"{label}: изменений нет",
-            )
-        self._write_bytes(target, downloaded.content)
-        return SyncResult(
-            status=STATUS_DOWNLOADED,
-            path=target,
-            sha256=downloaded.sha256,
-            message=f"{label}: скачан {target.name}",
-        )
+        return store_downloaded(target, downloaded, label)
 
     def _use_cached(self, target: Path, error: Exception) -> SyncResult:
         if target.exists():
@@ -155,10 +178,7 @@ class DriveSync:
         ) from error
 
     def _write_bytes(self, target: Path, content: bytes) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(f"{target.suffix}.tmp")
-        temporary.write_bytes(content)
-        os.replace(temporary, target)
+        write_bytes_atomic(target, content)
 
     def _write_text(self, target: Path, text: str) -> None:
         self._write_bytes(target, text.encode("utf-8"))

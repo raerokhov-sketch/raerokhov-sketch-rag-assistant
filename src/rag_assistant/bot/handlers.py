@@ -5,14 +5,37 @@
 
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
+from pathlib import Path
 import re
 
-from ..knowledge.locations import LOCATION_NAMES
+from ..knowledge.locations import LOCATION_NAMES, LOCATION_TK
 from ..content.facts import assess_request_coverage, collect_facts
 from ..content.drafts import (
     POST_DRAFTS_DIR,
     POST_SOURCE_MODE_IDEA,
     POST_SOURCE_MODE_PLAN,
+    save_post_draft,
+)
+from ..content.free_slots import (
+    OccupancyReportError,
+    build_free_slots_draft,
+    build_free_slots_plan_row,
+    load_schedule_for_day,
+)
+from ..content.media_bank import (
+    MEDIA_CACHE_DIR,
+    MediaResolution,
+    MediaResolver,
+    load_media_index,
+)
+from ..content.visuals import (
+    SOURCE_BRIEF,
+    SOURCE_DRIVE,
+    SOURCE_GENERATED,
+    SOURCE_NONE,
+    SOURCE_USER,
+    find_media_template,
+    generate_image,
 )
 from ..content.policies import (
     foreign_niche_markers,
@@ -41,18 +64,30 @@ from ..content.post_source import (
     build_idea_row,
     detect_post_request,
     next_row,
+    parse_target_date,
     project_today,
     rows_for_date,
 )
 from ..content.post_style import load_post_style
+from ..content.safety import FREE_SLOTS_FORMAT
+from ..content.voice import VoiceError, transcribe_voice
 from ..content.quality_gate import validate_post_draft
 from ..content.sheet_writer import approve_post
 from ..content.quality_models import QualityGateError
 from ..content.quality_reports import save_validation_report
 from ..sheets.errors import PlanDateConflictError, SheetsError
+from ..content.dates import resolve_date
+from . import actions as visual_actions_registry
 from . import keyboards
 from .client import split_message
+from .intents import parse_voice_intent
 from .session import DRAFT_VARIANTS, MODE_TITLES, MODES, SessionStore
+from .visual_state import (
+    VISUAL_STAGE_DRAFT,
+    VISUAL_STAGE_QUESTION,
+    VisualPending,
+    VisualStateStore,
+)
 
 STATUS_READY = "Готов к проверке"
 STATUS_FIX = "Требует правки"
@@ -86,6 +121,207 @@ PLAN_WISH_NOISE = {"план", "плана", "пожалуйста", "давай
 ACCESS_DENIED_TEXT = (
     "Доступ ограничен: бот работает только для владельца и контент-менеджера."
 )
+# Действие «Свободные окна на сегодня/дату»: только для салона «Точка Красоты».
+FREE_SLOTS_ACTION_WORDS = ("свободн",)
+FREE_SLOTS_WINDOW_STEMS = ("окн", "окошк", "слот")
+FREE_SLOTS_SERVICE_WORDS = frozenset(
+    {
+        "свободные",
+        "свободных",
+        "свободное",
+        "свободно",
+        "окна",
+        "окно",
+        "окон",
+        "окошки",
+        "окошек",
+        "окошко",
+        "слоты",
+        "слотов",
+        "сделай",
+        "сделать",
+        "покажи",
+        "показать",
+        "пост",
+        "поста",
+        "посты",
+        "на",
+        "мне",
+        "нужен",
+        "нужны",
+        "пожалуйста",
+        "давай",
+        "запиши",
+        "запись",
+    }
+)
+FREE_SLOTS_TK_ONLY_TEXT = (
+    "Формат «Свободные окошки» доступен только для локации «Точка Красоты»."
+)
+FREE_SLOTS_NO_REPORT_TEXT = (
+    "Нет отчёта по занятости на эту дату: файл data/free_slots/schedule.json "
+    "не найден. Публикация не создаётся."
+)
+FREE_SLOTS_REPORT_ERROR_TEXT = (
+    "Не удалось прочитать отчёт по занятости: {error}. Публикация не создаётся."
+)
+FREE_SLOTS_EMPTY_TEXT = (
+    "Свободных окон нет ни сегодня, ни завтра утром — публикация не создаётся."
+)
+# Обязательный вопрос о визуале: не входит в лимит уточняющих вопросов.
+VISUAL_QUESTION_TEXT = (
+    "Какие макеты или фотографии будем использовать: предоставите материалы, "
+    "выберем из медиабанка или подготовить визуал для самостоятельного создания?"
+)
+VISUAL_QUESTION_HINT = (
+    "Ответьте кнопкой ниже или текстом: «предоставлю материалы», "
+    "«выберем из медиабанка» или «подготовить визуал самостоятельно»."
+)
+VISUAL_OWN_MARKERS = (
+    "предостав",
+    "свои материал",
+    "пришлю",
+    "пришлём",
+    "пришлем",
+    "мои материал",
+    "мои фото",
+    "материалы есть",
+)
+VISUAL_BANK_MARKERS = (
+    "медиабанк",
+    "из банка",
+    "выберем",
+    "выбрать из",
+    "шаблон",
+)
+VISUAL_BRIEF_MARKERS = (
+    "самостоятельн",
+    "самому",
+    "сама",
+    "сам ",
+    "подготовить визуал",
+    "бриф",
+    "описание",
+)
+VISUAL_TEMPLATE_FOUND_TEXT = (
+    "Шаблон из медиабанка приложен к черновику: файлов — {count}."
+)
+VISUAL_TEMPLATE_FOUND_NO_FILE_TEXT = (
+    "Шаблон в медиабанке найден ({rows} записей), но файл ещё не скачан в кеш. "
+    "Выполните media-sync — и шаблон появится в боте."
+)
+VISUAL_TEMPLATE_NONE_TEXT = (
+    "Шаблон в медиабанке не найден. Можно сгенерировать картинку кнопкой ниже "
+    "или подготовить визуал самостоятельно."
+)
+VISUAL_OWN_TEXT = (
+    "Хорошо: материалы пришлёте сами — прикрепите их к публикации при выкладке. "
+    "Описание кадра оставлено в поле «Визуал»."
+)
+VISUAL_BRIEF_TEXT = (
+    "Хорошо: визуал подготовите самостоятельно. Описание кадра — в поле «Визуал»."
+)
+VISUAL_NO_DRAFT_TEXT = "Нет черновика для генерации картинки."
+VISUAL_GENERATED_TEXT = (
+    "Картинка сгенерирована: {name} ({model}, {size}). "
+    "Нажмите «Другая картинка», чтобы получить новый вариант."
+)
+VISUAL_GENERATE_ERROR_TEXT = "Не удалось сгенерировать картинку: {error}"
+VISUAL_EXPIRED_TEXT = "Сессия визуала истекла. Начнём заново?"
+VISUAL_INACTIVE_TEXT = (
+    "Выбор визуала уже не активен. Выберите режим и локацию заново — "
+    "и пришлю новый вопрос о визуале."
+)
+VISUAL_PHOTO_ATTACHED_TEXT = "Фото прикреплено к черновику: {name}."
+VISUAL_PHOTO_NO_DRAFT_TEXT = (
+    "Фото получено. Выберите режим и локацию, и я прикреплю его к черновику"
+)
+VISUAL_PHOTO_TOO_BIG_TEXT = "Фото больше 20 МБ — Telegram не отдаёт такие файлы."
+VISUAL_PHOTO_BAD_TYPE_TEXT = "Нужно изображение (JPEG, PNG, WebP). Файл не принят."
+VISUAL_PHOTO_ERROR_TEXT = "Не удалось загрузить фото: {error}"
+VOICE_LOCATION_AMBIGUOUS_TEXT = (
+    "Уточните точку «Жидкого хлеба»: Лукьяново или Скрипово?"
+)
+OWN_MESSAGE_PREFIXES = (
+    "черновик поста",
+    "пост утверждён:",
+    "пост утвержден:",
+    "cqg:",
+    "замечания:",
+    "🎤 распознано:",
+)
+OWN_MESSAGE_TEXT = (
+    "Похоже, это моё сообщение. Пришлите идею или дату плана."
+)
+PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+INCOMING_PHOTO_DIR = POST_DRAFTS_DIR.parent / "post_images" / "_incoming"
+VOICE_RECOGNIZED_PREFIX = "🎤 Распознано: "
+VOICE_DOWNLOAD_ERROR_TEXT = "Не удалось загрузить голосовое сообщение: {error}"
+VOICE_TRANSCRIBE_ERROR_TEXT = "Не удалось распознать голосовое сообщение: {error}"
+VOICE_EMPTY_TEXT = "Не удалось распознать речь. Попробуйте записать ещё раз."
+
+
+def _parse_visual_answer(text: str) -> str | None:
+    """Ответ на вопрос о визуале (делегирует в единый реестр actions.py)."""
+    return visual_actions_registry.parse_visual_answer(text)
+
+
+def _default_media_resolver():
+    """Медиабанк Google Drive для бота; None, если реестр ещё не готов."""
+    from ..drive.public_provider import PublicDriveProvider
+
+    try:
+        index = load_media_index()
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return None
+    try:
+        provider = PublicDriveProvider()
+    except Exception:
+        provider = None
+    return MediaResolver(index, provider=provider, cache_dir=MEDIA_CACHE_DIR)
+
+
+def _photo_payload(message: dict) -> dict | None:
+    """Фото или документ-изображение из сообщения; иначе ``None``."""
+    photos = message.get("photo")
+    if isinstance(photos, list) and photos:
+        largest = max(
+            (item for item in photos if isinstance(item, dict)),
+            key=lambda item: int(item.get("file_size") or 0) or int(item.get("width") or 0) * int(item.get("height") or 0),
+            default=None,
+        )
+        if largest and largest.get("file_id"):
+            return {
+                "file_id": str(largest["file_id"]),
+                "file_size": int(largest.get("file_size") or 0),
+                "mime_type": "image/jpeg",
+                "file_name": "",
+                "is_document": False,
+            }
+    document = message.get("document")
+    if isinstance(document, dict) and document.get("file_id"):
+        mime = str(document.get("mime_type") or "").lower()
+        if mime.startswith("image/"):
+            return {
+                "file_id": str(document["file_id"]),
+                "file_size": int(document.get("file_size") or 0),
+                "mime_type": mime,
+                "file_name": str(document.get("file_name") or ""),
+                "is_document": True,
+            }
+        return {
+            "file_id": str(document["file_id"]),
+            "file_size": int(document.get("file_size") or 0),
+            "mime_type": mime,
+            "file_name": str(document.get("file_name") or ""),
+            "is_document": True,
+            "unsupported": True,
+        }
+    return None
+
+
 MODE_HINTS = {
     "ideas": "Пришлите готовый план текстом или «-», чтобы взять темы из базы.",
     "quick": "Опишите бизнес-задачу: что и для какой аудитории нужно.",
@@ -93,7 +329,8 @@ MODE_HINTS = {
     "check": "Пришлите текст поста на проверку.",
     "post": (
         "Пришлите идею или дату плана: «по плану», «на завтра», "
-        "«на 11 декабря», «следующий пост». Без текста будет план на сегодня."
+        "«на 11 декабря», «следующий пост». Без текста будет план на сегодня. "
+        "Для салона доступно действие «Свободные окна на сегодня»."
     ),
 }
 MENU_TEXT = (
@@ -171,6 +408,25 @@ class OutgoingMessage:
     chat_id: int
     text: str
     reply_markup: dict | None = None
+    photo_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VisualOutcome:
+    """Результат применения выбранного визуала к черновику."""
+
+    draft: object
+    photo_paths: tuple[str, ...] = ()
+    extra_messages: tuple[tuple[str, dict | None], ...] = ()
+
+
+VISUAL_SOURCE_LABELS = {
+    "drive": "шаблон из медиабанка",
+    "generated": "сгенерировано",
+    "user": "материалы пользователя",
+    "brief": "подготовит пользователь",
+    "none": "не выбран",
+}
 
 
 def _default_assistant():
@@ -242,6 +498,34 @@ def format_reply(reply, *, include_issues: bool = True) -> str:
     return f"{header}\n{text}"
 
 
+def _free_slots_requested(text: str) -> bool:
+    """True для действия «Свободные окна на сегодня/дату»."""
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return False
+    words = re.findall(r"[а-яa-z0-9.]+", normalized)
+    has_action = any(
+        any(marker in word for marker in FREE_SLOTS_ACTION_WORDS) for word in words
+    )
+    has_window = any(
+        any(word.startswith(stem) for stem in FREE_SLOTS_WINDOW_STEMS)
+        for word in words
+    )
+    return has_action and has_window
+
+
+def _free_slots_target_date(text: str, *, today):
+    """Дата из фразы «свободные окна на сегодня/завтра/11 декабря»."""
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    tokens = re.findall(r"[а-яa-z0-9.]+", normalized)
+    kept = [token for token in tokens if token not in FREE_SLOTS_SERVICE_WORDS]
+    if kept:
+        target = parse_target_date(" ".join(kept), today=today)
+        if target is not None:
+            return target
+    return today
+
+
 class TelegramBot:
     """Обрабатывает обновления Telegram и возвращает ответы для отправки."""
 
@@ -254,6 +538,13 @@ class TelegramBot:
         post_generator_factory=None,
         facts_factory=None,
         plan_edit_llm_factory=None,
+        schedule_loader_factory=None,
+        visual_gate: bool = False,
+        media_resolver_factory=None,
+        image_generator_factory=None,
+        voice_fetcher_factory=None,
+        voice_transcriber_factory=None,
+        visual_state_store: VisualStateStore | None = None,
         allowed_user_ids=(),
         sessions: SessionStore | None = None,
     ) -> None:
@@ -263,6 +554,17 @@ class TelegramBot:
         self._post_generator_factory = post_generator_factory or (lambda: generate_post)
         self._facts_factory = facts_factory or collect_facts
         self._plan_edit_llm_factory = plan_edit_llm_factory
+        self._schedule_loader_factory = schedule_loader_factory
+        self._visual_gate = visual_gate
+        self._media_resolver_factory = media_resolver_factory
+        self._image_generator_factory = image_generator_factory
+        self._voice_fetcher_factory = voice_fetcher_factory
+        self._voice_transcriber_factory = voice_transcriber_factory
+        self._visual_states = (
+            visual_state_store
+            if visual_state_store is not None
+            else VisualStateStore()
+        )
         self._allowed = set(allowed_user_ids)
         self._sessions = sessions if sessions is not None else SessionStore()
 
@@ -305,6 +607,14 @@ class TelegramBot:
 
         text = str(message.get("text") or "").strip()
         session = self._sessions.get(int(chat_id))
+        voice = message.get("voice") or message.get("audio")
+        if not text and isinstance(voice, dict) and voice.get("file_id"):
+            return self._handle_voice_message(int(chat_id), session, voice)
+        photo_payload = _photo_payload(message)
+        if not text and photo_payload is not None:
+            return self._handle_photo_message(
+                int(chat_id), session, photo_payload
+            )
         if not text:
             if (
                 session.awaiting_text
@@ -321,18 +631,235 @@ class TelegramBot:
                     keyboards.main_menu(),
                 )
             ]
+        return self._route_text(int(chat_id), session, text)
 
-        command = text.split()[0].lower()
-        if command in {"/start", "/menu", "/help"}:
-            self._sessions.reset(int(chat_id))
-            return [
-                OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())
-            ]
-        if command in {"/cancel", "/reset"}:
-            self._sessions.reset(int(chat_id))
+    def _download_photo(self, file_id: str) -> tuple[str, bytes]:
+        # Загружает фото через ту же фабрику, что и голосовые (без сети в тестах).
+        if self._voice_fetcher_factory is None:
+            raise VoiceError("Загрузчик файлов не настроен.")
+        fetcher = self._voice_fetcher_factory()
+        if fetcher is None:
+            raise VoiceError("Загрузчик файлов не настроен.")
+        if hasattr(fetcher, "fetch_file"):
+            return fetcher.fetch_file(file_id)
+        if hasattr(fetcher, "fetch_voice"):
+            return fetcher.fetch_voice(file_id)
+        return fetcher(file_id)
+
+    def _handle_photo_message(
+        self, chat_id: int, session, payload: dict
+    ) -> list[OutgoingMessage]:
+        """Фото/документ-изображение: прикрепление к черновику или во временное хранилище."""
+        if payload.get("unsupported"):
             return [
                 OutgoingMessage(
-                    int(chat_id),
+                    chat_id, VISUAL_PHOTO_BAD_TYPE_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        mime = str(payload.get("mime_type") or "").lower()
+        if mime and not mime.startswith("image/"):
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_PHOTO_BAD_TYPE_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        declared = int(payload.get("file_size") or 0)
+        if declared > 20 * 1024 * 1024:
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_PHOTO_TOO_BIG_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        file_id = str(payload.get("file_id") or "")
+        try:
+            filename, content = self._download_photo(file_id)
+        except Exception as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_PHOTO_ERROR_TEXT.format(error=exc),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        if len(content) > 20 * 1024 * 1024:
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_PHOTO_TOO_BIG_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        suffix = Path(str(payload.get("file_name") or filename or "")).suffix.lower()
+        if suffix not in PHOTO_EXTENSIONS:
+            suffix = ".jpg" if mime in {"image/jpeg", "image/jpg", ""} else ".png"
+        draft = session.pending_post
+        visual_pending = self._visual_states.get(chat_id)
+        visual_active = visual_pending is not None and not self._visual_states.is_expired(
+            visual_pending
+        )
+        if draft is not None and (visual_active or session.visual_mode == "own"):
+            directory = POST_DRAFTS_DIR.parent / "post_images"
+            directory.mkdir(parents=True, exist_ok=True)
+            index = 1
+            target = directory / f"{draft.publication_id}-user-{index}{suffix}"
+            while target.exists():
+                index += 1
+                target = directory / f"{draft.publication_id}-user-{index}{suffix}"
+            try:
+                target.write_bytes(content)
+            except OSError as exc:
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        VISUAL_PHOTO_ERROR_TEXT.format(error=exc),
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            paths = tuple(dict.fromkeys((*draft.visual_paths, str(target))))
+            updated = replace(draft, visual_source=SOURCE_USER, visual_paths=paths)
+            try:
+                save_post_draft(updated)
+            except Exception:
+                pass
+            session.pending_post = updated
+            session.visual_mode = "own"
+            self._remember_draft_visual_state(chat_id, updated, session)
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_PHOTO_ATTACHED_TEXT.format(name=target.name),
+                    keyboards.post_actions(
+                        allow_approve=(
+                            getattr(session.pending_post_report, "decision", "")
+                            == "approve"
+                        )
+                    ),
+                    photo_paths=(str(target),),
+                )
+            ]
+        incoming = INCOMING_PHOTO_DIR
+        incoming.mkdir(parents=True, exist_ok=True)
+        index = 1
+        target = incoming / f"{chat_id}-{index}{suffix}"
+        while target.exists():
+            index += 1
+            target = incoming / f"{chat_id}-{index}{suffix}"
+        try:
+            target.write_bytes(content)
+        except OSError as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_PHOTO_ERROR_TEXT.format(error=exc),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        stored = [str(item) for item in (session.user_visual_paths or ())]
+        stored.append(str(target))
+        session.user_visual_paths = stored
+        return [
+            OutgoingMessage(
+                chat_id, VISUAL_PHOTO_NO_DRAFT_TEXT, keyboards.main_menu()
+            )
+        ]
+
+    def _download_voice(self, file_id: str) -> tuple[str, bytes]:
+        """Загружает голосовое через фабрику из bot/app.py (без сети в тестах)."""
+        if self._voice_fetcher_factory is None:
+            raise VoiceError("Загрузчик голосовых не настроен.")
+        fetcher = self._voice_fetcher_factory()
+        if fetcher is None:
+            raise VoiceError("Загрузчик голосовых не настроен.")
+        if hasattr(fetcher, "fetch_voice"):
+            return fetcher.fetch_voice(file_id)
+        return fetcher(file_id)
+
+    def _transcribe_audio(self, audio: bytes, filename: str) -> str:
+        if self._voice_transcriber_factory is None:
+            result = transcribe_voice(audio, filename=filename)
+        else:
+            transcriber = self._voice_transcriber_factory()
+            result = transcriber(audio, filename=filename)
+        return " ".join(str(getattr(result, "text", result) or "").split())
+
+    def _handle_voice_message(
+        self, chat_id: int, session, voice: dict
+    ) -> list[OutgoingMessage]:
+        """Голосовое → «🎤 Распознано: …» → та же маршрутизация, что для текста."""
+        file_id = str(voice.get("file_id") or "")
+        try:
+            filename, audio = self._download_voice(file_id)
+        except Exception as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VOICE_DOWNLOAD_ERROR_TEXT.format(error=exc),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        try:
+            text = self._transcribe_audio(audio, filename)
+        except Exception as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VOICE_TRANSCRIBE_ERROR_TEXT.format(error=exc),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        if not text:
+            return [
+                OutgoingMessage(
+                    chat_id, VOICE_EMPTY_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        recognised = OutgoingMessage(
+            chat_id, f"{VOICE_RECOGNIZED_PREFIX}{text}"
+        )
+        intent = parse_voice_intent(text, today=self._today())
+        if intent.location_ambiguous:
+            return [
+                recognised,
+                OutgoingMessage(
+                    chat_id,
+                    VOICE_LOCATION_AMBIGUOUS_TEXT,
+                    keyboards.locations_menu(),
+                ),
+            ]
+        resolved: list[OutgoingMessage] = []
+        if intent.mode and intent.mode != session.mode:
+            session.mode = intent.mode
+            session.location_id = None
+            session.awaiting_text = False
+        if intent.location_id:
+            session.location_id = intent.location_id
+            if session.mode in {"post", "quick", "ideas", "check"}:
+                session.awaiting_text = True
+            resolved.append(
+                OutgoingMessage(
+                    chat_id,
+                    f"Локация: {_location_title(intent.location_id)}.",
+                )
+            )
+        return [recognised, *resolved, *self._route_text(chat_id, session, text)]
+
+    def _route_text(
+        self, chat_id: int, session, text: str
+    ) -> list[OutgoingMessage]:
+        normalized_own = " ".join(str(text or "").lower().replace("ё", "е").split())
+        if any(normalized_own.startswith(prefix) for prefix in OWN_MESSAGE_PREFIXES):
+            return [
+                OutgoingMessage(
+                    chat_id, OWN_MESSAGE_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        command = text.split()[0].lower()
+        if command in {"/start", "/menu", "/help"}:
+            self._sessions.reset(chat_id)
+            return [OutgoingMessage(chat_id, MENU_TEXT, keyboards.main_menu())]
+        if command in {"/cancel", "/reset"}:
+            self._sessions.reset(chat_id)
+            return [
+                OutgoingMessage(
+                    chat_id,
                     "Диалог сброшен. Выберите режим.",
                     keyboards.main_menu(),
                 )
@@ -340,33 +867,62 @@ class TelegramBot:
 
         lowered = " ".join(text.lower().replace("ё", "е").split())
         if lowered in SAVE_PLAN_COMMANDS:
-            return self._save_pending_plan(int(chat_id), session)
+            return self._save_pending_plan(chat_id, session)
         if lowered in CANCEL_PLAN_COMMANDS:
-            return self._cancel_pending_plan(int(chat_id), session)
+            return self._cancel_pending_plan(chat_id, session)
+        visual_pending = self._visual_states.get(chat_id)
+        if visual_pending is not None:
+            if self._visual_states.is_expired(visual_pending):
+                return self._visual_expired(chat_id, session)
+            choice = _parse_visual_answer(text)
+            if choice is None:
+                if visual_pending.stage == VISUAL_STAGE_QUESTION:
+                    return [
+                        OutgoingMessage(
+                            chat_id,
+                            f"{VISUAL_QUESTION_TEXT}\n{VISUAL_QUESTION_HINT}",
+                            keyboards.visual_choice(),
+                        )
+                    ]
+            elif choice in {"own", "bank", "brief"}:
+                if visual_pending.stage == VISUAL_STAGE_QUESTION:
+                    return self._resolve_visual_choice(chat_id, session, choice)
+            else:
+                return self._handle_visual_callback(
+                    chat_id,
+                    session,
+                    {"own": "visual:own", "bank": "visual:bank", "brief": "visual:brief"}.get(
+                        choice, f"visual:{choice}"
+                    ),
+                )
+        if visual_pending is None and visual_actions_registry.looks_like_visual_answer(text):
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_INACTIVE_TEXT, keyboards.visual_restart()
+                )
+            ]
         if session.awaiting_plan_edit or (
             session.mode == "plan" and session.pending_plans
         ):
-            return self._edit_pending_plan(int(chat_id), session, text)
+            return self._edit_pending_plan(chat_id, session, text)
         if (
             session.awaiting_post_confirmation
             and session.pending_post
             and session.mode == "post"
         ):
-            return self._handle_post_confirmation_text(int(chat_id), session, text)
+            return self._handle_post_confirmation_text(chat_id, session, text)
         if (
             session.awaiting_post_idea_confirmation
             and session.mode == "post"
             and session.location_id
         ):
-            return self._resolve_post_idea_confirmation(
-                int(chat_id), session, text
-            )
+            return self._resolve_post_idea_confirmation(chat_id, session, text)
         if session.awaiting_text and session.mode and session.location_id:
-            return self._dispatch(int(chat_id), session.mode, session.location_id, text)
+            return self._dispatch(chat_id, session.mode, session.location_id, text)
 
         return [
             OutgoingMessage(
-                int(chat_id),
+                chat_id,
                 "Сначала выберите режим и локацию.",
                 keyboards.main_menu(),
             )
@@ -383,6 +939,8 @@ class TelegramBot:
         data = str(callback.get("data") or "")
         session = self._sessions.get(int(chat_id))
 
+        if visual_actions_registry.is_visual_callback(data):
+            return self._handle_visual_callback(int(chat_id), session, data)
         if data == "menu":
             session.reset()
             return [OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())]
@@ -433,7 +991,7 @@ class TelegramBot:
             days = int(data.split(":", 1)[1] or 7)
             if session.mode != "plan" or not session.location_id:
                 return [OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())]
-            new_key = (session.location_id, date.today(), days)
+            new_key = (session.location_id, self._today(), days)
             if (
                 session.previous_plan_key is not None
                 and session.previous_plan_key != new_key
@@ -565,6 +1123,16 @@ class TelegramBot:
             return []
 
     def _handle_post_request(self, chat_id: int, session, location_id: str, text: str):
+        if self._visual_gate and not session.visual_mode:
+            return self._ask_visual_question(
+                chat_id,
+                session,
+                action="post",
+                location_id=location_id,
+                text=text,
+            )
+        if _free_slots_requested(text):
+            return self._start_free_slots_post(chat_id, session, location_id, text)
         request = detect_post_request(text, today=self._today())
         if request.kind == POST_SOURCE_UNSUPPORTED:
             return [
@@ -586,6 +1154,443 @@ class TelegramBot:
 
     def _today(self):
         return project_today()
+
+    def _ask_visual_question(
+        self, chat_id: int, session, *, action: str, location_id: str, text: str
+    ) -> list[OutgoingMessage]:
+        """Обязательный вопрос о визуале; не входит в лимит уточняющих вопросов."""
+        session.pending_visual_action = action
+        session.pending_visual_request = text
+        session.pending_visual_location = location_id
+        session.awaiting_visual_answer = True
+        session.awaiting_text = True
+        self._visual_states.set(
+            chat_id,
+            VisualPending(
+                action=action,
+                stage=VISUAL_STAGE_QUESTION,
+                location_id=location_id or "",
+                request_text=text or "",
+                created_at=self._visual_states.now(),
+            ),
+        )
+        return [
+            OutgoingMessage(
+                chat_id,
+                f"{VISUAL_QUESTION_TEXT}\n{VISUAL_QUESTION_HINT}",
+                keyboards.visual_choice(),
+            )
+        ]
+
+    def _resolve_visual_choice(
+        self, chat_id: int, session, choice: str
+    ) -> list[OutgoingMessage]:
+        """Запоминает выбор визуала и продолжает прерванное действие."""
+        session.visual_mode = choice
+        session.awaiting_visual_answer = False
+        session.awaiting_text = False
+        session.visual_template_found = False
+        session.visual_generated = False
+        pending = self._visual_states.take(chat_id)
+        action = (
+            (pending.action if pending is not None else None)
+            or session.pending_visual_action
+            or "post"
+        )
+        text = (
+            (pending.request_text if pending is not None else None)
+            or session.pending_visual_request
+            or ""
+        )
+        location_id = (
+            (pending.location_id if pending is not None else None)
+            or session.pending_visual_location
+            or session.location_id
+            or ""
+        )
+        session.pending_visual_action = None
+        session.pending_visual_request = None
+        session.pending_visual_location = None
+        if action == "free_slots":
+            return self._start_free_slots_post(chat_id, session, location_id, text)
+        if action == "draft":
+            return self._dispatch(chat_id, "draft", location_id, text)
+        return self._handle_post_request(chat_id, session, location_id, text)
+
+    # --- состояние визуала: кнопки, истечение, привязка к черновику -------
+
+    def _visual_expired(self, chat_id: int, session) -> list[OutgoingMessage]:
+        # Сообщение при истёкшей сессии визуала + кнопка «Начать заново».
+        self._visual_states.clear(chat_id)
+        session.awaiting_visual_answer = False
+        return [
+            OutgoingMessage(
+                chat_id,
+                VISUAL_EXPIRED_TEXT,
+                keyboards.visual_restart(),
+            )
+        ]
+
+    def _remember_draft_visual_state(
+        self, chat_id: int, draft, session=None
+    ) -> None:
+        # Привязывает активный шаг визуала к черновику (pub_id + продление).
+        pending = self._visual_states.get(chat_id)
+        if pending is None and session is None:
+            return
+        action = (
+            pending.action if pending is not None else None
+        ) or getattr(session, "pending_visual_action", None) or "post"
+        location_id = (
+            (pending.location_id if pending is not None else "")
+            or str(getattr(draft, "location_id", "") or "")
+        )
+        request_text = (
+            (pending.request_text if pending is not None else "")
+            or getattr(session, "pending_visual_request", None)
+            or ""
+        )
+        self._visual_states.set(
+            chat_id,
+            VisualPending(
+                action=action,
+                stage=VISUAL_STAGE_DRAFT,
+                location_id=location_id,
+                request_text=request_text,
+                publication_id=str(draft.publication_id or ""),
+                created_at=self._visual_states.now(),
+            ),
+        )
+
+    def _handle_visual_callback(
+        self, chat_id: int, session, data: str
+    ) -> list[OutgoingMessage]:
+        # Единый обработчик всех кнопок визуала (реестр actions.py).
+        action = visual_actions_registry.visual_action(data)
+        if action is None:
+            return [
+                OutgoingMessage(
+                    chat_id, "Неизвестная команда.", keyboards.main_menu()
+                )
+            ]
+        pending = self._visual_states.get(chat_id)
+        if action == "restart":
+            self._visual_states.clear(chat_id)
+            session.reset()
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Хорошо, начнём заново. Выберите режим:",
+                    keyboards.main_menu(),
+                )
+            ]
+        if pending is not None and self._visual_states.is_expired(pending):
+            return self._visual_expired(chat_id, session)
+        if action in {"own", "bank", "brief"}:
+            if pending is None or pending.stage != VISUAL_STAGE_QUESTION:
+                return [
+                    OutgoingMessage(
+                        chat_id, VISUAL_INACTIVE_TEXT, keyboards.main_menu()
+                    )
+                ]
+            return self._resolve_visual_choice(chat_id, session, action)
+        draft = session.pending_post
+        if (
+            pending is None
+            or draft is None
+            or pending.stage != VISUAL_STAGE_DRAFT
+            or (
+                pending.publication_id
+                and pending.publication_id != str(draft.publication_id)
+            )
+        ):
+            return [
+                OutgoingMessage(chat_id, VISUAL_INACTIVE_TEXT, keyboards.main_menu())
+            ]
+        return self._generate_visual_for_pending_post(
+            chat_id, session, regenerate=(action == "another")
+        )
+
+    def _find_visual_template(self, draft) -> MediaResolution:
+        """Ищет шаблон в медиабанке по локации, теме и формату черновика."""
+        formats: list[str | None] = [draft.format]
+        if str(draft.format or "").strip() == FREE_SLOTS_FORMAT:
+            formats.append("Сторис-серия")
+        if self._media_resolver_factory is not None:
+            try:
+                resolver = self._media_resolver_factory()
+            except Exception:
+                resolver = None
+            if resolver is None:
+                return MediaResolution(warnings=("Медиабанк недоступен.",))
+            last = MediaResolution(warnings=("Медиабанк недоступен.",))
+            for format_name in formats:
+                try:
+                    resolution = resolver.resolve(
+                        draft.location_id,
+                        topic=draft.topic,
+                        format_name=format_name or "",
+                        limit=5,
+                        download=True,
+                    )
+                except Exception as exc:  # ошибки Диска — только предупреждение
+                    return MediaResolution(
+                        warnings=(f"Медиабанк недоступен: {exc}",)
+                    )
+                last = resolution
+                if resolution.entries or resolution.files:
+                    return resolution
+            return last
+        last = MediaResolution()
+        for format_name in formats:
+            resolution = find_media_template(draft, format_name=format_name)
+            last = resolution
+            if resolution.entries or resolution.files:
+                return resolution
+        return last
+
+    def _apply_visual(self, chat_id: int, draft, session) -> VisualOutcome:
+        """Применяет визуал: сначала медиабанк, генерация — по согласию."""
+        mode = session.visual_mode
+        if not mode:
+            return VisualOutcome(draft=draft)
+        if mode == "own":
+            saved = tuple(
+                str(item) for item in (getattr(session, "user_visual_paths", None) or ())
+            )
+            return VisualOutcome(
+                draft=replace(draft, visual_source=SOURCE_USER, visual_paths=saved),
+                photo_paths=saved,
+                extra_messages=((VISUAL_OWN_TEXT, None),),
+            )
+        if mode == "brief":
+            return VisualOutcome(
+                draft=replace(draft, visual_source=SOURCE_BRIEF, visual_paths=()),
+                extra_messages=((VISUAL_BRIEF_TEXT, None),),
+            )
+        resolution = self._find_visual_template(draft)
+        if resolution.files:
+            paths = tuple(
+                str(item.local_path)
+                for item in resolution.files
+                if item.local_path
+            )
+            session.visual_template_found = True
+            if paths:
+                message = VISUAL_TEMPLATE_FOUND_TEXT.format(count=len(paths))
+            else:
+                message = VISUAL_TEMPLATE_FOUND_NO_FILE_TEXT.format(
+                    rows=len(resolution.entries)
+                )
+            return VisualOutcome(
+                draft=replace(
+                    draft, visual_source=SOURCE_DRIVE, visual_paths=paths
+                ),
+                photo_paths=paths,
+                extra_messages=((message, None),),
+            )
+        session.visual_template_found = False
+        message = VISUAL_TEMPLATE_NONE_TEXT
+        if resolution.warnings:
+            message = f"{message} ({resolution.warnings[0]})"
+        self._remember_draft_visual_state(chat_id, draft, session)
+        return VisualOutcome(
+            draft=replace(draft, visual_source=SOURCE_NONE, visual_paths=()),
+            extra_messages=(
+                (
+                    message,
+                    keyboards.visual_actions(has_image=session.visual_generated),
+                ),
+            ),
+        )
+
+    def _generate_visual_for_pending_post(
+        self, chat_id: int, session, *, regenerate: bool = False
+    ) -> list[OutgoingMessage]:
+        """Генерирует картинку к черновику только по согласию (кнопкой)."""
+        draft = session.pending_post
+        if draft is None:
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_NO_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        generator = self._image_generator_factory or generate_image
+        try:
+            result = generator(draft, crop_story=True)
+        except Exception as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_GENERATE_ERROR_TEXT.format(error=exc),
+                    keyboards.visual_actions(has_image=session.visual_generated),
+                )
+            ]
+        path = str(result.path)
+        updated = replace(
+            draft, visual_source=SOURCE_GENERATED, visual_paths=(path,)
+        )
+        try:
+            save_post_draft(updated)
+        except Exception:
+            pass
+        session.pending_post = updated
+        session.visual_generated = True
+        self._remember_draft_visual_state(chat_id, updated, session)
+        return [
+            OutgoingMessage(
+                chat_id,
+                VISUAL_GENERATED_TEXT.format(
+                    name=Path(path).name,
+                    model=getattr(result, "model", ""),
+                    size=getattr(result, "size", ""),
+                ),
+                keyboards.visual_actions(has_image=True),
+                photo_paths=(path,),
+            )
+        ]
+
+    def _start_free_slots_post(
+        self, chat_id: int, session, location_id: str, text: str
+    ) -> list[OutgoingMessage]:
+        """Действие «Свободные окна на сегодня/дату»: только для локации TK."""
+        if location_id != LOCATION_TK:
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id, FREE_SLOTS_TK_ONLY_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        if self._visual_gate and not session.visual_mode:
+            return self._ask_visual_question(
+                chat_id,
+                session,
+                action="free_slots",
+                location_id=location_id,
+                text=text,
+            )
+        target = _free_slots_target_date(text, today=self._today())
+        loader = self._schedule_loader_factory or load_schedule_for_day
+        try:
+            today_report, tomorrow_report = loader(target)
+        except FileNotFoundError:
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id, FREE_SLOTS_NO_REPORT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        except OccupancyReportError as exc:
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    FREE_SLOTS_REPORT_ERROR_TEXT.format(error=exc),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        except Exception as exc:  # чтение расписания не должно ронять бота
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    FREE_SLOTS_REPORT_ERROR_TEXT.format(error=exc),
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        try:
+            facts_factory = self._facts_factory or collect_facts
+            facts = facts_factory(location_id, platform="Telegram")
+        except Exception as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    f"Не удалось получить факты локации: {exc}",
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        draft = build_free_slots_draft(
+            location_id,
+            today=target,
+            today_report=today_report,
+            tomorrow_report=tomorrow_report,
+            facts=facts,
+        )
+        if draft is None:
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id, FREE_SLOTS_EMPTY_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        plan_row = (
+            build_free_slots_plan_row(
+                location_id,
+                today=target,
+                today_report=today_report,
+                tomorrow_report=tomorrow_report,
+            )
+            or {}
+        )
+        recent: list[dict] = []
+        try:
+            if self._writer_factory is not None:
+                recent = self._recent_publications(
+                    self._writer_factory(), location_id
+                )
+        except Exception:
+            recent = []
+        try:
+            save_post_draft(draft)
+            report = validate_post_draft(
+                draft,
+                plan_row=plan_row,
+                facts=facts,
+                today=self._today(),
+                recent_publications=recent,
+            )
+            report_path = save_validation_report(report, draft.publication_id)
+        except Exception as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    f"Не удалось подготовить черновик: {exc}",
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        outcome = self._apply_visual(chat_id, draft, session)
+        draft = outcome.draft
+        if session.visual_mode:
+            try:
+                save_post_draft(draft)
+            except Exception:
+                pass
+        session.pending_post = draft
+        session.pending_post_plan = plan_row
+        session.pending_post_report = report
+        session.pending_post_path = (
+            POST_DRAFTS_DIR / f"{draft.publication_id}.json"
+        )
+        self._remember_draft_visual_state(chat_id, draft, session)
+        session.pending_post_supply = False
+        session.pending_post_catalog_miss = False
+        session.awaiting_post_confirmation = True
+        session.awaiting_post_idea_confirmation = False
+        session.pending_post_idea = None
+        session.awaiting_text = False
+        replies = [
+            OutgoingMessage(
+                chat_id,
+                self._format_post_preview(draft, report, report_path),
+                keyboards.post_actions(
+                    allow_approve=getattr(report, "decision", "") == "approve"
+                ),
+                photo_paths=outcome.photo_paths,
+            )
+        ]
+        for text, markup in outcome.extra_messages:
+            replies.append(OutgoingMessage(chat_id, text, markup))
+        return replies
 
     def _start_plan_post(self, chat_id: int, session, location_id: str, request):
         try:
@@ -868,7 +1873,6 @@ class TelegramBot:
                     keyboards.main_menu(),
                 )
             ]
-        session.pending_post = draft
         session.pending_post_plan = plan_row
         session.pending_post_report = report
         session.pending_post_path = (
@@ -879,17 +1883,39 @@ class TelegramBot:
         session.awaiting_post_confirmation = True
         session.awaiting_post_idea_confirmation = False
         session.pending_post_idea = None
-        return [
+        outcome = self._apply_visual(chat_id, draft, session)
+        draft = outcome.draft
+        if session.visual_mode:
+            try:
+                save_post_draft(draft)
+            except Exception:
+                pass
+        session.pending_post = draft
+        self._remember_draft_visual_state(chat_id, draft, session)
+        replies = [
             OutgoingMessage(
                 chat_id,
                 self._format_post_preview(draft, report, report_path),
                 keyboards.post_actions(
-                    allow_approve=report.decision == "approve"
+                    allow_approve=getattr(report, "decision", "") == "approve"
                 ),
+                photo_paths=outcome.photo_paths,
             )
         ]
+        for text, markup in outcome.extra_messages:
+            replies.append(OutgoingMessage(chat_id, text, markup))
+        return replies
 
     def _format_post_preview(self, draft, report, report_path):
+        visual_line = f"Визуал: {draft.visual_description or '—'}"
+        source_label = VISUAL_SOURCE_LABELS.get(
+            getattr(draft, "visual_source", "") or ""
+        )
+        if source_label:
+            visual_line += f"\nИсточник визуала: {source_label}"
+            paths = getattr(draft, "visual_paths", ()) or ()
+            if paths:
+                visual_line += f" (файлов: {len(paths)})"
         lines = [
             "Черновик поста",
             f"Дата: {draft.date}",
@@ -899,7 +1925,7 @@ class TelegramBot:
             "",
             f"CTA: {draft.cta}",
             f"Хештеги: {draft.hashtags or '—'}",
-            f"Визуал: {draft.visual_description or '—'}",
+            visual_line,
         ]
         if draft.notes:
             technical = [
@@ -1070,7 +2096,7 @@ class TelegramBot:
         extra_instruction: str = "",
     ) -> list[OutgoingMessage]:
         """Показывает план и предлагает сохранить его в лист 12."""
-        start = date.today()
+        start = self._today()
         session.pending_period_start = start
         session.pending_period_end = start + timedelta(days=days - 1)
         current_key = plan_key or (session.location_id, start, days)
@@ -1264,7 +2290,7 @@ class TelegramBot:
             if self._plan_edit_llm_factory is not None
             else None
         )
-        start = session.pending_period_start or date.today()
+        start = session.pending_period_start or self._today()
         end = session.pending_period_end or start
         days = max(1, (end - start).days + 1)
         facts = None
@@ -1508,6 +2534,15 @@ class TelegramBot:
         elif mode == "quick":
             call = lambda: self.assistant.quick(location_id, text)
         elif mode == "draft":
+            draft_session = self._sessions.get(chat_id)
+            if self._visual_gate and not draft_session.visual_mode:
+                return self._ask_visual_question(
+                    chat_id,
+                    draft_session,
+                    action="draft",
+                    location_id=location_id,
+                    text=text,
+                )
             call = lambda: self.assistant.draft(location_id, text, DRAFT_VARIANTS)
         elif mode == "check":
             call = lambda: self.assistant.check(location_id, text)
@@ -1516,7 +2551,7 @@ class TelegramBot:
                 chat_id, self._sessions.get(chat_id), location_id, text
             )
         elif mode == "plan":
-            call = lambda: self.assistant.plan(location_id, date.today(), 7)
+            call = lambda: self.assistant.plan(location_id, self._today(), 7)
         else:
             return [
                 OutgoingMessage(chat_id, "Неизвестный режим.", keyboards.main_menu())

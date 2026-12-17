@@ -16,7 +16,7 @@ platforms:
     require_cta: true
     min_hashtags: 3
     max_hashtags: 12
-    allowed_formats: ["Пост", "Карусель", "Сторис-серия", "Reels"]
+    allowed_formats: ["Пост", "Карусель", "Сторис-серия", "Reels", "Свободные окошки"]
     max_exclamations: 3
     max_emoji: 5
     max_caps_words: 0

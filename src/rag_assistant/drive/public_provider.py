@@ -17,6 +17,7 @@ from .models import DownloadedFile, DriveItem
 SHEETS_EXPORT_URL = "https://docs.google.com/spreadsheets/d/{file_id}/export"
 DOCS_EXPORT_URL = "https://docs.google.com/document/d/{file_id}/export"
 FOLDER_VIEW_URL = "https://drive.google.com/embeddedfolderview"
+DOWNLOAD_URL = "https://drive.google.com/uc"
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -156,6 +157,19 @@ class PublicDriveProvider:
         """Скачивает Google Docs как обычный текст (резервный формат)."""
         downloaded = self._export(file_id, DOCS_EXPORT_URL, "txt", "text/plain")
         return downloaded.content.decode("utf-8")
+
+    def download_binary(self, file_id: str) -> DownloadedFile:
+        """Скачивает файл Диска как есть (изображение, вложение) по публичной ссылке."""
+        if not file_id.strip():
+            raise ValueError("Идентификатор файла не должен быть пустым.")
+        response = self._request(DOWNLOAD_URL, {"export": "download", "id": file_id})
+        self._raise_for_status(response, file_id)
+        self._ensure_binary(response, file_id, "binary")
+        return DownloadedFile(
+            content=response.content,
+            sha256=hashlib.sha256(response.content).hexdigest(),
+            content_type=response.headers.get("content-type", "application/octet-stream"),
+        )
 
     def list_children(self, folder_id: str) -> list[DriveItem]:
         """Возвращает элементы публичной папки по её идентификатору."""

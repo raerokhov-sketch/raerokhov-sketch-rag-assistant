@@ -1,6 +1,6 @@
 """Состояние диалога с ботом (в памяти процесса)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 MODES = ("plan", "ideas", "quick", "draft", "check", "post")
 MODE_TITLES = {
@@ -40,6 +40,14 @@ class Session:
     awaiting_post_idea_confirmation: bool = False
     pending_post_supply: bool = False
     pending_post_catalog_miss: bool = False
+    visual_mode: str | None = None
+    awaiting_visual_answer: bool = False
+    pending_visual_request: str | None = None
+    pending_visual_action: str | None = None
+    pending_visual_location: str | None = None
+    visual_template_found: bool = False
+    visual_generated: bool = False
+    user_visual_paths: list = field(default_factory=list)
 
     def reset(self) -> None:
         self.mode = None
@@ -64,6 +72,14 @@ class Session:
         self.awaiting_post_idea_confirmation = False
         self.pending_post_supply = False
         self.pending_post_catalog_miss = False
+        self.visual_mode = None
+        self.awaiting_visual_answer = False
+        self.pending_visual_request = None
+        self.pending_visual_action = None
+        self.pending_visual_location = None
+        self.visual_template_found = False
+        self.visual_generated = False
+        self.user_visual_paths = []
 
 
 class SessionStore:

@@ -8,6 +8,8 @@ __pycache__/
 data/raw/*
 data/processed/*
 !data/processed/.gitkeep
+data/media_cache/
+data/free_slots/schedule.json
 storage/chroma/*
 !storage/chroma/.gitkeep
 storage/cache/*

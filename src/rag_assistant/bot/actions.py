@@ -1,0 +1,116 @@
+"""Единый реестр callback-действий визуала.
+
+Все данные кнопок и их действия описаны здесь, а клавиатуры и обработчики
+`handlers.py` используют только этот реестр — префиксы не могут разойтись.
+"""
+
+from __future__ import annotations
+
+VISUAL_CHOICE_BUTTONS: tuple[tuple[str, str], ...] = (
+    ("📎 Предоставлю материалы", "visual:own"),
+    ("🗂 Выбрать из медиабанка", "visual:bank"),
+    ("🎨 Подготовить визуал самому", "visual:brief"),
+)
+VISUAL_DRAFT_BUTTONS: tuple[tuple[str, str], ...] = (
+    ("🖼 Сгенерировать картинку", "visual:generate"),
+    ("🔁 Другая картинка", "visual:another"),
+)
+VISUAL_RESTART_BUTTON: tuple[str, str] = ("🔄 Начать заново", "visual:restart")
+
+VISUAL_CHOICE_ACTIONS = {
+    "visual:own": "own",
+    "visual:bank": "bank",
+    "visual:brief": "brief",
+}
+VISUAL_DRAFT_ACTIONS = {
+    "visual:generate": "generate",
+    "visual:another": "another",
+}
+VISUAL_RESTART_ACTION = "restart"
+VISUAL_ACTIONS = {
+    **VISUAL_CHOICE_ACTIONS,
+    **VISUAL_DRAFT_ACTIONS,
+    VISUAL_RESTART_BUTTON[1]: VISUAL_RESTART_ACTION,
+}
+VISUAL_CALLBACK_DATA = frozenset(VISUAL_ACTIONS)
+
+VISUAL_OWN_TEXT_MARKERS = (
+    "предостав",
+    "свои материал",
+    "пришлю",
+    "пришлём",
+    "пришлем",
+    "мои материал",
+    "мои фото",
+    "материалы есть",
+)
+VISUAL_BANK_TEXT_MARKERS = (
+    "медиабанк",
+    "из банка",
+    "выберем из",
+    "выбрать из",
+    "шаблон",
+)
+VISUAL_BRIEF_TEXT_MARKERS = (
+    "самостоятельн",
+    "подготовить визуал",
+    "самому",
+    "бриф",
+)
+VISUAL_GENERATE_TEXT_MARKERS = (
+    "сгенерируй",
+    "сгенерировать",
+    "сгенерируйте",
+    "генерируй",
+    "сделай картинку",
+    "generate",
+)
+VISUAL_ANOTHER_TEXT_MARKERS = (
+    "другую картинку",
+    "другая картинка",
+    "другой вариант",
+    "another",
+)
+
+
+def visual_action(data: str) -> str | None:
+    """Действие по callback_data или ``None``, если это не кнопка визуала."""
+    return VISUAL_ACTIONS.get(str(data or ""))
+
+
+def is_visual_callback(data: str) -> bool:
+    return str(data or "") in VISUAL_CALLBACK_DATA
+
+
+def parse_visual_answer(text: str) -> str | None:
+    """Текстовый ответ на вопрос о визуале: own/bank/brief/generate/another."""
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return None
+    if any(marker in normalized for marker in VISUAL_OWN_TEXT_MARKERS):
+        return "own"
+    if any(marker in normalized for marker in VISUAL_BANK_TEXT_MARKERS):
+        return "bank"
+    if any(marker in normalized for marker in VISUAL_BRIEF_TEXT_MARKERS):
+        return "brief"
+    if any(marker in normalized for marker in VISUAL_ANOTHER_TEXT_MARKERS):
+        return "another"
+    if any(marker in normalized for marker in VISUAL_GENERATE_TEXT_MARKERS):
+        return "generate"
+    return None
+
+
+def looks_like_visual_answer(text: str) -> bool:
+    """Строгие маркеры ответа на визуал при уже неактивном состоянии."""
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return False
+    strict = (
+        "медиабанк",
+        "предоставлю материалы",
+        "пришлю материалы",
+        "подготовить визуал",
+        "сгенерируй картинку",
+        "другую картинку",
+    )
+    return any(marker in normalized for marker in strict)

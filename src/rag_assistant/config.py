@@ -32,6 +32,10 @@ OPENAI_BASE_URL = os.getenv(
 CHAT_MODEL = os.getenv("CHAT_MODEL", "gpt-4o-mini").strip()
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
 CHAT_TEMPERATURE = float(os.getenv("CHAT_TEMPERATURE", "0"))
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2").strip() or "gpt-image-2"
+TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "whisper-1").strip() or "whisper-1"
+# Обязательный вопрос о визуале перед подготовкой поста/черновиков в боте.
+VISUAL_GATE = os.getenv("VISUAL_GATE", "true").strip().lower() in {"1", "true", "yes"}
 PROJECT_TIMEZONE = os.getenv("PROJECT_TIMEZONE", "Europe/Moscow").strip() or "Europe/Moscow"
 
 DRIVE_PROVIDER = os.getenv("DRIVE_PROVIDER", "public").strip() or "public"

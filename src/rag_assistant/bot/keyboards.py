@@ -1,5 +1,10 @@
 """Клавиатуры Telegram-бота: режимы, локации, периоды."""
 
+from .actions import (
+    VISUAL_CHOICE_BUTTONS,
+    VISUAL_DRAFT_BUTTONS,
+    VISUAL_RESTART_BUTTON,
+)
 from .client import TelegramClient  # noqa: F401  (единая точка импорта для бота)
 
 
@@ -106,6 +111,25 @@ def post_actions(*, allow_approve: bool = True) -> dict:
     buttons.append([("🔄 Перегенерировать", "post:regen")])
     buttons.append([("❌ Отмена", "post:cancel")])
     return _keyboard(buttons)
+
+
+def visual_choice() -> dict:
+    """Ответ на обязательный вопрос о визуале (кнопки из реестра actions.py)."""
+    return _keyboard([[item] for item in VISUAL_CHOICE_BUTTONS])
+
+
+def visual_actions(*, has_image: bool = False) -> dict:
+    """Кнопки генерации картинки: только по согласию пользователя."""
+    buttons: list[list[tuple[str, str]]] = [[VISUAL_DRAFT_BUTTONS[0]]]
+    if has_image:
+        buttons.append([VISUAL_DRAFT_BUTTONS[1]])
+    buttons.append([VISUAL_RESTART_BUTTON])
+    return _keyboard(buttons)
+
+
+def visual_restart() -> dict:
+    """Кнопка возврата при истёкшей сессии визуала."""
+    return _keyboard([[VISUAL_RESTART_BUTTON], [("⬅️ В меню", "menu")]])
 
 
 def no_plan_menu() -> dict:

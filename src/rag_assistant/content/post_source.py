@@ -9,6 +9,16 @@ from zoneinfo import ZoneInfo
 
 from ..config import PROJECT_TIMEZONE
 from ..knowledge.locations import parse_locations
+from .dates import (
+    DAY_AFTER_TOMORROW_PHRASES,
+    MONTHS_GENITIVE,
+    TOMORROW_PHRASES,
+    TODAY_PHRASES,
+    normalize_date_text,
+    project_today,
+    resolve_date,
+)
+from .safety import FREE_SLOTS_FORMAT
 from .validators import WEEKDAY_NAMES
 
 POST_SOURCE_PLAN = "plan"
@@ -16,6 +26,7 @@ POST_SOURCE_IDEA = "idea"
 POST_SOURCE_UNSUPPORTED = "unsupported"
 ROW_STATUS_DRAFT = "draft"
 ROW_STATUS_APPROVED = "approved"
+FREE_SLOTS_TOPIC = "Свободные окна"
 PAST_DATE_GRACE_DAYS = 0
 
 MONTHS_GENITIVE = {
@@ -31,22 +42,6 @@ MONTHS_GENITIVE = {
     10: "октября",
     11: "ноября",
     12: "декабря",
-}
-TODAY_PHRASES = {
-    "",
-    "по плану",
-    "план",
-    "на сегодня",
-    "сегодня",
-    "пост по плану",
-    "пост на сегодня",
-    "по плану на сегодня",
-}
-TOMORROW_PHRASES = {
-    "на завтра",
-    "завтра",
-    "пост на завтра",
-    "по плану на завтра",
 }
 NEXT_PHRASES = {
     "следующий пост",
@@ -146,67 +141,13 @@ class PostRequest:
     raw: str = ""
 
 
-def project_today(now=None) -> date:
-    """Сегодняшняя дата в часовом поясе проекта."""
-    zone = ZoneInfo(PROJECT_TIMEZONE)
-    moment = now or datetime.now(timezone.utc)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(zone).date()
-
-
 def _normalize(text: object) -> str:
     return " ".join(str(text or "").lower().replace("ё", "е").split())
 
 
-def _month_number(name: str):
-    for number, title in MONTHS_GENITIVE.items():
-        if title == name:
-            return number
-    return None
-
-
-def _make_date(day: int, month: int, year, today: date):
-    if day < 1 or day > 31 or month < 1 or month > 12:
-        return None
-    try:
-        candidate = date(year if year else today.year, month, day)
-    except ValueError:
-        return None
-    if year is None and candidate < today - timedelta(days=PAST_DATE_GRACE_DAYS):
-        try:
-            candidate = date(today.year + 1, month, day)
-        except ValueError:
-            return None
-    return candidate
-
-
 def parse_target_date(text: str, *, today: date):
-    """Дата из фраз «сегодня», «завтра», «на 11 декабря», «11.12.2026»."""
-    normalized = _normalize(text)
-    if normalized in TODAY_PHRASES:
-        return today
-    if normalized in TOMORROW_PHRASES:
-        return today + timedelta(days=1)
-    for pattern in _NAME_DATE_PATTERNS:
-        match = pattern.fullmatch(normalized)
-        if match is None:
-            continue
-        day = int(match.group(1))
-        month = _month_number(match.group(2))
-        if month is None:
-            return None
-        year = int(match.group(3)) if match.group(3) else None
-        return _make_date(day, month, year, today)
-    for pattern in _NUMERIC_DATE_PATTERNS:
-        match = pattern.fullmatch(normalized)
-        if match is None:
-            continue
-        day = int(match.group(1))
-        month = int(match.group(2))
-        year = int(match.group(3)) if match.group(3) else None
-        return _make_date(day, month, year, today)
-    return None
+    """Дата из фраз «сегодня», «завтра», «послезавтра», «на 11 декабря», «11.12.2026»."""
+    return resolve_date(text, today=today)
 
 
 def _plan_date_from_service_words(normalized: str, *, today: date):
@@ -319,6 +260,37 @@ def build_idea_row(
         "topic": " ".join(str(idea).split()),
         "idea": "",
         "free_slots": "",
+        "status": ROW_STATUS_DRAFT,
+        "publication_id": "",
+        "notes": "",
+    }
+
+
+def build_free_slots_row(
+    location_id: str,
+    *,
+    date_value: date,
+    free_slots_text: str,
+    format_name: str = "",
+) -> dict:
+    """Строка-основание для публикации «Свободные окошки» из отчёта по занятости.
+
+    В листы не пишется: ``plan_id`` пустой. ``free_slots`` хранит подтверждённые
+    окна — по ним Content Quality Gate сверяет время в тексте публикации.
+    """
+    iso = date_value.isoformat()
+    windows = str(free_slots_text or "").strip()
+    return {
+        "plan_id": "",
+        "location_id": location_id,
+        "period_start": iso,
+        "period_end": iso,
+        "date": iso,
+        "day_of_week": WEEKDAY_NAMES[date_value.weekday()],
+        "format": format_name or FREE_SLOTS_FORMAT,
+        "topic": FREE_SLOTS_TOPIC,
+        "idea": " ".join(windows.split()),
+        "free_slots": windows,
         "status": ROW_STATUS_DRAFT,
         "publication_id": "",
         "notes": "",
