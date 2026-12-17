@@ -73,6 +73,36 @@ VISUAL_ANOTHER_TEXT_MARKERS = (
 )
 
 
+# Просьба подготовить визуал к уже готовому черновику:
+# «сделай/подготовь/сформируй визуал/картинку к этому посту».
+VISUAL_REQUEST_OBJECT_MARKERS = (
+    "визуал",
+    "картинк",
+    "изображени",
+    "креатив",
+)
+VISUAL_REQUEST_VERB_MARKERS = (
+    "сделай",
+    "сделать",
+    "сделаем",
+    "подготовь",
+    "подготовить",
+    "подготовим",
+    "сформируй",
+    "сформировать",
+    "сформируем",
+    "сгенерируй",
+    "сгенерировать",
+    "нужно",
+    "надо",
+    "добавь",
+    "добавить",
+    "прикрепи",
+    "прикрепить",
+    "хочу",
+)
+
+
 def visual_action(data: str) -> str | None:
     """Действие по callback_data или ``None``, если это не кнопка визуала."""
     return VISUAL_ACTIONS.get(str(data or ""))
@@ -98,6 +128,18 @@ def parse_visual_answer(text: str) -> str | None:
     if any(marker in normalized for marker in VISUAL_GENERATE_TEXT_MARKERS):
         return "generate"
     return None
+
+
+def is_visual_request(text: str) -> bool:
+    """True для фразы «сделай/подготовь/сформируй визуал/картинку к посту»."""
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return False
+    has_object = any(
+        marker in normalized for marker in VISUAL_REQUEST_OBJECT_MARKERS
+    )
+    has_verb = any(marker in normalized for marker in VISUAL_REQUEST_VERB_MARKERS)
+    return has_object and has_verb
 
 
 def looks_like_visual_answer(text: str) -> bool:

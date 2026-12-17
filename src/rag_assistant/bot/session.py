@@ -47,6 +47,8 @@ class Session:
     pending_visual_location: str | None = None
     visual_template_found: bool = False
     visual_generated: bool = False
+    # «Утверждаю, нужно сформировать визуал»: после визуала сразу утвердить.
+    pending_visual_approve: bool = False
     user_visual_paths: list = field(default_factory=list)
 
     def reset(self) -> None:
@@ -79,6 +81,7 @@ class Session:
         self.pending_visual_location = None
         self.visual_template_found = False
         self.visual_generated = False
+        self.pending_visual_approve = False
         self.user_visual_paths = []
 
 

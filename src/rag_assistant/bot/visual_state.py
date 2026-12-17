@@ -13,7 +13,7 @@ from typing import Callable
 VISUAL_STATE_TTL = timedelta(minutes=30)
 VISUAL_STAGE_QUESTION = "question"
 VISUAL_STAGE_DRAFT = "draft"
-VISUAL_ACTIONS = ("post", "draft", "free_slots")
+VISUAL_ACTIONS = ("post", "draft", "free_slots", "current")
 
 
 @dataclass(frozen=True)

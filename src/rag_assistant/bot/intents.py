@@ -9,12 +9,14 @@ from datetime import date
 from ..content.dates import normalize_date_text, resolve_date
 from ..knowledge.locations import LOCATION_TK, LOCATION_ZH_L, LOCATION_ZH_S
 
+# Порядок важен: «черновик» раньше «пост», «проверь» и «идеи» раньше «пост»,
+# «по плану» — маркер «Готового поста», а «идеи по плану» — режим идей.
 MODE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("draft", ("черновик", "чернови", "драфт", "набросок")),
+    ("check", ("проверь", "проверка", "проверить")),
+    ("ideas", ("идеи", "идею", "идей")),
     ("post", ("готовый пост", "готовый", "по плану", "сделай пост", "пост на", "пост про", "пост")),
-    ("plan", ("контент-план", "контент план", "составь план", "план на", "неделю", "месяц")),
-    ("ideas", ("идеи", "идею", "идеи по плану")),
-    ("check", ("проверь", "проверка", "проверить текст")),
+    ("plan", ("контент-план", "контент план", "составь план", "план на", "план", "неделю", "месяц")),
     ("quick", ("быстрый запрос", "быстрый")),
 )
 LOCATION_CLUE_MARKERS = (
@@ -24,6 +26,15 @@ LOCATION_CLUE_MARKERS = (
     "мед",
 )
 ZH_AMBIGUITY_MARKERS = ("жидкий хлеб", "жидкого хлеба", "жидком хлебе", "жидкому хлебу")
+TK_LOCATION_MARKERS = (
+    "точка красоты",
+    "точки красоты",
+    "точке красоты",
+    "точку красоты",
+    "точкой красоты",
+    "для салона",
+    "в салоне",
+)
 
 
 @dataclass(frozen=True)
@@ -52,28 +63,58 @@ def detect_mode(text: str) -> str | None:
     return None
 
 
+def _first_index(normalized: str, markers: tuple[str, ...]) -> int | None:
+    """Первая позиция одного из маркеров в тексте (или ``None``)."""
+    positions = [normalized.find(marker) for marker in markers]
+    found = [position for position in positions if position >= 0]
+    return min(found) if found else None
+
+
+def _location_mentions(normalized: str) -> list[tuple[int, str | None, bool]]:
+    """Все упоминания локаций во фразе: (позиция, id локации, неоднозначность)."""
+    mentions: list[tuple[int, str | None, bool]] = []
+    l_position = _first_index(normalized, ("лукьянов",))
+    if l_position is not None:
+        mentions.append((l_position, LOCATION_ZH_L, False))
+    s_position = _first_index(normalized, ("скрипов",))
+    if s_position is not None:
+        mentions.append((s_position, LOCATION_ZH_S, False))
+    ambiguous_position = _first_index(normalized, ZH_AMBIGUITY_MARKERS)
+    if ambiguous_position is not None:
+        mentions.append((ambiguous_position, None, True))
+    tk_markers = TK_LOCATION_MARKERS
+    if "что нового" in normalized:
+        # «что нового в салоне» — вопрос о салоне вообще, а не выбор локации.
+        tk_markers = tuple(
+            marker for marker in TK_LOCATION_MARKERS if marker != "в салоне"
+        )
+    tk_position = _first_index(normalized, tk_markers)
+    if "точк" in normalized and "красот" in normalized:
+        candidate = min(normalized.find("точк"), normalized.find("красот"))
+        tk_position = candidate if tk_position is None else min(tk_position, candidate)
+    if tk_position is not None:
+        mentions.append((tk_position, LOCATION_TK, False))
+    tk_match = re.search(r"\btk\b", normalized)
+    if tk_match is not None:
+        mentions.append((tk_match.start(), LOCATION_TK, False))
+    return mentions
+
+
 def detect_location(text: str) -> tuple[str | None, bool]:
-    """Локация по фразе; второй элемент — неоднозначность («жидкий хлеб» без деревни)."""
+    """Локация по фразе; второй элемент — неоднозначность («жидкий хлеб» без деревни).
+
+    При уточнении («точнее», «нет, имею в виду», «а именно») побеждает
+    последняя названная локация: «для Лукьянова, точнее Скрипова» → Скрипово.
+    """
     normalized = _normalize(text)
     if not normalized:
         return None, False
-    if "лукьяново" in normalized or "лукьянов" in normalized:
-        return LOCATION_ZH_L, False
-    if "скрипово" in normalized or "скрипов" in normalized:
-        return LOCATION_ZH_S, False
-    if any(marker in normalized for marker in ZH_AMBIGUITY_MARKERS):
-        return None, True
-    if (
-        "точк" in normalized and "красот" in normalized
-        or "точке красоты" in normalized
-        or "точку красоты" in normalized
-        or "точки красоты" in normalized
-        or "для салона" in normalized
-        or ("в салоне" in normalized and "что нового" not in normalized)
-        or re.search(r"\btk\b", normalized) is not None
-    ):
-        return LOCATION_TK, False
-    return None, False
+    mentions = _location_mentions(normalized)
+    if not mentions:
+        return None, False
+    mentions.sort(key=lambda item: item[0])
+    _position, location_id, ambiguous = mentions[-1]
+    return location_id, ambiguous
 
 
 def parse_voice_intent(text: str, *, today: date) -> VoiceIntent:
