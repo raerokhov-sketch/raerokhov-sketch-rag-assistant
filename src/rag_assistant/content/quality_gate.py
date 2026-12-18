@@ -726,6 +726,116 @@ def check_policy_text(
     return issues
 
 
+# Медицинские обещания: отдельный класс утверждений. Допустимы только при
+# прямом наличии формулировки в подтверждённых фактах локации.
+MEDICAL_CLAIM_MARKERS: tuple[str, ...] = (
+    "антисептическ",
+    "помогает при простуд",
+    "лечит",
+    "лечебн",
+    "целебн",
+    "улучшает кровообращ",
+    "очищает дыхательные пути",
+    "детокс",
+    "противовирусн",
+    "омолаж",
+)
+_MEDICAL_IMMUNITY = re.compile(
+    r"укрепля\w*[^.!?]{0,40}?иммунитет|иммунитет[^.!?]{0,40}?укрепля",
+    re.IGNORECASE,
+)
+
+
+def _facts_claim_text(facts: Facts) -> str:
+    """Все подтверждённые строки фактов — для проверки прямого совпадения."""
+    values: list[str] = [
+        str(value)
+        for key, value in (facts.profile or {}).items()
+        if key != "location_id"
+    ]
+    for row in (*facts.services, *facts.products, *facts.promotions, *facts.topics):
+        values.extend(
+            str(row.get(key, ""))
+            for key in (
+                "entity_name",
+                "category",
+                "subcategory",
+                "producer",
+                "conditions",
+                "restrictions",
+                "idea",
+            )
+        )
+    values.extend(str(item) for item in facts.cta)
+    values.extend(str(tag) for tag, _geo in facts.hashtags)
+    values.append(str(facts.season_note or ""))
+    return _normalize("\n".join(values))
+
+
+def _medical_claim_covered_by_policy(
+    policy: ContentPolicy, text: str, trigger: str
+) -> bool:
+    """Триггер уже запрещён политикой — не дублируем замечание."""
+    for claim in (*policy.forbidden_claims, *policy.forbidden_phrases):
+        claim_norm = _normalize(claim)
+        if not claim_norm or claim_norm not in text:
+            continue
+        if trigger in claim_norm or claim_norm in trigger:
+            return True
+    for pattern in policy.forbidden_regex:
+        try:
+            match = re.search(pattern, text, re.IGNORECASE)
+        except re.error:
+            continue
+        if match and trigger in _normalize(match.group(0)):
+            return True
+    return False
+
+
+def check_medical_claims(
+    draft: PostDraft,
+    facts: Facts,
+    policy: ContentPolicy,
+) -> list[ValidationIssue]:
+    """Медицинские обещания без прямого подтверждения в базе фактов."""
+    text = _normalize(
+        f"{draft.title}\n{draft.text}\n{draft.cta}\n{draft.hashtags}"
+    )
+    if not text:
+        return []
+    facts_text = _facts_claim_text(facts)
+    issues: list[ValidationIssue] = []
+    seen: set[str] = set()
+
+    def add(value: str, trigger: str) -> None:
+        if value in seen:
+            return
+        seen.add(value)
+        if _medical_claim_covered_by_policy(policy, text, trigger):
+            return
+        issues.append(
+            ValidationIssue(
+                layer="factual",
+                severity="error",
+                code="medical_claim",
+                message=(
+                    "Медицинское утверждение без подтверждения в базе фактов: "
+                    f"«{value}». Уберите обещание или добавьте факт."
+                ),
+                evidence=value,
+            )
+        )
+
+    for marker in MEDICAL_CLAIM_MARKERS:
+        if marker in text and marker not in facts_text:
+            add(marker, marker)
+    for match in _MEDICAL_IMMUNITY.finditer(text):
+        value = " ".join(match.group(0).split())
+        if value not in facts_text:
+            add(value, "иммунитет")
+    return issues
+
+
 def _protected_caps_words(facts: Facts | None) -> frozenset[str]:
     """Собирает слова названий из базы знаний, которые не считаются КАПСом.
 
@@ -1098,6 +1208,7 @@ def validate_post_draft(
     issues.extend(check_entity_names(draft, facts, policy))
     issues.extend(check_location(draft, plan_row, facts, policy))
     issues.extend(check_policy_text(draft, policy))
+    issues.extend(check_medical_claims(draft, facts, policy))
     issues.extend(check_supply(draft, policy, require_supply_note))
     issues.extend(check_free_slots(draft, plan_row, policy))
     issues.extend(

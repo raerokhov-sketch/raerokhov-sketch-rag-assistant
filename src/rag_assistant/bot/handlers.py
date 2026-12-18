@@ -15,6 +15,7 @@ from ..content.drafts import (
     POST_DRAFTS_DIR,
     POST_SOURCE_MODE_IDEA,
     POST_SOURCE_MODE_PLAN,
+    POST_STATUS_APPROVED,
     load_post_draft,
     save_post_draft,
 )
@@ -593,6 +594,20 @@ def _draft_visual_applied(draft) -> bool:
     return bool(source) and source != SOURCE_NONE
 
 
+def _parse_utc_datetime(value: object) -> datetime | None:
+    """ISO-строка с датой-временем в UTC (для TTL ``last_approved``)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _post_edit_requested(text: str) -> bool:
     """True, если фраза явно похожа на правку черновика («перепиши», «короче»)."""
     normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
@@ -1147,7 +1162,6 @@ class TelegramBot:
             session.mode = mode
             session.location_id = None
             session.awaiting_text = False
-            session.last_approved = None
             session.deferred_request = None
             return [
                 *replies,
@@ -1169,7 +1183,6 @@ class TelegramBot:
                 warning = self._drop_pending_post(int(chat_id), session)
                 if warning:
                     replies.append(OutgoingMessage(int(chat_id), warning))
-                session.last_approved = None
             session.location_id = location_id
             deferred = session.deferred_request
             session.deferred_request = None
@@ -1280,6 +1293,39 @@ class TelegramBot:
                     keyboards.main_menu(),
                 )
             ]
+        if data == "post:other_date":
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    int(chat_id),
+                    POST_OTHER_DATE_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        if data == "post:approved_visual":
+            session.awaiting_text = True
+            return self._handle_visual_request(
+                int(chat_id), session, "Сделай визуал к утверждённому посту"
+            )
+        if data == "post:new_date":
+            row = dict(session.pending_post_plan or {})
+            if not row:
+                return [
+                    OutgoingMessage(
+                        int(chat_id),
+                        POST_NO_PLAN_TEXT,
+                        keyboards.no_plan_menu(),
+                    )
+                ]
+            session.pending_post_plan = None
+            session.allow_approved_date = True
+            try:
+                writer = self._writer_factory()
+                return self._generate_ready_post(
+                    int(chat_id), session, row, writer=writer
+                )
+            finally:
+                session.allow_approved_date = False
 
         return [
             OutgoingMessage(
@@ -1340,15 +1386,15 @@ class TelegramBot:
             return []
 
     def _handle_post_request(self, chat_id: int, session, location_id: str, text: str):
-        if self._visual_gate and not session.visual_mode:
-            return self._ask_visual_question(
-                chat_id,
-                session,
-                action="post",
-                location_id=location_id,
-                text=text,
-            )
         if _free_slots_requested(text):
+            if self._visual_gate and not session.visual_mode:
+                return self._ask_visual_question(
+                    chat_id,
+                    session,
+                    action="post",
+                    location_id=location_id,
+                    text=text,
+                )
             return self._start_free_slots_post(chat_id, session, location_id, text)
         request = detect_post_request(text, today=self._today())
         if request.kind == POST_SOURCE_UNSUPPORTED:
@@ -1358,15 +1404,32 @@ class TelegramBot:
                 )
             ]
         if self._writer_factory is None:
+            if self._visual_gate and not session.visual_mode:
+                return self._ask_visual_question(
+                    chat_id,
+                    session,
+                    action="post",
+                    location_id=location_id,
+                    text=text,
+                )
             return self._run(
                 chat_id,
                 lambda: self.assistant.post(location_id, request.idea or text),
                 session,
             )
         if request.kind == POST_SOURCE_IDEA:
+            if self._visual_gate and not session.visual_mode:
+                return self._ask_visual_question(
+                    chat_id,
+                    session,
+                    action="post",
+                    location_id=location_id,
+                    text=text,
+                )
             return self._start_idea_post(
                 chat_id, session, location_id, request.idea
             )
+        # Запрос по дате: «уже утверждён» проверяется до вопроса о визуале.
         return self._start_plan_post(chat_id, session, location_id, request)
 
     def _today(self):
@@ -1409,13 +1472,118 @@ class TelegramBot:
         request = detect_post_request(text, today=self._today())
         return request.kind == POST_SOURCE_PLAN
 
-    @staticmethod
-    def _approved_draft(session):
-        """Черновик последнего утверждённого поста (для визуала к нему)."""
+    def _approved_draft(self, session):
+        """Черновик последнего утверждённого поста (для визуала к нему).
+
+        ``last_approved`` живёт 24 часа с момента утверждения. Если в сессии
+        его нет (например, бот перезапускался), берём последний утверждённый
+        черновик этой локации из JSON-файлов публикаций.
+        """
         info = getattr(session, "last_approved", None)
-        if not isinstance(info, dict):
+        now = datetime.now(timezone.utc)
+        if isinstance(info, dict):
+            approved_at = _parse_utc_datetime(info.get("approved_at"))
+            if approved_at is not None and now - approved_at <= LAST_APPROVED_TTL:
+                draft = info.get("draft")
+                if draft is not None:
+                    return draft
+            session.last_approved = None
+        fallback = self._latest_approved_draft(session, now)
+        if fallback is None:
             return None
-        return info.get("draft")
+        draft, payload = fallback
+        approved_at = _parse_utc_datetime(
+            payload.get("approved_at") or payload.get("saved_at")
+        ) or now
+        session.last_approved = {
+            "publication_id": str(
+                payload.get("publication_id", "") or draft.publication_id
+            ),
+            "location_id": str(getattr(draft, "location_id", "") or ""),
+            "format": str(getattr(draft, "format", "") or ""),
+            "visual_description": str(
+                getattr(draft, "visual_description", "") or ""
+            ),
+            "approved_at": approved_at.isoformat(),
+            "draft": draft,
+        }
+        return draft
+
+    def _latest_approved_draft(self, session, now: datetime):
+        """Последняя утверждённая публикация из листа 12 и JSON черновиков."""
+        location_id = str(getattr(session, "location_id", "") or "").strip()
+        allowed_ids: set[str] = set()
+        if self._writer_factory is not None:
+            try:
+                rows = list(self._writer_factory().read_plans())
+            except Exception:
+                rows = []
+            for row in rows:
+                if str(row.get("status", "")).strip().lower() != POST_STATUS_APPROVED:
+                    continue
+                row_location = str(row.get("location_id", "")).strip()
+                if location_id and row_location != location_id:
+                    continue
+                publication_id = str(row.get("publication_id", "")).strip()
+                if publication_id:
+                    allowed_ids.add(publication_id)
+        directory = Path(POST_DRAFTS_DIR)
+        if not directory.is_dir():
+            return None
+        latest = None
+        latest_at: datetime | None = None
+        for path in directory.glob("*.json"):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            publication_id = str(payload.get("publication_id", "")).strip()
+            status = str(payload.get("status", "")).strip().lower()
+            if publication_id not in allowed_ids and status != POST_STATUS_APPROVED:
+                continue
+            if (
+                location_id
+                and str(payload.get("location_id", "")).strip() != location_id
+            ):
+                continue
+            approved_at = _parse_utc_datetime(
+                payload.get("approved_at") or payload.get("saved_at")
+            )
+            if approved_at is None or now - approved_at > LAST_APPROVED_TTL:
+                continue
+            if latest_at is not None and approved_at <= latest_at:
+                continue
+            try:
+                draft = load_post_draft(path)
+            except Exception:
+                continue
+            latest = (draft, payload)
+            latest_at = approved_at
+        return latest
+
+    def _remember_approved_row(self, session, row: dict) -> None:
+        """Запоминает утверждённую строку плана для визуала к её публикации."""
+        publication_id = str(row.get("publication_id", "") or "").strip()
+        if not publication_id:
+            return
+        try:
+            draft = load_post_draft(Path(POST_DRAFTS_DIR) / f"{publication_id}.json")
+        except Exception:
+            return
+        session.last_approved = {
+            "publication_id": publication_id,
+            "location_id": str(getattr(draft, "location_id", "") or ""),
+            "format": str(getattr(draft, "format", "") or ""),
+            "visual_description": str(
+                getattr(draft, "visual_description", "") or ""
+            ),
+            "approved_at": datetime.now(timezone.utc)
+            .replace(microsecond=0)
+            .isoformat(),
+            "draft": draft,
+        }
 
     def _ask_visual_question(
         self, chat_id: int, session, *, action: str, location_id: str, text: str
@@ -1577,6 +1745,8 @@ class TelegramBot:
         updated = outcome.draft
         self._save_approved_draft_visual(session, updated)
         self._remember_draft_visual_state(chat_id, updated, session)
+        # Визуал применён к утверждённому посту — цель «визуал к посту» закрыта.
+        session.last_approved = None
         replies: list[OutgoingMessage] = []
         for index, (message_text, markup) in enumerate(outcome.extra_messages):
             replies.append(
@@ -2051,19 +2221,30 @@ class TelegramBot:
             ]
         row = dict(candidates[0])
         status = str(row.get("status", "")).strip().lower()
-        if status not in {"", "draft"}:
+        if status not in {"", "draft"} and not session.allow_approved_date:
             session.awaiting_text = True
+            # Дата занята: сначала сообщаем об этом, визуал не спрашиваем.
+            session.pending_post_plan = row
+            self._remember_approved_row(session, row)
             return [
                 OutgoingMessage(
                     chat_id,
                     POST_APPROVED_TEXT.format(
                         plan_id=row.get("plan_id", "")
                     ),
-                    keyboards.after_reply_menu(),
+                    keyboards.approved_post_actions(),
                 )
             ]
         if not status:
             row["status"] = "draft"
+        if self._visual_gate and not session.visual_mode:
+            return self._ask_visual_question(
+                chat_id,
+                session,
+                action="post",
+                location_id=location_id,
+                text=request.raw,
+            )
         return self._generate_ready_post(chat_id, session, row, writer=writer)
 
     def _start_idea_post(self, chat_id: int, session, location_id: str, idea: str):
@@ -2443,8 +2624,10 @@ class TelegramBot:
                 )
             ]
         approved_draft = session.pending_post
+        approved_at = datetime.now(timezone.utc).replace(microsecond=0)
         session.reset()
-        # Визуал к последнему утверждённому посту доступен до смены режима/локации.
+        # Визуал к последнему утверждённому посту доступен до нового
+        # утверждения, применения визуала или истечения TTL (24 часа).
         session.last_approved = {
             "publication_id": str(record["publication_id"]),
             "location_id": str(getattr(approved_draft, "location_id", "") or ""),
@@ -2452,6 +2635,7 @@ class TelegramBot:
             "visual_description": str(
                 getattr(approved_draft, "visual_description", "") or ""
             ),
+            "approved_at": approved_at.isoformat(),
             "draft": approved_draft,
         }
         return [

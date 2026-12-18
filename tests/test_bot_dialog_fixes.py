@@ -1379,5 +1379,171 @@ class StaleVisualButtonTests(unittest.TestCase):
         self.assertIsNotNone(bot._visual_states.get(CHAT_ID))
 
 
+class ApprovedPostLifetimeTests(unittest.TestCase):
+    """Пункт 16: last_approved переживает смену режима/локации и меню."""
+
+    def _approve_last_post(self):
+        bot, generator = _visual_bot()
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            bot.handle(_msg("предоставлю материалы"))
+        with _env(), patch(
+            "rag_assistant.bot.handlers.approve_post",
+            side_effect=lambda draft, writer, **kwargs: {
+                "publication_id": draft.publication_id
+            },
+        ):
+            approved = bot.handle(_msg("утверждаю"))
+        self.assertIn("Пост утверждён", approved[0].text)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertIsNotNone(session.last_approved)
+        return bot, generator, session
+
+    def test_last_approved_survives_mode_and_location_change(self) -> None:
+        bot, _generator, session = self._approve_last_post()
+        self.assertEqual(session.last_approved["location_id"], "TK")
+
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:ZH_L"))
+        with _env():
+            messages = bot.handle(_msg("Сделай визуал к готовому посту"))
+
+        self.assertIn(VISUAL_QUESTION_TEXT, messages[0].text)
+        self.assertEqual(session.last_approved["location_id"], "TK")
+
+    def test_last_approved_survives_menu_open(self) -> None:
+        bot, _generator, _session = self._approve_last_post()
+
+        bot.handle(_cb("menu"))
+        with _env():
+            messages = bot.handle(_msg("Сделай визуал к готовому посту"))
+
+        self.assertIn(VISUAL_QUESTION_TEXT, messages[0].text)
+
+    def test_last_approved_expires_after_25_hours(self) -> None:
+        bot, _generator, session = self._approve_last_post()
+        session.last_approved["approved_at"] = (
+            datetime.now(timezone.utc) - timedelta(hours=25)
+        ).isoformat()
+
+        with _env():
+            messages = bot.handle(_msg("Сделай визуал к готовому посту"))
+
+        self.assertEqual(messages[0].text, VISUAL_NEEDS_DRAFT_TEXT)
+        self.assertIsNone(session.last_approved)
+
+
+class ApprovedDateBeforeVisualTests(unittest.TestCase):
+    """Пункт 17: «уже утверждён» раньше вопроса о визуале."""
+
+    def test_approved_date_reported_without_visual_question(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        draft = valid_post_tk(
+            plan_id="plan-approved",
+            date="2026-12-19",
+            topic="Утверждённая тема",
+            title="Утверждённая тема",
+        )
+        real_save_post_draft(draft, directory=Path(directory.name))
+        row = dict(
+            _plan_row_for("plan-approved", "2026-12-19", "Утверждённая тема")
+        )
+        row["status"] = "approved"
+        row["publication_id"] = draft.publication_id
+        bot, _generator = _visual_bot(rows=[row])
+        moment = datetime(2026, 12, 18, 16, 9, tzinfo=timezone.utc)
+
+        with patch(
+            "rag_assistant.bot.handlers.POST_DRAFTS_DIR", Path(directory.name)
+        ), _freeze_today(moment), _env():
+            bot.handle(_cb("mode:post"))
+            bot.handle(_cb("loc:TK"))
+            messages = bot.handle(_msg("На завтра"))
+
+            self.assertIn("уже утверждён", messages[0].text)
+            self.assertNotIn(VISUAL_QUESTION_TEXT, messages[0].text)
+            markup = str(messages[0].reply_markup)
+            for data in (
+                "post:other_date",
+                "post:approved_visual",
+                "post:new_date",
+            ):
+                self.assertIn(data, markup)
+
+            question = bot.handle(_cb("post:approved_visual"))
+
+        self.assertIn(VISUAL_QUESTION_TEXT, question[0].text)
+
+
+class MedicalClaimGateTests(unittest.TestCase):
+    """Пункт 20: медицинские обещания без подтверждения — rejected."""
+
+    def _validate(self, text: str, facts):
+        from quality_fixtures import (
+            PLAN_ZH,
+            good_judge,
+            plan_row,
+            valid_post_zh,
+        )
+
+        from rag_assistant.content.quality_gate import validate_post_draft
+
+        return validate_post_draft(
+            valid_post_zh(text=text),
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts,
+            judge=good_judge,
+            today=date(2026, 12, 1),
+        )
+
+    def test_cold_help_claim_is_rejected(self) -> None:
+        from quality_fixtures import ZH_TEXT, facts_zh
+
+        report = self._validate(
+            f"{ZH_TEXT} Наш напиток помогает при простудах.", facts_zh()
+        )
+
+        self.assertEqual(report.decision, "rejected")
+        codes = {(issue.code, issue.severity) for issue in report.issues}
+        self.assertIn(("medical_claim", "error"), codes)
+
+    def test_antiseptic_claim_is_rejected(self) -> None:
+        from quality_fixtures import ZH_TEXT, facts_zh
+
+        report = self._validate(
+            f"{ZH_TEXT} Эвкалиптовый веник известен антисептическими свойствами.",
+            facts_zh(),
+        )
+
+        self.assertEqual(report.decision, "rejected")
+        codes = {issue.code for issue in report.issues}
+        self.assertIn("medical_claim", codes)
+
+    def test_plain_broom_price_is_approved(self) -> None:
+        from dataclasses import replace
+
+        from quality_fixtures import ZH_TEXT, facts_zh
+
+        facts = replace(
+            facts_zh(),
+            products=(
+                *facts_zh().products,
+                {
+                    "entity_name": "Веник для бани берёзовый",
+                    "price_value": 550,
+                    "category": "веники",
+                },
+            ),
+        )
+        report = self._validate(f"{ZH_TEXT} Берёзовый веник, 550 ₽.", facts)
+
+        self.assertEqual(report.decision, "approve")
+        codes = {issue.code for issue in report.issues}
+        self.assertNotIn("medical_claim", codes)
+
+
 if __name__ == "__main__":
     unittest.main()
