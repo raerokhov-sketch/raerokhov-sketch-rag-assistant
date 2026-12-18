@@ -4,8 +4,9 @@
 """
 
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import json
 import re
 
 from ..knowledge.locations import LOCATION_NAMES, LOCATION_TK
@@ -14,6 +15,7 @@ from ..content.drafts import (
     POST_DRAFTS_DIR,
     POST_SOURCE_MODE_IDEA,
     POST_SOURCE_MODE_PLAN,
+    load_post_draft,
     save_post_draft,
 )
 from ..content.free_slots import (
@@ -236,6 +238,11 @@ VISUAL_ACTION_CURRENT = "current"
 # Визуал к последнему утверждённому посту (активного черновика нет).
 VISUAL_ACTION_APPROVED = "approved"
 VISUAL_ALREADY_CHOSEN_TEXT = "Визуал для этого поста уже выбран"
+# Повторная просьба о визуале, когда визуал уже выбран (пункт 18).
+VISUAL_ALREADY_CHOSEN_QUESTION = "Визуал уже выбран ({label}). Изменить?"
+VISUAL_KEPT_TEXT = "Хорошо, оставляю выбранный визуал."
+# Жизнь last_approved — 24 часа.
+LAST_APPROVED_TTL = timedelta(hours=24)
 VISUAL_GENERATED_TEXT = (
     "Картинка сгенерирована: {name} ({model}, {size}). "
     "Нажмите «Другая картинка», чтобы получить новый вариант."
@@ -376,6 +383,10 @@ POST_NO_PLAN_TEXT = (
 POST_APPROVED_TEXT = (
     "На эту дату пост уже утверждён (строка {plan_id}). "
     "Пришлите идею или выберите другую дату."
+)
+POST_OTHER_DATE_TEXT = "Пришлите другую дату — например, «на завтра» или «на 20 декабря»."
+POST_APPROVED_NO_POST_TEXT = (
+    "Утверждённого поста для визуала нет. Сначала подготовьте и утвердите пост."
 )
 POST_MULTIPLE_TEXT = "На эту дату несколько строк плана. Выберите нужную:"
 POST_READ_ERROR = (

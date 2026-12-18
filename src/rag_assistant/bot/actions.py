@@ -16,6 +16,8 @@ VISUAL_DRAFT_BUTTONS: tuple[tuple[str, str], ...] = (
     ("🔁 Другая картинка", "visual:another"),
 )
 VISUAL_RESTART_BUTTON: tuple[str, str] = ("🔄 Начать заново", "visual:restart")
+VISUAL_CHANGE_BUTTON: tuple[str, str] = ("Изменить", "visual:change")
+VISUAL_KEEP_BUTTON: tuple[str, str] = ("Оставить", "visual:keep")
 
 VISUAL_CHOICE_ACTIONS = {
     "visual:own": "own",
@@ -27,10 +29,14 @@ VISUAL_DRAFT_ACTIONS = {
     "visual:another": "another",
 }
 VISUAL_RESTART_ACTION = "restart"
+VISUAL_CHANGE_ACTION = "change"
+VISUAL_KEEP_ACTION = "keep"
 VISUAL_ACTIONS = {
     **VISUAL_CHOICE_ACTIONS,
     **VISUAL_DRAFT_ACTIONS,
     VISUAL_RESTART_BUTTON[1]: VISUAL_RESTART_ACTION,
+    VISUAL_CHANGE_BUTTON[1]: VISUAL_CHANGE_ACTION,
+    VISUAL_KEEP_BUTTON[1]: VISUAL_KEEP_ACTION,
 }
 VISUAL_CALLBACK_DATA = frozenset(VISUAL_ACTIONS)
 

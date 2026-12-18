@@ -1,8 +1,10 @@
 """Клавиатуры Telegram-бота: режимы, локации, периоды."""
 
 from .actions import (
+    VISUAL_CHANGE_BUTTON,
     VISUAL_CHOICE_BUTTONS,
     VISUAL_DRAFT_BUTTONS,
+    VISUAL_KEEP_BUTTON,
     VISUAL_RESTART_BUTTON,
 )
 from .client import TelegramClient  # noqa: F401  (единая точка импорта для бота)
@@ -130,6 +132,23 @@ def visual_actions(*, has_image: bool = False) -> dict:
 def visual_restart() -> dict:
     """Кнопка возврата при истёкшей сессии визуала."""
     return _keyboard([[VISUAL_RESTART_BUTTON], [("⬅️ В меню", "menu")]])
+
+
+def visual_confirm_change() -> dict:
+    """Вопрос «Визуал уже выбран. Изменить?»: кнопки «Изменить» и «Оставить»."""
+    return _keyboard([[VISUAL_CHANGE_BUTTON], [VISUAL_KEEP_BUTTON]])
+
+
+def approved_post_actions() -> dict:
+    """Действия, когда дата поста уже утверждена (пункт 17)."""
+    return _keyboard(
+        [
+            [("📅 Другая дата", "post:other_date")],
+            [("🖼 Визуал к утверждённому посту", "post:approved_visual")],
+            [("🆕 Новый пост на эту дату", "post:new_date")],
+            [("⬅️ В меню", "menu")],
+        ]
+    )
 
 
 def no_plan_menu() -> dict:
