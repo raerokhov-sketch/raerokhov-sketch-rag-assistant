@@ -233,6 +233,9 @@ VISUAL_NO_DRAFT_TEXT = "Нет черновика для генерации ка
 VISUAL_NEEDS_DRAFT_TEXT = "Сначала нужен черновик"
 VISUAL_STATE_SAVED_TEXT = "Визуал черновика обновлён."
 VISUAL_ACTION_CURRENT = "current"
+# Визуал к последнему утверждённому посту (активного черновика нет).
+VISUAL_ACTION_APPROVED = "approved"
+VISUAL_ALREADY_CHOSEN_TEXT = "Визуал для этого поста уже выбран"
 VISUAL_GENERATED_TEXT = (
     "Картинка сгенерирована: {name} ({model}, {size}). "
     "Нажмите «Другая картинка», чтобы получить новый вариант."
@@ -400,6 +403,22 @@ POST_CONFIRM_PREFIXES = ("утвержд", "подтвержд")
 POST_CONFIRM_WORD_FORMS = frozenset(
     {"утверждаю", "утверждаем", "подтверждаю", "подтверждаем", "утвердить"}
 )
+# Предупреждение при сбросе неутверждённого черновика (смена режима/локации).
+PENDING_POST_DROPPED_TEXT = "Черновик {publication_id} не утверждён и сброшен"
+# Явные признаки правки черновика: с ними фраза остаётся ответом по черновику.
+POST_EDIT_MARKERS = (
+    "перепиши",
+    "переписать",
+    "переделай",
+    "исправь",
+    "поправь",
+    "замени",
+    "убери",
+    "добавь",
+    "сократи",
+    "короче",
+    "измени",
+)
 # Просьбы подтвердить наличие после превью: фактов наличия в индексе нет.
 POST_STOCK_PHRASES = (
     "все товары в наличии",
@@ -561,6 +580,14 @@ def _draft_visual_applied(draft) -> bool:
     """Визуал черновика уже выбран (не пусто и не «не выбран»)."""
     source = str(getattr(draft, "visual_source", "") or "")
     return bool(source) and source != SOURCE_NONE
+
+
+def _post_edit_requested(text: str) -> bool:
+    """True, если фраза явно похожа на правку черновика («перепиши», «короче»)."""
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return False
+    return any(marker in normalized for marker in POST_EDIT_MARKERS)
 
 
 class TelegramBot:
@@ -881,20 +908,31 @@ class TelegramBot:
         recognised = OutgoingMessage(
             chat_id, f"{VOICE_RECOGNIZED_PREFIX}{text}"
         )
-        if text.startswith("/"):
+        if text.startswith("/") or visual_actions_registry.is_visual_request(text):
+            # Команды и просьба о визуале не меняют режим и локацию:
+            # «сделай визуал к готовому посту» — это визуал, а не «Готовый пост».
+            if not text.startswith("/"):
+                session.deferred_request = None
             return [recognised, *self._route_text(chat_id, session, text)]
         intent = parse_voice_intent(text, today=self._today())
         resolved: list[OutgoingMessage] = []
+        session.deferred_request = None
         if intent.mode and intent.mode != session.mode:
             # Режим из фразы важнее текущего: «сделай пост …» = «Готовый пост».
             # Локация сессии сохраняется, если во фразе она не названа.
+            warning = self._drop_pending_post(chat_id, session)
+            if warning:
+                resolved.append(OutgoingMessage(chat_id, warning))
             session.mode = intent.mode
             session.awaiting_text = False
             session.awaiting_post_confirmation = False
             session.awaiting_post_idea_confirmation = False
         if intent.location_ambiguous:
+            # «Жидкий хлеб» без деревни: запрос ждёт уточнения локации.
+            session.deferred_request = text
             return [
                 recognised,
+                *resolved,
                 OutgoingMessage(
                     chat_id,
                     VOICE_LOCATION_AMBIGUOUS_TEXT,
@@ -902,6 +940,10 @@ class TelegramBot:
                 ),
             ]
         if intent.location_id:
+            if intent.location_id != session.location_id:
+                warning = self._drop_pending_post(chat_id, session)
+                if warning:
+                    resolved.append(OutgoingMessage(chat_id, warning))
             session.location_id = intent.location_id
             resolved.append(
                 OutgoingMessage(
@@ -920,7 +962,9 @@ class TelegramBot:
                 ),
             ]
         if not session.location_id:
-            # Локация не выбрана и не названа — спрашиваем локацию, а не режим.
+            # Локация не выбрана и не названа — спрашиваем локацию, а не режим;
+            # запрос выполним сразу после выбора локации.
+            session.deferred_request = text
             return [
                 recognised,
                 *resolved,
@@ -946,9 +990,11 @@ class TelegramBot:
             ]
         command = text.split()[0].lower()
         if command in {"/start", "/menu", "/help"}:
+            self._visual_states.clear(chat_id)
             self._sessions.reset(chat_id)
             return [OutgoingMessage(chat_id, MENU_TEXT, keyboards.main_menu())]
         if command in {"/cancel", "/reset"}:
+            self._visual_states.clear(chat_id)
             self._sessions.reset(chat_id)
             return [
                 OutgoingMessage(
@@ -1005,7 +1051,27 @@ class TelegramBot:
             and session.pending_post
             and session.mode == "post"
         ):
-            return self._handle_post_confirmation_text(chat_id, session, text)
+            if not self._is_new_post_request(text):
+                return self._handle_post_confirmation_text(chat_id, session, text)
+            # Фраза с датой — новый запрос, а не правка текущего черновика:
+            # неутверждённый черновик сбрасываем и собираем новый.
+            warning = self._drop_pending_post(chat_id, session)
+            replies: list[OutgoingMessage] = []
+            if warning:
+                replies.append(OutgoingMessage(chat_id, warning))
+            if session.mode and session.location_id:
+                session.awaiting_text = True
+                return [
+                    *replies,
+                    *self._dispatch(
+                        chat_id, session.mode, session.location_id, text
+                    ),
+                ]
+            return replies or [
+                OutgoingMessage(
+                    chat_id, POST_CONFIRM_HINT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
         if (
             session.awaiting_post_idea_confirmation
             and session.mode == "post"
@@ -1016,6 +1082,8 @@ class TelegramBot:
             return self._dispatch(chat_id, session.mode, session.location_id, text)
 
         if session.mode and not session.location_id:
+            # Запрос ждёт выбора локации и выполнится сразу после неё.
+            session.deferred_request = text
             return [
                 OutgoingMessage(
                     chat_id,
@@ -1046,50 +1114,85 @@ class TelegramBot:
         if visual_actions_registry.is_visual_callback(data):
             return self._handle_visual_callback(int(chat_id), session, data)
         if data == "menu":
+            replies: list[OutgoingMessage] = []
+            if session.pending_post is not None:
+                warning = self._drop_pending_post(int(chat_id), session)
+                if warning:
+                    replies.append(OutgoingMessage(int(chat_id), warning))
             session.reset()
-            return [OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())]
+            return [
+                *replies,
+                OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu()),
+            ]
 
         if data.startswith("mode:"):
             mode = data.split(":", 1)[1]
             if mode not in MODES:
                 return [OutgoingMessage(int(chat_id), "Неизвестный режим.")]
+            replies: list[OutgoingMessage] = []
+            warning = self._drop_pending_post(int(chat_id), session)
+            if warning:
+                replies.append(OutgoingMessage(int(chat_id), warning))
             session.mode = mode
             session.location_id = None
             session.awaiting_text = False
+            session.last_approved = None
+            session.deferred_request = None
             return [
+                *replies,
                 OutgoingMessage(
                     int(chat_id),
                     f"Режим: {MODE_TITLES[mode]}. Выберите локацию:",
                     keyboards.locations_menu(),
-                )
+                ),
             ]
 
         if data.startswith("loc:"):
             location_id = data.split(":", 1)[1]
             if session.mode is None:
                 return [OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())]
-            if session.location_id and session.location_id != location_id:
-                self._reset_plan_history(session)
+            replies: list[OutgoingMessage] = []
+            if session.location_id != location_id:
+                if session.location_id:
+                    self._reset_plan_history(session)
+                warning = self._drop_pending_post(int(chat_id), session)
+                if warning:
+                    replies.append(OutgoingMessage(int(chat_id), warning))
+                session.last_approved = None
             session.location_id = location_id
+            deferred = session.deferred_request
+            session.deferred_request = None
             if session.mode == "plan":
                 return [
+                    *replies,
                     OutgoingMessage(
                         int(chat_id),
                         f"Локация: {_location_title(location_id)}. "
                         "Выберите период плана:",
                         keyboards.periods_menu(),
-                    )
+                    ),
                 ]
             if session.mode == "draft":
-                return self._start_draft_mode(int(chat_id), session, location_id)
+                messages = self._start_draft_mode(int(chat_id), session, location_id)
+                if deferred:
+                    session.awaiting_text = True
+                    messages = [
+                        *messages,
+                        *self._route_text(int(chat_id), session, deferred),
+                    ]
+                return [*replies, *messages]
             session.awaiting_text = True
-            return [
+            messages = [
                 OutgoingMessage(
                     int(chat_id),
                     f"Локация: {_location_title(location_id)}.\n"
                     f"{MODE_HINTS.get(session.mode, 'Пришлите запрос текстом.')}",
                 )
             ]
+            if deferred:
+                # Запрос, ждавший выбора локации, выполняем автоматически.
+                messages.extend(self._route_text(int(chat_id), session, deferred))
+            return [*replies, *messages]
 
         if data.startswith("period:"):
             days = int(data.split(":", 1)[1] or 7)
@@ -1157,6 +1260,7 @@ class TelegramBot:
                 idea_source=True,
             )
         if data == "post:cancel":
+            self._visual_states.clear(int(chat_id))
             session.reset()
             return [
                 OutgoingMessage(
@@ -1257,6 +1361,51 @@ class TelegramBot:
     def _today(self):
         return project_today()
 
+    def _drop_pending_post(self, chat_id: int, session) -> str | None:
+        """Сбрасывает неутверждённый черновик и состояние визуала этого чата.
+
+        Возвращает предупреждение «Черновик pub-… не утверждён и сброшен»,
+        если черновик был, иначе ``None``.
+        """
+        warning = None
+        draft = session.pending_post
+        if draft is not None:
+            publication_id = str(getattr(draft, "publication_id", "") or "")
+            warning = PENDING_POST_DROPPED_TEXT.format(
+                publication_id=publication_id
+            )
+        session.pending_post = None
+        session.pending_post_plan = None
+        session.pending_post_report = None
+        session.pending_post_path = None
+        session.awaiting_post_confirmation = False
+        session.pending_post_idea = None
+        session.awaiting_post_idea_confirmation = False
+        session.pending_post_supply = False
+        session.pending_post_catalog_miss = False
+        session.pending_visual_approve = False
+        session.awaiting_visual_answer = False
+        session.pending_visual_request = None
+        session.pending_visual_action = None
+        session.pending_visual_location = None
+        self._visual_states.clear(chat_id)
+        return warning
+
+    def _is_new_post_request(self, text: str) -> bool:
+        """Фраза с датой/планом — новый запрос, а не правка черновика."""
+        if _post_edit_requested(text):
+            return False
+        request = detect_post_request(text, today=self._today())
+        return request.kind == POST_SOURCE_PLAN
+
+    @staticmethod
+    def _approved_draft(session):
+        """Черновик последнего утверждённого поста (для визуала к нему)."""
+        info = getattr(session, "last_approved", None)
+        if not isinstance(info, dict):
+            return None
+        return info.get("draft")
+
     def _ask_visual_question(
         self, chat_id: int, session, *, action: str, location_id: str, text: str
     ) -> list[OutgoingMessage]:
@@ -1319,13 +1468,19 @@ class TelegramBot:
             return self._dispatch(chat_id, "draft", location_id, text)
         if action == VISUAL_ACTION_CURRENT:
             return self._apply_visual_to_current_draft(chat_id, session, choice)
+        if action == VISUAL_ACTION_APPROVED:
+            return self._apply_visual_to_approved_draft(chat_id, session, choice)
         return self._handle_post_request(chat_id, session, location_id, text)
 
     def _handle_visual_request(
         self, chat_id: int, session, text: str
     ) -> list[OutgoingMessage]:
-        """«Сделай визуал к этому посту» — действие над текущим черновиком."""
+        """«Сделай визуал к этому посту» — визуал к черновику или утверждённому посту."""
         draft = session.pending_post
+        action = VISUAL_ACTION_CURRENT
+        if draft is None:
+            draft = self._approved_draft(session)
+            action = VISUAL_ACTION_APPROVED
         if draft is None:
             session.pending_visual_approve = False
             return [
@@ -1334,7 +1489,9 @@ class TelegramBot:
                 )
             ]
         # «Утверждаю, нужно сформировать визуал»: сначала визуал, потом утверждение.
-        session.pending_visual_approve = _post_confirmed_in_text(text)
+        session.pending_visual_approve = (
+            action == VISUAL_ACTION_CURRENT and _post_confirmed_in_text(text)
+        )
         if _parse_visual_answer(text) == "generate":
             return self._generate_visual_for_pending_post(chat_id, session)
         location_id = str(
@@ -1343,7 +1500,7 @@ class TelegramBot:
         return self._ask_visual_question(
             chat_id,
             session,
-            action=VISUAL_ACTION_CURRENT,
+            action=action,
             location_id=location_id,
             text=text,
         )
@@ -1384,11 +1541,64 @@ class TelegramBot:
                     chat_id, VISUAL_STATE_SAVED_TEXT, keyboards.after_reply_menu()
                 )
             )
+        # Визуал выбран — теперь утверждаем черновик.
         if session.pending_visual_approve and _draft_visual_applied(updated):
-            # Визуал выбран — теперь утверждаем черновик.
             session.pending_visual_approve = False
             replies.extend(self._approve_pending_post(chat_id, session))
         return replies
+
+    def _apply_visual_to_approved_draft(
+        self, chat_id: int, session, choice: str
+    ) -> list[OutgoingMessage]:
+        """Визуал к последнему утверждённому посту.
+
+        В JSON черновика меняются только ``visual_source`` и ``visual_paths``;
+        лист 11 и схема публикации не меняются.
+        """
+        draft = self._approved_draft(session)
+        if draft is None:
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_NEEDS_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        outcome = self._apply_visual(chat_id, draft, session)
+        updated = outcome.draft
+        self._save_approved_draft_visual(session, updated)
+        self._remember_draft_visual_state(chat_id, updated, session)
+        replies: list[OutgoingMessage] = []
+        for index, (message_text, markup) in enumerate(outcome.extra_messages):
+            replies.append(
+                OutgoingMessage(
+                    chat_id,
+                    message_text,
+                    markup,
+                    photo_paths=outcome.photo_paths if index == 0 else (),
+                )
+            )
+        if not replies:
+            replies.append(
+                OutgoingMessage(
+                    chat_id, VISUAL_STATE_SAVED_TEXT, keyboards.after_reply_menu()
+                )
+            )
+        return replies
+
+    @staticmethod
+    def _save_approved_draft_visual(session, updated) -> None:
+        """Пишет visual_source/visual_paths в JSON черновика утверждённого поста."""
+        info = session.last_approved
+        if isinstance(info, dict):
+            session.last_approved = {
+                **info,
+                "draft": updated,
+                "visual_source": str(getattr(updated, "visual_source", "") or ""),
+                "visual_paths": list(getattr(updated, "visual_paths", ()) or ()),
+            }
+        try:
+            save_post_draft(updated)
+        except Exception:
+            pass
 
     # --- состояние визуала: кнопки, истечение, привязка к черновику -------
 
@@ -1460,6 +1670,24 @@ class TelegramBot:
         if pending is not None and self._visual_states.is_expired(pending):
             return self._visual_expired(chat_id, session)
         if action in {"own", "bank", "brief"}:
+            if pending is not None and pending.stage != VISUAL_STAGE_QUESTION:
+                target = session.pending_post or self._approved_draft(session)
+                if (
+                    target is not None
+                    and _draft_visual_applied(target)
+                    and (
+                        not pending.publication_id
+                        or pending.publication_id == str(target.publication_id)
+                    )
+                ):
+                    # Визуал для этого поста уже выбран: сообщаем, состояние не сбрасываем.
+                    return [
+                        OutgoingMessage(
+                            chat_id,
+                            VISUAL_ALREADY_CHOSEN_TEXT,
+                            keyboards.after_reply_menu(),
+                        )
+                    ]
             if pending is None or pending.stage != VISUAL_STAGE_QUESTION:
                 return [
                     OutgoingMessage(
@@ -1467,7 +1695,7 @@ class TelegramBot:
                     )
                 ]
             return self._resolve_visual_choice(chat_id, session, action)
-        draft = session.pending_post
+        draft = session.pending_post or self._approved_draft(session)
         if (
             pending is None
             or draft is None
@@ -1582,6 +1810,10 @@ class TelegramBot:
     ) -> list[OutgoingMessage]:
         """Генерирует картинку к черновику только по согласию (кнопкой)."""
         draft = session.pending_post
+        approved = False
+        if draft is None:
+            draft = self._approved_draft(session)
+            approved = draft is not None
         if draft is None:
             return [
                 OutgoingMessage(
@@ -1603,11 +1835,15 @@ class TelegramBot:
         updated = replace(
             draft, visual_source=SOURCE_GENERATED, visual_paths=(path,)
         )
-        try:
-            save_post_draft(updated)
-        except Exception:
-            pass
-        session.pending_post = updated
+        if approved:
+            # Последний утверждённый пост: обновляем только визуал в JSON черновика.
+            self._save_approved_draft_visual(session, updated)
+        else:
+            try:
+                save_post_draft(updated)
+            except Exception:
+                pass
+            session.pending_post = updated
         session.visual_generated = True
         self._remember_draft_visual_state(chat_id, updated, session)
         reply = OutgoingMessage(
@@ -2195,7 +2431,18 @@ class TelegramBot:
                     keyboards.post_actions(),
                 )
             ]
+        approved_draft = session.pending_post
         session.reset()
+        # Визуал к последнему утверждённому посту доступен до смены режима/локации.
+        session.last_approved = {
+            "publication_id": str(record["publication_id"]),
+            "location_id": str(getattr(approved_draft, "location_id", "") or ""),
+            "format": str(getattr(approved_draft, "format", "") or ""),
+            "visual_description": str(
+                getattr(approved_draft, "visual_description", "") or ""
+            ),
+            "draft": approved_draft,
+        }
         return [
             OutgoingMessage(
                 chat_id,

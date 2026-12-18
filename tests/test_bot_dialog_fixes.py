@@ -1,5 +1,6 @@
 """Регрессии диалога: визуал, фото, голос, даты, собственные сообщения бота."""
 
+import json
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -25,12 +26,14 @@ from rag_assistant.bot.handlers import (
 from rag_assistant.bot.intents import parse_voice_intent
 from rag_assistant.bot.handlers import VOICE_UNRECOGNIZED_TEXT
 from rag_assistant.bot.handlers import (
+    VISUAL_ALREADY_CHOSEN_TEXT,
     VISUAL_NEEDS_DRAFT_TEXT,
     VISUAL_OWN_TEXT,
     VISUAL_QUESTION_TEXT,
 )
 from rag_assistant.config import DEFAULT_TRANSCRIBE_PROMPT, TRANSCRIBE_PROMPT
 from rag_assistant.content.assistant import Reply
+from rag_assistant.content.drafts import save_post_draft as real_save_post_draft
 from rag_assistant.content.voice import transcribe_voice
 from rag_assistant.bot.visual_state import VisualPending, VisualStateStore
 from rag_assistant.content.dates import project_today, resolve_date
@@ -1083,6 +1086,297 @@ class VisualQuestionOrderTests(unittest.TestCase):
         self.assertEqual(
             session.pending_post.date, generator.calls[-1]["date"]
         )
+
+
+class StaleDraftTests(unittest.TestCase):
+    """Устаревший черновик при смене режима и локации (пункт 11)."""
+
+    def _make_zh_draft(self, bot, generator) -> str:
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:ZH_L"))
+        with _env(), _idea_env():
+            messages = bot.handle(_msg("пост про раков"))
+        self.assertEqual(len(generator.calls), 1)
+        self.assertIn("Черновик поста", messages[0].text)
+        draft = bot._sessions.get(CHAT_ID).pending_post
+        self.assertEqual(draft.location_id, "ZH_L")
+        return draft.publication_id
+
+    def test_mode_and_location_change_resets_draft_for_new_request(self) -> None:
+        bot, generator = _dialog_bot()
+        old_pub = self._make_zh_draft(bot, generator)
+
+        switch = bot.handle(_cb("mode:post"))
+        self.assertIn(
+            f"Черновик {old_pub} не утверждён и сброшен",
+            "\n".join(message.text for message in switch),
+        )
+        session = bot._sessions.get(CHAT_ID)
+        self.assertIsNone(session.pending_post)
+        self.assertIsNone(session.pending_post_plan)
+        self.assertIsNone(session.pending_post_report)
+        self.assertIsNone(session.pending_post_path)
+        self.assertFalse(session.awaiting_post_confirmation)
+        self.assertFalse(session.pending_visual_approve)
+        self.assertEqual(session.mode, "post")
+        self.assertIsNone(bot._visual_states.get(CHAT_ID))
+
+        # Повторная смена режима не предупреждает второй раз.
+        again = bot.handle(_cb("mode:post"))
+        self.assertNotIn(
+            "не утверждён и сброшен", "\n".join(m.text for m in again)
+        )
+
+        bot.handle(_cb("loc:TK"))
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            messages = bot.handle(_msg("по плану на завтра"))
+
+        self.assertEqual(len(generator.calls), 2)
+        row = generator.calls[-1]
+        self.assertEqual(row["location_id"], "TK")
+        self.assertEqual(row["date"], "2026-12-18")
+        self.assertEqual(row["plan_id"], "plan-tomorrow")
+        self.assertIn("Черновик поста", messages[0].text)
+        self.assertIn("Дата: 2026-12-18", messages[0].text)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.pending_post.location_id, "TK")
+        self.assertEqual(session.pending_post.date, "2026-12-18")
+
+    def test_location_change_resets_draft_with_warning(self) -> None:
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            bot.handle(_msg("на завтра"))
+        old_pub = bot._sessions.get(CHAT_ID).pending_post.publication_id
+
+        switched = bot.handle(_cb("loc:ZH_L"))
+
+        self.assertIn(
+            f"Черновик {old_pub} не утверждён и сброшен",
+            "\n".join(message.text for message in switched),
+        )
+        session = bot._sessions.get(CHAT_ID)
+        self.assertIsNone(session.pending_post)
+        self.assertEqual(session.location_id, "ZH_L")
+        self.assertIsNone(bot._visual_states.get(CHAT_ID))
+
+    def test_date_phrase_with_active_draft_is_new_request(self) -> None:
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            bot.handle(_msg("на завтра"))
+            first_pub = bot._sessions.get(CHAT_ID).pending_post.publication_id
+            self.assertEqual(len(generator.calls), 1)
+
+            edited = bot.handle(_msg("перепиши короче"))
+            self.assertIn("Черновик готов", edited[0].text)
+            self.assertEqual(len(generator.calls), 1)
+
+            messages = bot.handle(_msg("на 19 декабря"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn(f"Черновик {first_pub} не утверждён и сброшен", texts)
+        self.assertEqual(len(generator.calls), 2)
+        self.assertEqual(generator.calls[-1]["date"], "2026-12-19")
+        self.assertEqual(
+            bot._sessions.get(CHAT_ID).pending_post.date, "2026-12-19"
+        )
+
+
+class VisualRequestModeTests(unittest.TestCase):
+    """Просьба о визуале раньше названия режима (пункт 12)."""
+
+    def test_voice_visual_request_does_not_switch_mode(self) -> None:
+        for phrase in (
+            "Сделай визуал к готовому посту",
+            "Подготовь визуал к готовому посту на завтра",
+        ):
+            with self.subTest(phrase=phrase):
+                bot, _generator = _voice_bot(phrase)
+                bot.handle(_cb("mode:ideas"))
+                bot.handle(_cb("loc:TK"))
+                with _env():
+                    messages = bot.handle(_voice_message_update())
+                session = bot._sessions.get(CHAT_ID)
+                self.assertEqual(session.mode, "ideas")
+                texts = "\n".join(message.text for message in messages)
+                self.assertIn(VISUAL_NEEDS_DRAFT_TEXT, texts)
+
+    def test_text_visual_request_does_not_switch_mode(self) -> None:
+        bot, generator = _visual_bot()
+        bot.handle(_cb("mode:ideas"))
+        bot.handle(_cb("loc:TK"))
+
+        with _env():
+            messages = bot.handle(_msg("Сделай визуал к готовому посту"))
+
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.mode, "ideas")
+        self.assertIn(VISUAL_NEEDS_DRAFT_TEXT, messages[0].text)
+        self.assertEqual(generator.calls, [])
+
+
+class ApprovedVisualTests(unittest.TestCase):
+    """Визуал к последнему утверждённому посту (пункт 13)."""
+
+    def test_visual_for_last_approved_post_updates_draft_json(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        saved: list = []
+
+        def save(draft):
+            saved.append(draft)
+            return real_save_post_draft(draft, directory=Path(directory.name))
+
+        bot, generator = _visual_bot()
+        with _env(), patch(
+            "rag_assistant.bot.handlers.save_post_draft", side_effect=save
+        ):
+            bot.handle(_cb("mode:post"))
+            bot.handle(_cb("loc:TK"))
+            bot.handle(_msg("на завтра"))
+            bot.handle(_msg("подготовить визуал самому"))
+        draft = bot._sessions.get(CHAT_ID).pending_post
+        self.assertEqual(draft.visual_source, "brief")
+        pub_id = draft.publication_id
+
+        with _env(), patch(
+            "rag_assistant.bot.handlers.save_post_draft", side_effect=save
+        ), patch(
+            "rag_assistant.bot.handlers.approve_post",
+            side_effect=lambda approved, writer, **kwargs: {
+                "publication_id": approved.publication_id
+            },
+        ) as approve:
+            approved = bot.handle(_msg("утверждаю"))
+
+        self.assertIn("Пост утверждён", approved[0].text)
+        self.assertEqual(approve.call_count, 1)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertIsNotNone(session.last_approved)
+        self.assertEqual(session.last_approved["publication_id"], pub_id)
+        self.assertEqual(session.last_approved["location_id"], "TK")
+
+        with _env(), patch(
+            "rag_assistant.bot.handlers.save_post_draft", side_effect=save
+        ):
+            question = bot.handle(_msg("Сделай визуал к посту"))
+            self.assertIn(VISUAL_QUESTION_TEXT, question[0].text)
+            applied = bot.handle(_msg("предоставлю материалы"))
+
+        self.assertIn(VISUAL_OWN_TEXT, applied[0].text)
+        self.assertEqual(approve.call_count, 1)
+        self.assertEqual(len(generator.calls), 1)
+        payload = json.loads(
+            (Path(directory.name) / f"{pub_id}.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(payload["visual_source"], "user")
+        self.assertEqual(payload["visual_paths"], [])
+        self.assertEqual(payload["publication_id"], pub_id)
+        self.assertEqual(payload["title"], draft.title)
+
+    def test_visual_request_without_draft_or_approved_asks_draft(self) -> None:
+        bot, _generator = _visual_bot(visual_gate=False)
+        bot.handle(_cb("mode:post"))
+
+        with _env():
+            messages = bot.handle(_msg("Сделай визуал к посту"))
+
+        self.assertEqual(messages[0].text, VISUAL_NEEDS_DRAFT_TEXT)
+
+
+class DeferredRequestTests(unittest.TestCase):
+    """Запрос не теряется при выборе локации (пункт 14)."""
+
+    def test_voice_request_runs_after_location_button(self) -> None:
+        bot, generator = _voice_bot("Сделай пост про раков на завтра")
+        bot.handle(_cb("mode:ideas"))
+        with _env(), _idea_env():
+            ask = bot.handle(_voice_message_update())
+
+        self.assertIn("Выберите локацию", "\n".join(m.text for m in ask))
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(
+            session.deferred_request, "Сделай пост про раков на завтра"
+        )
+        self.assertEqual(generator.calls, [])
+
+        with _env(), _idea_env():
+            messages = bot.handle(_cb("loc:ZH_L"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn("Черновик поста", texts)
+        self.assertEqual(len(generator.calls), 1)
+        self.assertEqual(generator.calls[0]["location_id"], "ZH_L")
+        session = bot._sessions.get(CHAT_ID)
+        self.assertIsNone(session.deferred_request)
+        self.assertEqual(session.location_id, "ZH_L")
+
+    def test_zh_ambiguity_waits_for_village_and_then_runs(self) -> None:
+        bot, generator = _voice_bot("Сделай пост про раков на завтра в жидкий хлеб")
+        bot.handle(_cb("mode:ideas"))
+        with _env(), _idea_env():
+            ask = bot.handle(_voice_message_update())
+
+        self.assertEqual(ask[1].text, VOICE_LOCATION_AMBIGUOUS_TEXT)
+        self.assertEqual(
+            bot._sessions.get(CHAT_ID).deferred_request,
+            "Сделай пост про раков на завтра в жидкий хлеб",
+        )
+
+        with _env(), _idea_env():
+            messages = bot.handle(_cb("loc:ZH_S"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn("Черновик поста", texts)
+        self.assertEqual(len(generator.calls), 1)
+        self.assertEqual(generator.calls[0]["location_id"], "ZH_S")
+
+
+    def test_text_request_runs_after_location_button(self) -> None:
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:post"))
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            ask = bot.handle(_msg("на завтра"))
+            self.assertIn("Выберите локацию", ask[0].text)
+            self.assertEqual(
+                bot._sessions.get(CHAT_ID).deferred_request, "на завтра"
+            )
+            picked = bot.handle(_cb("loc:TK"))
+
+        texts = "\n".join(message.text for message in picked)
+        self.assertIn("Черновик поста", texts)
+        self.assertIn("Дата: 2026-12-18", texts)
+        self.assertEqual(len(generator.calls), 1)
+
+
+class StaleVisualButtonTests(unittest.TestCase):
+    """Устаревшая кнопка визуала (пункт 15)."""
+
+    def test_repeated_visual_own_says_already_chosen(self) -> None:
+        bot, generator = _visual_bot()
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            question = bot.handle(_msg("на завтра"))
+            self.assertIn(VISUAL_QUESTION_TEXT, question[0].text)
+            draft = bot.handle(_cb("visual:own"))
+        self.assertIn("Черновик поста", draft[0].text)
+        self.assertEqual(len(generator.calls), 1)
+        publication_id = bot._sessions.get(CHAT_ID).pending_post.publication_id
+
+        with _env():
+            again = bot.handle(_cb("visual:own"))
+
+        self.assertEqual(again[0].text, VISUAL_ALREADY_CHOSEN_TEXT)
+        self.assertEqual(again[0].text, "Визуал для этого поста уже выбран")
+        self.assertEqual(len(generator.calls), 1)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.pending_post.publication_id, publication_id)
+        self.assertEqual(session.pending_post.visual_source, "user")
+        self.assertIsNotNone(bot._visual_states.get(CHAT_ID))
 
 
 if __name__ == "__main__":

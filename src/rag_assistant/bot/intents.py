@@ -8,6 +8,7 @@ from datetime import date
 
 from ..content.dates import normalize_date_text, resolve_date
 from ..knowledge.locations import LOCATION_TK, LOCATION_ZH_L, LOCATION_ZH_S
+from .actions import is_visual_request
 
 # Порядок важен: «черновик» раньше «пост», «проверь» и «идеи» раньше «пост»,
 # «по плану» — маркер «Готового поста», а «идеи по плану» — режим идей.
@@ -56,6 +57,9 @@ def detect_mode(text: str) -> str | None:
     """Режим по фразе: черновик, готовый пост, план, идеи, проверка, быстрый."""
     normalized = _normalize(text)
     if not normalized:
+        return None
+    if is_visual_request(normalized):
+        # «Сделай визуал к готовому посту» — это визуал, а не смена режима.
         return None
     for mode, markers in MODE_MARKERS:
         if any(marker in normalized for marker in markers):

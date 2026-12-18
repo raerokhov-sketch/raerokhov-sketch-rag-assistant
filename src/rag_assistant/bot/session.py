@@ -50,6 +50,11 @@ class Session:
     # «Утверждаю, нужно сформировать визуал»: после визуала сразу утвердить.
     pending_visual_approve: bool = False
     user_visual_paths: list = field(default_factory=list)
+    # Последний утверждённый пост: визуал к нему можно выбрать до смены
+    # режима или локации.
+    last_approved: dict | None = None
+    # Запрос, ожидающий выбора локации (режим уже определён по фразе).
+    deferred_request: str | None = None
 
     def reset(self) -> None:
         self.mode = None
@@ -83,6 +88,8 @@ class Session:
         self.visual_generated = False
         self.pending_visual_approve = False
         self.user_visual_paths = []
+        self.last_approved = None
+        self.deferred_request = None
 
 
 class SessionStore:
