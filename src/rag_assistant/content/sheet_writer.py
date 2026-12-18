@@ -133,11 +133,14 @@ def approve_post(
     recent_publications: list[dict[str, str]] | None = None,
     require_supply_note: bool = False,
     no_claims_as_warning: bool = False,
+    link_plan: bool = True,
 ) -> dict[str, str]:
     """Гейт → запись в лист 11 → связь publication_id в листе 12.
 
     ``today`` — только для проверки даты поста; ``created_at`` — только для
     значения колонки created_at. В Excel пишет SheetsWriter, не openpyxl.
+    ``link_plan=False`` — второй пост на утверждённую дату: строка листа 12
+    и прежняя публикация не меняются.
     """
     validation_today = today or project_today()
     record_created_at = created_at or utc_now()
@@ -180,7 +183,7 @@ def approve_post(
         notes=notes,
     )
     writer.append_publication(record)
-    if draft.plan_id:
+    if draft.plan_id and link_plan:
         writer.update_plan_link(
             draft.plan_id,
             draft.date,

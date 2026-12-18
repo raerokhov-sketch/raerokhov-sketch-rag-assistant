@@ -60,6 +60,11 @@ class Session:
     awaiting_visual_change_confirm: bool = False
     # «Новый пост на эту дату»: разрешаем строку, которая уже утверждена.
     allow_approved_date: bool = False
+    # Второй пост на утверждённую дату: спрашиваем подтверждение перед листом 11.
+    second_post_pending: bool = False
+    second_post_existing_publication: str = ""
+    awaiting_second_post_confirm: bool = False
+    second_post_confirmed: bool = False
 
     def reset(self) -> None:
         self.mode = None
@@ -98,6 +103,10 @@ class Session:
         self.deferred_request = None
         self.awaiting_visual_change_confirm = False
         self.allow_approved_date = False
+        self.second_post_pending = False
+        self.second_post_existing_publication = ""
+        self.awaiting_second_post_confirm = False
+        self.second_post_confirmed = False
 
 
 class SessionStore:

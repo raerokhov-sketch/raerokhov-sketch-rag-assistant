@@ -335,10 +335,15 @@ def generate_post(
     require_supply_note: bool | None = None,
     extra_warnings: tuple[str, ...] = (),
     source_mode: str = POST_SOURCE_MODE_PLAN,
+    allow_approved_date: bool = False,
 ) -> PostDraft:
-    """Генерирует PostDraft по строке листа 12; Sheets не пишет."""
+    """Генерирует PostDraft по строке листа 12; Sheets не пишет.
+
+    ``allow_approved_date`` разрешает второй черновик на дату, строка которой
+    уже утверждена: строка плана и старая публикация не меняются.
+    """
     status = str(plan_row.get("status", "")).strip().lower()
-    if status != "draft":
+    if status != "draft" and not allow_approved_date:
         raise PostGenerationError(
             f"План {plan_row.get('plan_id', '')} не в статусе draft."
         )

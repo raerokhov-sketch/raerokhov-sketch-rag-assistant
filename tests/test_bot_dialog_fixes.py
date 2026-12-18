@@ -1545,5 +1545,297 @@ class MedicalClaimGateTests(unittest.TestCase):
         self.assertNotIn("medical_claim", codes)
 
 
+class GenerateImageButtonTests(unittest.TestCase):
+    """Пункт 22: «Сгенерировать картинку» вызывает реальную генерацию."""
+
+    def _make_bot(self, image_generator):
+        today = project_today()
+        tomorrow = today + timedelta(days=1)
+        rows = [
+            {
+                "plan_id": "plan-22",
+                "location_id": "TK",
+                "period_start": tomorrow.isoformat(),
+                "period_end": tomorrow.isoformat(),
+                "date": tomorrow.isoformat(),
+                "day_of_week": "Пятница",
+                "format": "Пост",
+                "topic": "Тема плана",
+                "idea": "Идея",
+                "free_slots": "",
+                "status": "draft",
+                "publication_id": "",
+                "notes": "",
+            }
+        ]
+        generator = _RecordingGenerator()
+        bot = TelegramBot(
+            writer_factory=lambda: _FakeWriter(rows),
+            post_generator_factory=lambda: generator,
+            facts_factory=lambda location_id, platform="Telegram": facts_tk(),
+            visual_gate=True,
+            media_resolver_factory=lambda: _FakeResolver(),
+            image_generator_factory=image_generator,
+            allowed_user_ids=(USER_ID,),
+        )
+        return bot, generator
+
+    def _open_template_miss(self, bot) -> None:
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            miss = bot.handle(_cb("visual:bank"))
+        self.assertTrue(
+            any("Шаблон в медиабанке не найден" in message.text for message in miss)
+        )
+
+    def test_generate_button_generates_after_visual_state_lost(self) -> None:
+        calls: list[str] = []
+
+        def image_generator(draft, crop_story=False):
+            calls.append(draft.publication_id)
+            return SimpleNamespace(
+                path=Path(tempfile.gettempdir()) / "gen-22.png",
+                model="gpt-image-2",
+                size="1024x1536",
+                variant=1,
+            )
+
+        bot, _generator = self._make_bot(image_generator)
+        self._open_template_miss(bot)
+        # Перезапуск процесса или истечение TTL визуала: снимок состояния
+        # потерян, а черновик в сессии остался.
+        bot._visual_states.clear(CHAT_ID)
+
+        with _env():
+            generated = bot.handle(_cb("visual:generate"))
+
+        from rag_assistant.bot.handlers import VISUAL_BRIEF_TEXT
+
+        self.assertEqual(len(calls), 1)
+        self.assertIn("Картинка сгенерирована", generated[0].text)
+        self.assertTrue(generated[0].photo_paths)
+        self.assertNotIn(VISUAL_BRIEF_TEXT, generated[0].text)
+
+    def test_generation_error_is_shown_as_text(self) -> None:
+        from rag_assistant.bot.handlers import VISUAL_BRIEF_TEXT
+        from rag_assistant.content.visuals import VisualError
+
+        def failing_generator(draft, crop_story=False):
+            raise VisualError("нет доступа к модели изображений")
+
+        bot, _generator = self._make_bot(failing_generator)
+        self._open_template_miss(bot)
+
+        with _env():
+            messages = bot.handle(_cb("visual:generate"))
+
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Не удалось сгенерировать картинку: ", messages[0].text)
+        self.assertIn("нет доступа к модели изображений", messages[0].text)
+        self.assertNotIn(VISUAL_BRIEF_TEXT, messages[0].text)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertNotEqual(
+            getattr(session.pending_post, "visual_source", ""), "generated"
+        )
+
+
+class SecondPostOnApprovedDateTests(unittest.TestCase):
+    """Пункт 24: «Новый пост на эту дату» — второй пост с подтверждением."""
+
+    def _make_bot(self, generator=None):
+        today = project_today()
+        tomorrow = today + timedelta(days=1)
+        row = {
+            "plan_id": "plan-TK-approved",
+            "location_id": "TK",
+            "period_start": tomorrow.isoformat(),
+            "period_end": tomorrow.isoformat(),
+            "date": tomorrow.isoformat(),
+            "day_of_week": "Пятница",
+            "format": "Пост",
+            "topic": "Утверждённая тема",
+            "idea": "Идея",
+            "free_slots": "",
+            "status": "approved",
+            "publication_id": "pub-old-approved",
+            "notes": "",
+        }
+        generator = generator or _RecordingGenerator()
+        bot = TelegramBot(
+            writer_factory=lambda: _FakeWriter([row]),
+            post_generator_factory=lambda: generator,
+            facts_factory=lambda location_id, platform="Telegram": facts_tk(),
+            visual_gate=True,
+            media_resolver_factory=lambda: _FakeResolver(),
+            allowed_user_ids=(USER_ID,),
+        )
+        return bot, generator, tomorrow
+
+    def _open_occupied_date(self, bot) -> None:
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            occupied = bot.handle(_msg("на завтра"))
+        self.assertIn("уже утверждён", occupied[0].text)
+
+    def test_new_date_creates_second_draft_without_no_plan_text(self) -> None:
+        calls: list[dict] = []
+
+        def generator(plan_row, **kwargs):
+            calls.append({"row": dict(plan_row), "kwargs": dict(kwargs)})
+            return valid_post_tk(
+                plan_id=plan_row.get("plan_id", ""),
+                date=plan_row.get("date", ""),
+                location_id=plan_row.get("location_id", "TK"),
+                topic=plan_row.get("topic", "Тема"),
+                title=plan_row.get("topic", "Тема"),
+            )
+
+        bot, _generator, tomorrow = self._make_bot(generator)
+        self._open_occupied_date(bot)
+
+        with _env():
+            created = bot.handle(_cb("post:new_date"))
+            repeated = bot.handle(_cb("post:new_date"))
+
+        self.assertEqual(len(created), 1)
+        self.assertIn("Черновик поста", created[0].text)
+        self.assertIn(f"Дата: {tomorrow.isoformat()}", created[0].text)
+        self.assertNotIn("строки плана нет", created[0].text)
+        self.assertNotIn("строки плана нет", repeated[0].text)
+        self.assertNotIn("не в статусе draft", created[0].text)
+        self.assertEqual(len(calls), 2)
+        # Реальная генерация разрешена именно для утверждённой строки плана.
+        self.assertEqual(calls[0]["row"]["status"], "approved")
+        self.assertTrue(calls[0]["kwargs"]["allow_approved_date"])
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.pending_post.date, tomorrow.isoformat())
+        self.assertNotEqual(session.pending_post.publication_id, "pub-old-approved")
+
+    def test_confirm_writes_second_publication_without_relinking_plan(self) -> None:
+        bot, _generator, tomorrow = self._make_bot()
+        self._open_occupied_date(bot)
+        with _env():
+            bot.handle(_cb("post:new_date"))
+            with patch(
+                "rag_assistant.bot.handlers.approve_post",
+                side_effect=lambda draft, writer, **kwargs: {
+                    "publication_id": draft.publication_id
+                },
+            ) as approve:
+                question = bot.handle(_cb("post:approve"))
+                self.assertEqual(len(question), 1)
+                self.assertIn(
+                    "На эту дату уже есть утверждённый пост pub-old-approved",
+                    question[0].text,
+                )
+                self.assertIn("Создать второй?", question[0].text)
+                markup = str(question[0].reply_markup)
+                self.assertIn("post:second_yes", markup)
+                self.assertIn("post:second_cancel", markup)
+                self.assertEqual(approve.call_count, 0)
+                done = bot.handle(_cb("post:second_yes"))
+
+        self.assertEqual(approve.call_count, 1)
+        draft = approve.call_args.args[0]
+        self.assertNotEqual(draft.publication_id, "pub-old-approved")
+        self.assertEqual(draft.date, tomorrow.isoformat())
+        self.assertIn(f"Пост утверждён: {draft.publication_id}", done[0].text)
+        self.assertFalse(approve.call_args.kwargs.get("link_plan", True))
+
+    def test_cancel_writes_nothing(self) -> None:
+        bot, _generator, tomorrow = self._make_bot()
+        self._open_occupied_date(bot)
+        with _env():
+            bot.handle(_cb("post:new_date"))
+            with patch("rag_assistant.bot.handlers.approve_post") as approve:
+                bot.handle(_cb("post:approve"))
+                cancelled = bot.handle(_cb("post:second_cancel"))
+
+        self.assertEqual(approve.call_count, 0)
+        self.assertIn("В таблицу ничего не записано", cancelled[0].text)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertIsNotNone(session.pending_post)
+        self.assertEqual(session.pending_post.date, tomorrow.isoformat())
+
+
+class CheckModeMedicalClaimTests(unittest.TestCase):
+    """Пункт 25: «Проверка текста» применяет medical_claim к присланному тексту."""
+
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self._counter = 0
+
+    def _check(self, facts, text: str, answer: str):
+        from rag_assistant.cache import SQLiteAnswerCache
+        from rag_assistant.content import assistant as assistant_module
+        from rag_assistant.content.assistant import ContentAssistant
+        from rag_assistant.content.registry import ContentRegistry
+
+        self._counter += 1
+        directory = Path(self._temporary.name)
+        assistant = ContentAssistant(
+            cache=SQLiteAnswerCache(directory / f"cache-{self._counter}.sqlite3"),
+            chat=lambda system, request, temperature: answer,
+            system_prompt="Ты контент-ассистент. Работай только по базе знаний.",
+            registry=ContentRegistry(directory / f"registry-{self._counter}.sqlite3"),
+        )
+        with patch.object(assistant_module, "collect_facts", lambda *a, **k: facts):
+            return assistant.check(facts.location_id, text)
+
+    def test_medical_claim_text_requires_fix(self) -> None:
+        from quality_fixtures import facts_zh
+
+        text = (
+            "Эвкалиптовый веник — помощник в борьбе с простудами. "
+            "Он известен антисептическими свойствами и помогает "
+            "очистить дыхательные пути."
+        )
+        answer = (
+            "| Проблема | Фрагмент | Как исправить | Критичность |\n"
+            "| --- | --- | --- | --- |\n"
+            "| Медицинское обещание | «антисептическими свойствами» | Убрать | Высокая |"
+        )
+
+        reply = self._check(facts_zh(), text, answer)
+
+        self.assertEqual(reply.status, "Требует правки")
+        self.assertIn("medical_claim", {issue.code for issue in reply.issues})
+        rendered = reply.render()
+        self.assertIn("Требует правки", rendered)
+        self.assertIn("Замечания проверки", rendered)
+
+    def test_plain_broom_price_is_ready_without_false_warnings(self) -> None:
+        from dataclasses import replace
+
+        from quality_fixtures import facts_zh
+
+        facts = replace(
+            facts_zh(),
+            products=(
+                *facts_zh().products,
+                {
+                    "entity_name": "Веник для бани берёзовый",
+                    "price_value": 550,
+                    "category": "веники",
+                },
+            ),
+        )
+        answer = (
+            "| Проблема | Фрагмент | Как исправить | Критичность |\n"
+            "| --- | --- | --- | --- |\n"
+            "| Нет замечаний | «аромат берёзы» | — | Низкая |"
+        )
+
+        reply = self._check(facts, "Берёзовый веник, 550 ₽.", answer)
+
+        self.assertEqual(reply.status, "Готов к проверке")
+        self.assertNotIn("medical_claim", {issue.code for issue in reply.issues})
+        self.assertNotIn("не найдено в базе знаний", reply.render())
+
+
 if __name__ == "__main__":
     unittest.main()

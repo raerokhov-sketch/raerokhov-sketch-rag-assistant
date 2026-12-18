@@ -151,6 +151,16 @@ def approved_post_actions() -> dict:
     )
 
 
+def second_post_actions() -> dict:
+    """Подтверждение второго поста на утверждённую дату (пункт 24)."""
+    return _keyboard(
+        [
+            [("✅ Да, второй пост", "post:second_yes")],
+            [("❌ Отмена", "post:second_cancel")],
+        ]
+    )
+
+
 def no_plan_menu() -> dict:
     """Подсказка, когда для локации нет сохранённого плана."""
     return _keyboard(

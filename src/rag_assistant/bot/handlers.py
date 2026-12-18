@@ -385,6 +385,16 @@ POST_APPROVED_TEXT = (
     "На эту дату пост уже утверждён (строка {plan_id}). "
     "Пришлите идею или выберите другую дату."
 )
+POST_SECOND_POST_TEXT = (
+    "На эту дату уже есть утверждённый пост {publication_id}. Создать второй?"
+)
+POST_SECOND_POST_NO_ID_TEXT = (
+    "На эту дату уже есть утверждённый пост. Создать второй?"
+)
+POST_SECOND_POST_CANCELLED_TEXT = (
+    "Отмена: второй пост не создан. В таблицу ничего не записано."
+)
+POST_SECOND_POST_INACTIVE_TEXT = "Подтверждение второго поста уже не активно."
 POST_OTHER_DATE_TEXT = "Пришлите другую дату — например, «на завтра» или «на 20 декабря»."
 POST_APPROVED_NO_POST_TEXT = (
     "Утверждённого поста для визуала нет. Сначала подготовьте и утвердите пост."
@@ -1268,6 +1278,28 @@ class TelegramBot:
             )
         if data == "post:approve":
             return self._approve_pending_post(int(chat_id), session)
+        if data == "post:second_yes":
+            if not session.awaiting_second_post_confirm or not session.pending_post:
+                return [
+                    OutgoingMessage(
+                        int(chat_id),
+                        POST_SECOND_POST_INACTIVE_TEXT,
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            session.awaiting_second_post_confirm = False
+            session.second_post_confirmed = True
+            return self._approve_pending_post(int(chat_id), session)
+        if data == "post:second_cancel":
+            session.awaiting_second_post_confirm = False
+            session.second_post_confirmed = False
+            return [
+                OutgoingMessage(
+                    int(chat_id),
+                    POST_SECOND_POST_CANCELLED_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
         if data == "post:regen":
             if not session.pending_post_plan:
                 return [OutgoingMessage(int(chat_id), "Нет плана для перегенерации.")]
@@ -1317,7 +1349,14 @@ class TelegramBot:
                         keyboards.no_plan_menu(),
                     )
                 ]
-            session.pending_post_plan = None
+            # Строку плана не сбрасываем: иначе повторное нажатие кнопки
+            # отвечало бы «На эту дату строки плана нет».
+            session.second_post_pending = True
+            session.second_post_existing_publication = str(
+                row.get("publication_id", "") or ""
+            )
+            session.second_post_confirmed = False
+            session.awaiting_second_post_confirm = False
             session.allow_approved_date = True
             try:
                 writer = self._writer_factory()
@@ -1848,7 +1887,8 @@ class TelegramBot:
                     keyboards.main_menu(),
                 )
             ]
-        if pending is not None and self._visual_states.is_expired(pending):
+        expired = pending is not None and self._visual_states.is_expired(pending)
+        if expired and action in {"own", "bank", "brief"}:
             return self._visual_expired(chat_id, session)
         if action in {"own", "bank", "brief"}:
             if pending is not None and pending.stage != VISUAL_STAGE_QUESTION:
@@ -1876,18 +1916,16 @@ class TelegramBot:
                     )
                 ]
             return self._resolve_visual_choice(chat_id, session, action)
-        draft = session.pending_post or self._approved_draft(session)
-        if (
-            pending is None
-            or draft is None
-            or pending.stage != VISUAL_STAGE_DRAFT
-            or (
-                pending.publication_id
-                and pending.publication_id != str(draft.publication_id)
-            )
-        ):
+        # «Сгенерировать картинку» и «Другая картинка» вызывают реальную
+        # генерацию (content/visuals.generate_image). Маршрут не зависит от
+        # снимка состояния визуала: после TTL, перезапуска процесса или смены
+        # черновика кнопка всё равно генерирует картинку к текущему черновику,
+        # а ошибка генерации показывается текстом (пункт 22).
+        if session.pending_post is None and self._approved_draft(session) is None:
             return [
-                OutgoingMessage(chat_id, VISUAL_INACTIVE_TEXT, keyboards.main_menu())
+                OutgoingMessage(
+                    chat_id, VISUAL_NO_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
             ]
         return self._generate_visual_for_pending_post(
             chat_id, session, regenerate=(action == "another")
@@ -2394,6 +2432,13 @@ class TelegramBot:
             chat_id, session, plan_row, writer=writer
         )
 
+    def _allow_approved_generation(self, session) -> bool:
+        """Генерация по утверждённой строке плана: только «второй пост»."""
+        return bool(
+            getattr(session, "allow_approved_date", False)
+            or getattr(session, "second_post_pending", False)
+        )
+
     def _generate_ready_post(
         self,
         chat_id: int,
@@ -2439,6 +2484,7 @@ class TelegramBot:
                 catalog_miss=catalog_miss,
                 require_supply_note=require_supply,
                 source_mode=(POST_SOURCE_MODE_IDEA if idea_source else POST_SOURCE_MODE_PLAN),
+                allow_approved_date=self._allow_approved_generation(session),
             )
             if idea_source:
                 draft = replace(draft, source_mode=POST_SOURCE_MODE_IDEA)
@@ -2589,6 +2635,23 @@ class TelegramBot:
                     keyboards.post_actions(allow_approve=False),
                 )
             ]
+        # Второй пост на уже утверждённую дату: спрашиваем одним сообщением
+        # до записи в лист 11 (пункт 24).
+        second_post = bool(getattr(session, "second_post_pending", False))
+        if second_post and not getattr(session, "second_post_confirmed", False):
+            existing = str(
+                getattr(session, "second_post_existing_publication", "") or ""
+            ).strip()
+            session.awaiting_second_post_confirm = True
+            text = (
+                POST_SECOND_POST_TEXT.format(publication_id=existing)
+                if existing
+                else POST_SECOND_POST_NO_ID_TEXT
+            )
+            return [
+                OutgoingMessage(chat_id, text, keyboards.second_post_actions())
+            ]
+        session.awaiting_second_post_confirm = False
         try:
             writer = self._writer_factory()
             plan_row = session.pending_post_plan or {}
@@ -2596,6 +2659,7 @@ class TelegramBot:
             facts = facts_factory(
                 plan_row.get("location_id", ""), platform="Telegram"
             )
+            approve_kwargs = {"link_plan": False} if second_post else {}
             record = approve_post(
                 session.pending_post,
                 writer,
@@ -2606,6 +2670,7 @@ class TelegramBot:
                 ),
                 require_supply_note=session.pending_post_supply,
                 no_claims_as_warning=session.pending_post_catalog_miss,
+                **approve_kwargs,
             )
         except QualityGateError as exc:
             return [
@@ -2642,8 +2707,12 @@ class TelegramBot:
             OutgoingMessage(
                 chat_id,
                 f"Пост утверждён: {record['publication_id']}. "
-                "Лист 11 обновлён, лист 12 связан. "
-                "В соцсети ничего не публикуется; published_at пуст.",
+                + (
+                    "Лист 11 обновлён, лист 12 не менялся. "
+                    if second_post
+                    else "Лист 11 обновлён, лист 12 связан. "
+                )
+                + "В соцсети ничего не публикуется; published_at пуст.",
                 keyboards.main_menu(),
             )
         ]

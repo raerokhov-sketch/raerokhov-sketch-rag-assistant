@@ -12,13 +12,18 @@ from ..config import CHAT_MODEL, create_openai_client
 from ..knowledge.manifest import load_manifest
 from .calendar import sanitize_season
 from .dates import project_today
+from .drafts import PostDraft
 from .duplicates import (
     EMPTY_REGISTRY_WARNING,
     PublicationCandidate,
     find_duplicates,
     recent_topics,
 )
-from .entities import replace_unknown_entities, sanitize_unknown_products
+from .entities import (
+    extract_declared_entities,
+    replace_unknown_entities,
+    sanitize_unknown_products,
+)
 from .facts import Facts, assess_request_coverage, collect_facts
 from .json_utils import loads_lenient
 from .plan_parser import drafts_from_slots
@@ -31,7 +36,12 @@ from .modes import (
     quick_request,
 )
 from .prompts import load_system_prompt, prompt_version
-from .policies import supply_confirmation_markers_for_location
+from .policies import (
+    load_content_policy,
+    niche_for_location,
+    supply_confirmation_markers_for_location,
+)
+from .quality_gate import check_medical_claims
 from .registry import ContentRegistry
 from .safety import FREE_SLOTS_SAFE_PHRASE, Issue, sanitize_text
 from .validators import (
@@ -66,6 +76,7 @@ MAX_DRAFT_VARIANTS = 5
 MIN_DRAFT_VARIANTS = 3
 UNAVAILABLE_NOTE = "Требуется уточнение"
 GENERIC_CONTENT_WORDS = ("пост", "сторис", "reels")
+CHECK_DRAFT_TOPIC = "Проверка текста"
 
 _IDEAS_MARKER = "СИЛЬНЫЕ ИДЕИ:"
 _CHECKLIST_MARKER = "ПРОВЕРИТЬ ПЕРЕД ПУБЛИКАЦИЕЙ:"
@@ -434,8 +445,19 @@ class ContentAssistant:
         raw, cached = self._generate(
             "check", request, location_id, CHECK_TEMPERATURE, text
         )
-        issues = list(self._common_checks(text, facts, location_id, text))
-        issues.extend(self._common_checks(raw, facts, location_id, text))
+        # Названия сверяем только по блоку ИСПОЛЬЗОВАННЫЕ_ПОЗИЦИИ: цитаты из
+        # столбца «Фрагмент» таблицы — не товары (пункт 25).
+        issues = list(
+            self._common_checks(
+                text, facts, location_id, text, names_from_declared=True
+            )
+        )
+        issues.extend(
+            self._common_checks(
+                raw, facts, location_id, text, names_from_declared=True
+            )
+        )
+        issues.extend(self._medical_claim_issues(location_id, facts, text))
         issues.extend(self._registry_issues())
         status = STATUS_FIX if any(issue.critical for issue in issues) else STATUS_READY
         return Reply(
@@ -448,6 +470,38 @@ class ContentAssistant:
             knowledge_version=self._knowledge_version(),
             prompt_version=self._prompt_version(),
         )
+
+    def _medical_claim_issues(
+        self, location_id: str, facts: Facts, text: str
+    ) -> list[Issue]:
+        """Правило medical_claim для присланного на проверку текста (пункт 25)."""
+        try:
+            policy = load_content_policy(niche_for_location(location_id))
+        except Exception:
+            return []
+        draft = PostDraft(
+            plan_id="",
+            date=project_today().isoformat(),
+            location_id=location_id,
+            platform=self._platform,
+            format="",
+            topic=CHECK_DRAFT_TOPIC,
+            title="",
+            text=text,
+        )
+        issues: list[Issue] = []
+        for issue in check_medical_claims(draft, facts, policy):
+            if issue.code != "medical_claim":
+                continue
+            issues.append(
+                Issue(
+                    code=issue.code,
+                    severity="critical",
+                    message=issue.message,
+                    fragment=str(getattr(issue, "evidence", "") or ""),
+                )
+            )
+        return issues
 
     def post(
         self,
@@ -623,6 +677,8 @@ class ContentAssistant:
         facts: Facts,
         location_id: str,
         user_request: str = "",
+        *,
+        names_from_declared: bool = False,
     ) -> list[Issue]:
         issues: list[Issue] = []
         issues.extend(validate_locations(text, location_id))
@@ -632,9 +688,15 @@ class ContentAssistant:
                 text, facts.price_map(), facts.entity_names()
             )
         )
+        entity_text = text
+        if names_from_declared:
+            # В режиме проверки названия берём только из служебного блока
+            # ИСПОЛЬЗОВАННЫЕ_ПОЗИЦИИ: цитаты из таблицы — не товары.
+            declared, _cleaned = extract_declared_entities(text)
+            entity_text = "\n".join(f"«{name}»" for name in declared)
         issues.extend(
             validate_entities(
-                text,
+                entity_text,
                 [*facts.entity_names(), *facts.protected_names()],
                 facts.categories(),
             )
