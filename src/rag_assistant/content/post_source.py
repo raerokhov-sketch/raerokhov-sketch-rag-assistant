@@ -159,6 +159,48 @@ def parse_target_date(text: str, *, today: date):
     return resolve_date(text, today=today)
 
 
+def request_date_from_text(
+    text: str,
+    *,
+    today: date,
+    next_date: date | None = None,
+) -> date:
+    """Дата из текста запроса или идеи тем же разбором, что и запрос по плану.
+
+    Понимает «на завтра», «завтра», «послезавтра», «на 11 декабря»,
+    «11.12.2026», «следующий пост». Без даты возвращает ``today``.
+    """
+    normalized = normalize_date_text(text)
+    if not normalized:
+        return today
+    candidates: list[str] = []
+    if re.search(r"\bпослезавтра\b", normalized):
+        candidates.append("послезавтра")
+    if re.search(r"\bзавтра\b", normalized):
+        candidates.append("на завтра")
+    if re.search(r"\bсегодня\b", normalized):
+        candidates.append("сегодня")
+    named = re.search(
+        r"(?:^|\s)(?:на\s+)?(\d{1,2}\s+[а-я]+(?:\s+\d{4})?)(?:\s|$)",
+        normalized,
+    )
+    if named:
+        candidates.append(f"на {named.group(1)}")
+    numeric = re.search(
+        r"(?<!\d)(\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?)(?!\d)",
+        normalized,
+    )
+    if numeric:
+        candidates.append(numeric.group(1))
+    for candidate in candidates:
+        target = parse_target_date(candidate, today=today)
+        if target is not None:
+            return target
+    if any(phrase in normalized for phrase in NEXT_PHRASES) or "следующий пост" in normalized:
+        return next_date or today
+    return today
+
+
 def _plan_date_from_service_words(normalized: str, *, today: date):
     """Дата для запроса «по плану», если содержательной идеи в нём нет.
 

@@ -9,6 +9,7 @@ from datetime import date
 
 from ..cache import SQLiteAnswerCache
 from ..config import CHAT_MODEL, create_openai_client
+from ..knowledge.locations import ZH_LOCATIONS
 from ..knowledge.manifest import load_manifest
 from .calendar import sanitize_season
 from .dates import project_today
@@ -24,7 +25,13 @@ from .entities import (
     replace_unknown_entities,
     sanitize_unknown_products,
 )
-from .facts import Facts, assess_request_coverage, collect_facts
+from .facts import (
+    Facts,
+    assess_request_coverage,
+    collect_facts,
+    has_promotion_intent,
+    hashtag_geos_for_post,
+)
 from .json_utils import loads_lenient
 from .plan_parser import drafts_from_slots
 from .modes import (
@@ -35,15 +42,22 @@ from .modes import (
     post_request,
     quick_request,
 )
+from .post_prompt import collect_prompt_facts, promotions_block, supply_note_required
+from .post_source import request_date_from_text
 from .prompts import load_system_prompt, prompt_version
 from .policies import (
     load_content_policy,
     niche_for_location,
     supply_confirmation_markers_for_location,
 )
-from .quality_gate import check_medical_claims
+from .quality_gate import check_medical_claims, check_supply_claims
 from .registry import ContentRegistry
-from .safety import FREE_SLOTS_SAFE_PHRASE, Issue, sanitize_text
+from .safety import (
+    FREE_SLOTS_SAFE_PHRASE,
+    Issue,
+    replace_serpukhov_place,
+    sanitize_text,
+)
 from .validators import (
     KIND_FREE_SLOTS,
     PlanSlot,
@@ -66,6 +80,7 @@ from .validators import (
     validate_soon_services,
     validate_text_hashtags,
     validate_visuals,
+    replace_unconfirmed_cta,
 )
 
 STATUS_READY = "Готов к проверке"
@@ -364,7 +379,28 @@ class ContentAssistant:
         goal: str | None = None,
     ) -> Reply:
         facts = self._facts(location_id)
-        request = ideas_request(facts, source_plan, goal)
+        request_text = " ".join(
+            str(part or "") for part in (source_plan, goal)
+        ).strip()
+        post_date = self._post_date_for_text(request_text)
+        promotions, promo_block = self._promotion_prompt(
+            location_id, facts, request_text, post_date
+        )
+        promo_intent = has_promotion_intent(request_text)
+        if promo_intent and not promotions:
+            return self._no_active_promotions_reply(
+                "ideas", location_id, post_date
+            )
+        prompt_facts = self._prompt_facts_for_request(
+            facts, request_text, post_date
+        )
+        request = ideas_request(
+            prompt_facts,
+            source_plan,
+            goal,
+            promotions_block=promo_block,
+            promo_intent=bool(promo_intent and promotions),
+        )
         raw, cached = self._generate(
             "ideas",
             request,
@@ -379,7 +415,7 @@ class ContentAssistant:
             facts,
             cached,
             extra_issues=self._registry_issues(),
-            user_request=f"{source_plan or ''} {goal or ''}".strip(),
+            user_request=request_text,
         )
 
     def quick(self, location_id: str, request: str) -> Reply:
@@ -391,9 +427,26 @@ class ContentAssistant:
         )
         if not coverage.covered:
             return self._clarification(location_id, facts, request, coverage)
+        post_date = self._post_date_for_text(request)
+        promotions, promo_block = self._promotion_prompt(
+            location_id, facts, request, post_date
+        )
+        promo_intent = has_promotion_intent(request)
+        if promo_intent and not promotions:
+            return self._no_active_promotions_reply(
+                "quick", location_id, post_date
+            )
+        prompt_facts = self._prompt_facts_for_request(
+            facts, request, post_date
+        )
         raw, cached = self._generate(
             "quick",
-            quick_request(facts, request),
+            quick_request(
+                prompt_facts,
+                request,
+                promotions_block=promo_block,
+                promo_intent=bool(promo_intent and promotions),
+            ),
             location_id,
             CREATE_TEMPERATURE,
             request,
@@ -415,14 +468,32 @@ class ContentAssistant:
                 f"до {MAX_DRAFT_VARIANTS}."
             )
         facts = self._facts(location_id)
+        post_date = self._post_date_for_text(idea)
+        promotions, promo_block = self._promotion_prompt(
+            location_id, facts, idea, post_date
+        )
+        promo_intent = has_promotion_intent(idea)
+        if promo_intent and not promotions:
+            return self._no_active_promotions_reply(
+                "draft", location_id, post_date
+            )
         coverage = assess_request_coverage(
             idea, location_id, collection=self._collection
         )
-        if not coverage.covered:
+        if not coverage.covered and not (promo_intent and promotions):
             return self._clarification(location_id, facts, idea, coverage)
+        prompt_facts = self._prompt_facts_for_request(
+            facts, idea, post_date
+        )
         raw, cached = self._generate(
             "draft",
-            draft_request(facts, idea, count),
+            draft_request(
+                prompt_facts,
+                idea,
+                count,
+                promotions_block=promo_block,
+                promo_intent=bool(promo_intent and promotions),
+            ),
             location_id,
             CREATE_TEMPERATURE,
             f"{idea}|{count}",
@@ -458,6 +529,7 @@ class ContentAssistant:
             )
         )
         issues.extend(self._medical_claim_issues(location_id, facts, text))
+        issues.extend(self._supply_claim_issues(location_id, facts, text))
         issues.extend(self._registry_issues())
         status = STATUS_FIX if any(issue.critical for issue in issues) else STATUS_READY
         return Reply(
@@ -512,9 +584,14 @@ class ContentAssistant:
         if not text.strip():
             raise ValueError("Основа поста не должна быть пустой.")
         facts = self._facts(location_id)
+        request_text = f"{text} {visual_description}".strip()
+        post_date = self._post_date_for_text(request_text)
+        prompt_facts = self._prompt_facts_for_request(
+            facts, request_text, post_date
+        )
         raw, cached = self._generate(
             "post",
-            post_request(facts, text, self._platform, visual_description),
+            post_request(prompt_facts, text, self._platform, visual_description),
             location_id,
             CREATE_TEMPERATURE,
             f"{text}|{visual_description}",
@@ -526,13 +603,120 @@ class ContentAssistant:
             facts,
             cached,
             extra_issues=self._registry_issues(),
-            user_request=f"{text} {visual_description}",
+            user_request=request_text,
         )
         return reply
 
 
 
+
+
     # --- внутренняя логика ------------------------------------------------
+
+    def _supply_claim_issues(
+        self,
+        location_id: str,
+        facts: Facts,
+        text: str,
+        *,
+        date_value=None,
+    ) -> list[Issue]:
+        """Правило supply_claim для текста режима/проверки (пункт 30)."""
+        try:
+            policy = load_content_policy(niche_for_location(location_id))
+        except Exception:
+            return []
+        draft = PostDraft(
+            plan_id="",
+            date=(date_value or project_today()).isoformat(),
+            location_id=location_id,
+            platform=self._platform,
+            format="",
+            topic=CHECK_DRAFT_TOPIC,
+            title="",
+            text=text,
+        )
+        issues: list[Issue] = []
+        for issue in check_supply_claims(draft, facts, policy):
+            if issue.code != "supply_claim":
+                continue
+            issues.append(
+                Issue(
+                    code=issue.code,
+                    severity="critical",
+                    message=issue.message,
+                    fragment=str(getattr(issue, "evidence", "") or ""),
+                )
+            )
+        return issues
+
+    def _post_date_for_text(self, text: str):
+        return request_date_from_text(text, today=project_today())
+
+    def _promotion_prompt(
+        self,
+        location_id: str,
+        facts: Facts,
+        request_text: str,
+        post_date,
+    ) -> tuple[tuple[dict, ...], str]:
+        """Акции на дату публикации тем же путём, что у «Готового поста»."""
+        plan_row = {
+            "plan_id": "",
+            "location_id": location_id,
+            "date": post_date.isoformat(),
+            "format": "",
+            "topic": " ".join(str(request_text or "").split()),
+            "idea": " ".join(str(request_text or "").split()),
+            "notes": "",
+        }
+        try:
+            prepared = collect_prompt_facts(
+                plan_row,
+                facts,
+                platform=self._platform,
+                today=post_date,
+            )
+        except Exception:
+            return (), ""
+        promotions = tuple(prepared.promotions)
+        if not promotions:
+            return (), ""
+        return promotions, promotions_block(promotions, post_date)
+
+    def _no_active_promotions_reply(
+        self,
+        mode: str,
+        location_id: str,
+        post_date,
+    ) -> Reply:
+        message = f"Действующих акций на {post_date.isoformat()} в базе нет."
+        return Reply(
+            mode=mode,
+            location_id=location_id,
+            text=message,
+            status=STATUS_FIX,
+            issues=(
+                Issue(
+                    code="no_active_promotions",
+                    severity="critical",
+                    message=message,
+                ),
+            ),
+            knowledge_version=self._knowledge_version(),
+            prompt_version=self._prompt_version(),
+        )
+
+    def _prompt_facts_for_request(
+        self,
+        facts: Facts,
+        request_text: str,
+        post_date,
+    ) -> Facts:
+        hashtags = hashtag_geos_for_post(
+            facts, request_text=request_text, post_date=post_date
+        )
+        return replace(facts, hashtags=tuple(hashtags.items()))
 
     def _facts(self, location_id: str) -> Facts:
         return collect_facts(
@@ -753,11 +937,28 @@ class ContentAssistant:
             entities.text, facts.entity_names(), facts.categories()
         )
         season = sanitize_season(products.text, project_today())
-        sanitized = sanitize_text(season.text, location_id=location_id)
-        fixed_text, hashtag_fixes = replace_unknown_hashtags(
-            sanitized.text, location_id, facts.hashtag_geo()
+        prepared_text = season.text
+        serp_fixes: list[str] = []
+        if location_id in ZH_LOCATIONS:
+            prepared_text, serp_fixes = replace_serpukhov_place(prepared_text)
+        prepared_text, cta_fixes = replace_unconfirmed_cta(
+            prepared_text, facts.all_cta()
         )
-        extra_fixes: list[str] = []
+        sanitized = sanitize_text(prepared_text, location_id=location_id)
+        post_date = project_today()
+        try:
+            post_date = request_date_from_text(
+                user_request, today=project_today()
+            )
+        except Exception:
+            post_date = project_today()
+        hashtag_geos = hashtag_geos_for_post(
+            facts, request_text=user_request, post_date=post_date
+        )
+        fixed_text, hashtag_fixes = replace_unknown_hashtags(
+            sanitized.text, location_id, hashtag_geos
+        )
+        extra_fixes: list[str] = [*serp_fixes, *cta_fixes]
         if (
             mode in {"post", "quick", "draft"}
             and "свободн" in fixed_text.lower()
@@ -777,6 +978,12 @@ class ContentAssistant:
         issues.extend(
             self._common_checks(fixed_text, facts, location_id, user_request)
         )
+        if mode in {"post", "quick", "draft", "ideas"}:
+            issues.extend(
+                self._supply_claim_issues(
+                    location_id, facts, fixed_text, date_value=post_date
+                )
+            )
         if facts.is_empty():
             issues.append(
                 Issue(

@@ -25,6 +25,7 @@ from .post_prompt import (
     collect_prompt_facts,
     supply_note_required,
 )
+from .safety import remove_forbidden_sentences
 
 LLMCallable = Callable[[str, str, float], str]
 
@@ -229,6 +230,12 @@ def _notes(
     return "\n".join(dict.fromkeys(parts))
 
 
+def _text_is_coherent(text: str) -> bool:
+    """Текст после удаления предложений остался связным (не пустой обрывок)."""
+    words = re.findall(r"[A-Za-zА-Яа-яЁё]{2,}", str(text or ""))
+    return len(words) >= 2 and sum(len(word) for word in words) >= 10
+
+
 def _process_fields(
     data: dict,
     facts: Facts,
@@ -246,6 +253,25 @@ def _process_fields(
     profile_phone = str(facts.profile.get("phone", "")).strip()
     text = _sanitize_phone(text, profile_phone, warnings)
     text = _sanitize_site(text, warnings)
+    cleaned_text, forbidden_fixes = remove_forbidden_sentences(
+        text, location_id=location_id
+    )
+    if forbidden_fixes:
+        text = cleaned_text
+        warnings.extend(forbidden_fixes)
+        recheck_text, recheck_fixes = remove_forbidden_sentences(
+            text, location_id=location_id
+        )
+        if recheck_fixes:
+            raise PostGenerationError(
+                "Запрещённые формулировки остались после удаления: "
+                + "; ".join(recheck_fixes)
+            )
+        text = recheck_text
+        if not _text_is_coherent(text):
+            raise PostGenerationError(
+                "Текст потерял связность после удаления запрещённых формулировок."
+            )
     cta, text = _sanitize_cta(
         str(data.get("cta", "")).strip(),
         text,

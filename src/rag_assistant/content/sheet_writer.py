@@ -14,6 +14,7 @@ from .drafts import (
     utc_now,
 )
 from .facts import Facts
+from .post_source import rows_for_date
 from .quality_gate import (
     compose_notes,
     format_validation_summary,
@@ -173,8 +174,12 @@ def approve_post(
     if report.decision != "approve":
         raise QualityGateError(report, report_path)
 
+    try:
+        report_path_text = Path(report_path).as_posix()
+    except TypeError:
+        report_path_text = str(report_path)
     summary = (
-        f"{format_validation_summary(report)} · report {report_path.as_posix()}"
+        f"{format_validation_summary(report)} · report {report_path_text}"
     )
     notes = compose_notes(draft.notes or "", summary)
     record = build_publication_record(
@@ -183,14 +188,38 @@ def approve_post(
         notes=notes,
     )
     writer.append_publication(record)
-    if draft.plan_id and link_plan:
-        writer.update_plan_link(
-            draft.plan_id,
-            draft.date,
-            draft.topic,
-            record["publication_id"],
-            PLAN_STATUS_APPROVED,
-        )
-    record["validation_report_path"] = report_path.as_posix()
+    plan_linked = False
+    if link_plan:
+        link_plan_id = str(draft.plan_id or "").strip()
+        link_date = draft.date
+        link_topic = draft.topic
+        if not link_plan_id and writer is not None:
+            # Пост по идее: ищем строку плана именно на дату черновика.
+            try:
+                target_date = date.fromisoformat(str(draft.date).strip())
+                rows = list(writer.read_plans())
+            except (TypeError, ValueError, AttributeError, Exception):
+                rows = []
+            else:
+                candidates = [
+                    row
+                    for row in rows_for_date(rows, draft.location_id, target_date)
+                    if str(row.get("plan_id", "")).strip()
+                ]
+                if len(candidates) == 1:
+                    link_plan_id = str(candidates[0].get("plan_id", "")).strip()
+                    link_date = str(candidates[0].get("date", link_date)).strip()
+                    link_topic = str(candidates[0].get("topic", link_topic)).strip()
+        if link_plan_id:
+            writer.update_plan_link(
+                link_plan_id,
+                link_date,
+                link_topic,
+                record["publication_id"],
+                PLAN_STATUS_APPROVED,
+            )
+            plan_linked = True
+    record["plan_linked"] = plan_linked
+    record["validation_report_path"] = report_path_text
     _sync_publication_registry(registry, record)
     return record

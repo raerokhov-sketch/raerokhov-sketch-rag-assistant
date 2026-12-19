@@ -28,12 +28,81 @@ MAX_ROWS_PER_SHEET = 400
 
 # Идея про акции: проверяем лист 07, а не каталог товаров.
 PROMOTION_INTENT_KEYS = ("акци", "скидк", "предзаказ", "спецпредложение")
+_PROMO_NEGATION = re.compile(
+    r"\bбез\s+(?:\w+\s+){0,2}(?:акци\w*|скидк\w*|распродаж\w*|спецпредложен\w*)"
+    r"|\bне\s+(?:про\s+)?(?:акци\w*|скидк\w*)"
+)
+# Хештеги про акции: не подставляются, если у поста нет действующей акции.
+PROMO_HASHTAG_MARKERS = ("акци", "скидк", "распродаж")
 
 
 def has_promotion_intent(text: object) -> bool:
     """True, если тема или идея просит акции, скидки или спецпредложение."""
     normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if _PROMO_NEGATION.search(normalized):
+        return False
     return any(key in normalized for key in PROMOTION_INTENT_KEYS)
+
+
+def is_promotional_hashtag(tag: object) -> bool:
+    """Хештег относится к акциям/скидкам (например, #АкцииМосковскаяОбласть)."""
+    normalized = str(tag or "").lower().replace("ё", "е")
+    return any(marker in normalized for marker in PROMO_HASHTAG_MARKERS)
+
+
+def _promo_valid_until_date(row: dict) -> date | None:
+    """Срок акции из ``valid_until`` (ISO, ДД.ММ.ГГГГ, «до 14.01.2027»)."""
+    raw = " ".join(str(row.get("valid_until", "")).split())
+    if not raw:
+        return None
+    iso = parse_valid_until(raw)
+    if iso is None:
+        match = re.search(
+            r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})(?!\d)", raw
+        )
+        if match is not None:
+            day, month, year = match.groups()
+            if len(year) == 2:
+                year = "20" + year
+            iso = f"{year}-{int(month):02d}-{int(day):02d}"
+    if iso is None:
+        return None
+    try:
+        return date.fromisoformat(iso[:10])
+    except ValueError:
+        return None
+
+
+def actual_promotions_on(facts: "Facts", target_date: date) -> tuple[dict, ...]:
+    """Подтверждённые акции, действующие на дату публикации."""
+    actual: list[dict] = []
+    for row in facts.promotions:
+        if row.get("promo_available") is not True:
+            continue
+        until = _promo_valid_until_date(row)
+        if until is None or until < target_date:
+            continue
+        actual.append(row)
+    return tuple(actual)
+
+
+def hashtag_geos_for_post(
+    facts: "Facts",
+    *,
+    request_text: object = "",
+    post_date: date | None = None,
+) -> dict[str, str]:
+    """Разрешённые гео-хештеги поста без акционных, если акции нет."""
+    target = post_date or project_today()
+    promo_allowed = has_promotion_intent(request_text) and bool(
+        actual_promotions_on(facts, target)
+    )
+    result: dict[str, str] = {}
+    for tag, geo in facts.hashtags:
+        if is_promotional_hashtag(tag) and not promo_allowed:
+            continue
+        result[tag] = geo
+    return result
 
 
 @dataclass(frozen=True)
@@ -175,7 +244,7 @@ class Facts:
         return not (self.profile or self.services or self.products)
 
 
-    def context(self, max_chars: int = 7000) -> str:
+    def context(self, max_chars: int = 7000, *, include_promotions: bool = True) -> str:
         """Собирает текстовый контекст только из подтверждённых полей."""
         blocks: list[str] = []
         if self.season_note:
@@ -228,7 +297,7 @@ class Facts:
                 )
             blocks.append("\n".join(lines))
 
-        if self.promotions_available:
+        if include_promotions and self.promotions_available:
             lines = ["Действующие акции (подтверждены в базе):"]
             for row in self.promotions_available:
                 until = format_display_date(row.get("valid_until", ""))
@@ -237,7 +306,7 @@ class Facts:
                     + (f" (до {until})" if until else "")
                 )
             blocks.append("\n".join(lines))
-        elif self.has_no_promotions:
+        elif include_promotions and self.has_no_promotions:
             blocks.append(
                 "Акции: в базе знаний указано «Акции отсутствуют». "
                 "Акционные посты создавать нельзя."

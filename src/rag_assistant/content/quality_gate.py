@@ -836,6 +836,81 @@ def check_medical_claims(
     return issues
 
 
+SUPPLY_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bпояв\w*",
+        r"\bпривез\w*",
+        r"\bзавез\w*",
+        r"\bзавтра\b[^.!?\n]{0,25}\bв\s+продаж\w*",
+        r"\bвсегда\b[^.!?\n]{0,20}\bв\s+наличии\b",
+        r"\bскоро\b[^.!?\n]{0,25}\b(?:буд\w*|появ\w*|привез\w*|прибуд\w*)",
+        r"\bу\s+нас\b[^.!?\n]{0,30}\bвсегда\b",
+        r"\bуже\b[^.!?\n]{0,15}\bв\s+продаж\w*",
+    )
+)
+SUPPLY_FACT_MARKERS = ("поставк", "поступ", "привез", "завоз")
+
+
+def _supply_fact_confirmed(facts: Facts, post_date: date) -> bool:
+    """В базе есть подтверждённый факт поставки именно на дату поста."""
+    iso = post_date.isoformat()
+    display = post_date.strftime("%d.%m.%Y")
+    values: list[str] = [str(value) for value in (facts.profile or {}).values()]
+    for row in (*facts.topics, *facts.products, *facts.promotions):
+        values.append(str(row.get("entity_name", "")))
+        for note in row.get("notes") or ():
+            values.append(str(note))
+    for value in values:
+        normalized = _normalize(value)
+        if not normalized:
+            continue
+        if not any(marker in normalized for marker in SUPPLY_FACT_MARKERS):
+            continue
+        if iso in normalized or display in normalized:
+            return True
+    return False
+
+
+def check_supply_claims(
+    draft: PostDraft,
+    facts: Facts,
+    policy: ContentPolicy | None = None,
+) -> list[ValidationIssue]:
+    """Выдуманная поставка/наличие: допустимо только «Наличие уточняйте перед поездкой»."""
+    post_date = _parse_date(draft.date) or project_today()
+    if _supply_fact_confirmed(facts, post_date):
+        return []
+    text = _normalize(
+        f"{draft.title}\n{draft.text}\n{draft.cta}\n{draft.hashtags}"
+    )
+    if not text:
+        return []
+    issues: list[ValidationIssue] = []
+    seen: set[str] = set()
+    for pattern in SUPPLY_CLAIM_PATTERNS:
+        for match in pattern.finditer(text):
+            fragment = " ".join(str(match.group(0)).split())
+            key = fragment.lower()
+            if not fragment or key in seen:
+                continue
+            seen.add(key)
+            issues.append(
+                ValidationIssue(
+                    layer="factual",
+                    severity="error",
+                    code="supply_claim",
+                    message=(
+                        "Неподтверждённая поставка/наличие: "
+                        f"«{fragment}». Допустимо только «Наличие уточняйте "
+                        "перед поездкой»."
+                    ),
+                    evidence=fragment,
+                )
+            )
+    return issues
+
+
 def _protected_caps_words(facts: Facts | None) -> frozenset[str]:
     """Собирает слова названий из базы знаний, которые не считаются КАПСом.
 
@@ -1209,6 +1284,7 @@ def validate_post_draft(
     issues.extend(check_location(draft, plan_row, facts, policy))
     issues.extend(check_policy_text(draft, policy))
     issues.extend(check_medical_claims(draft, facts, policy))
+    issues.extend(check_supply_claims(draft, facts, policy))
     issues.extend(check_supply(draft, policy, require_supply_note))
     issues.extend(check_free_slots(draft, plan_row, policy))
     issues.extend(

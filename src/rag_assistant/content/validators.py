@@ -669,6 +669,79 @@ def validate_no_free_services(text: str) -> list[Issue]:
     return []
 
 
+_CTA_REPLACE_LINE = re.compile(
+    r"(CTA\s*[:\-—]\s*\**\s*)([^\n]+)", re.IGNORECASE
+)
+_PHONE_NUMBER = re.compile(r"(?<!\d)(?:\+7|8)[\d\s()\-]{9,}\d")
+
+
+def _cta_is_allowed(candidate: str, allowed_cta: list[str]) -> bool:
+    normalized = normalize_cta(candidate)
+    allowed = [normalize_cta(value) for value in allowed_cta if str(value).strip()]
+    if any(
+        normalized == value or value in normalized or normalized in value
+        for value in allowed
+    ):
+        return True
+    return any(
+        all(marker in normalized for marker in markers)
+        for markers in NEUTRAL_CTA_MARKERS
+    )
+
+
+def _phone_digits(value: str) -> str:
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _has_unlisted_phone(candidate: str, allowed_cta: list[str]) -> bool:
+    candidates = list(_PHONE_NUMBER.findall(candidate))
+    if not candidates:
+        return False
+    allowed_digits = {
+        digits
+        for value in allowed_cta
+        for match in _PHONE_NUMBER.findall(value)
+        for digits in (_phone_digits(match),)
+        if digits
+    }
+    return any(_phone_digits(match) not in allowed_digits for match in candidates)
+
+
+def replace_unconfirmed_cta(
+    text: str,
+    allowed_cta,
+) -> tuple[str, list[str]]:
+    """Заменяет CTA не из листа 05 на подтверждённый; убирает чужие телефоны."""
+    allowed = [str(value).strip() for value in allowed_cta if str(value).strip()]
+    if not allowed or not text:
+        return text, []
+    replacement = next(
+        (value for value in allowed if not _has_unlisted_phone(value, allowed)),
+        allowed[0],
+    )
+    fixes: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        prefix, raw = match.group(1), match.group(2)
+        boundary = _CTA_SECTION_BOUNDARY.search(raw)
+        candidate_raw = raw[: boundary.start()] if boundary else raw
+        tail = raw[boundary.start() :] if boundary else ""
+        candidate = candidate_raw.strip().strip("*_` ")
+        if not candidate:
+            return match.group(0)
+        if _cta_is_allowed(candidate, allowed) and not _has_unlisted_phone(
+            candidate, allowed
+        ):
+            return match.group(0)
+        fixes.append(
+            f"CTA «{candidate}» заменён на подтверждённый «{replacement}»"
+        )
+        return prefix + replacement + (f" {tail}" if tail else "")
+
+    replaced = _CTA_REPLACE_LINE.sub(replace, text)
+    return replaced, fixes
+
+
 def validate_cta(text: str, allowed_cta: list[str]) -> list[Issue]:
     """CTA допустим только из листа 05 или нейтральный.
 

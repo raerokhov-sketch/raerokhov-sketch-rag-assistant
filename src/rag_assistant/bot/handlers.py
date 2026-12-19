@@ -48,6 +48,7 @@ from ..content.policies import (
     supply_confirmation_markers_for_location,
     supply_note_triggers_for_location,
 )
+from ..content.entities import names_match, normalize_name
 from ..content.plan_editor import (
     PlanEditError,
     PlanNoChangeError,
@@ -71,6 +72,7 @@ from ..content.post_source import (
     next_row,
     parse_target_date,
     project_today,
+    request_date_from_text,
     rows_for_date,
 )
 from ..content.post_style import load_post_style
@@ -550,11 +552,29 @@ def format_reply(reply, *, include_issues: bool = True) -> str:
         text = f"{reply.text.strip()}\n\n{STATUS_PREFIX} {reply.status}"
     if STATUS_PREFIX not in text:
         text = f"{text}\n\n{STATUS_PREFIX} {reply.status}"
+    mode_title = (
+        "уточнение"
+        if reply.mode == "clarification"
+        else MODE_TITLES.get(reply.mode, reply.mode)
+    )
     header = (
         f"Локация: {_location_title(reply.location_id)}\n"
-        f"Режим: {MODE_TITLES.get(reply.mode, reply.mode)}\n"
+        f"Режим: {mode_title}\n"
     )
     return f"{header}\n{text}"
+
+
+def _clarification_matches(reply) -> tuple[str, ...]:
+    """Ближайшие подтверждённые позиции из текста уточнения."""
+    text = str(getattr(reply, "text", "") or "")
+    marker = "Ближайшее подтверждённое в базе:"
+    if marker not in text:
+        return ()
+    tail = text.split(marker, 1)[1].strip().splitlines()[0].strip()
+    if not tail or "подходящих позиций нет" in tail:
+        return ()
+    value = tail.rstrip(".").strip()
+    return (value,) if value else ()
 
 
 def _free_slots_requested(text: str) -> bool:
@@ -1078,6 +1098,8 @@ class TelegramBot:
                     chat_id, VISUAL_INACTIVE_TEXT, keyboards.visual_restart()
                 )
             ]
+        if session.pending_clarification:
+            return self._resolve_clarification_text(chat_id, session, text)
         if session.awaiting_plan_edit or (
             session.mode == "plan" and session.pending_plans
         ):
@@ -1149,6 +1171,8 @@ class TelegramBot:
 
         if visual_actions_registry.is_visual_callback(data):
             return self._handle_visual_callback(int(chat_id), session, data)
+        if data.startswith("clar:"):
+            return self._handle_clarification_callback(int(chat_id), session, data)
         if data == "menu":
             replies: list[OutgoingMessage] = []
             if session.pending_post is not None:
@@ -1172,6 +1196,7 @@ class TelegramBot:
             session.mode = mode
             session.location_id = None
             session.awaiting_text = False
+            session.pending_clarification = None
             session.deferred_request = None
             return [
                 *replies,
@@ -2373,6 +2398,29 @@ class TelegramBot:
             )
         ]
 
+    def _idea_target_date(self, idea: str, location_id: str):
+        """Дата поста по идее: из текста запроса тем же разбором, что и по плану."""
+        today = self._today()
+        next_date = None
+        normalized = " ".join(str(idea or "").lower().replace("ё", "е").split())
+        if "следующий пост" in normalized or normalized in {
+            "следующий",
+            "ближайший пост",
+            "пост следующий",
+        }:
+            try:
+                writer = self._writer_factory() if self._writer_factory else None
+                rows = list(writer.read_plans()) if writer is not None else []
+            except Exception:
+                rows = []
+            row = next_row(rows, location_id, today) if rows else None
+            if row is not None:
+                try:
+                    next_date = date.fromisoformat(str(row.get("date", "")).strip())
+                except ValueError:
+                    next_date = None
+        return request_date_from_text(idea, today=today, next_date=next_date)
+
     def _generate_idea_post(
         self, chat_id: int, session, location_id: str, idea: str
     ):
@@ -2385,10 +2433,11 @@ class TelegramBot:
             catalog_miss = not coverage.covered
         except Exception:
             catalog_miss = True
+        target_date = self._idea_target_date(idea, location_id)
         plan_row = build_idea_row(
             location_id,
             idea,
-            date_value=self._today(),
+            date_value=target_date,
             format_name=self._default_post_format(location_id),
         )
         return self._generate_ready_post(
@@ -2703,15 +2752,17 @@ class TelegramBot:
             "approved_at": approved_at.isoformat(),
             "draft": approved_draft,
         }
+        linked_plan = record.get("plan_linked")
+        plan_status_text = (
+            "Лист 11 обновлён, лист 12 не менялся. "
+            if second_post or linked_plan is False
+            else "Лист 11 обновлён, лист 12 связан. "
+        )
         return [
             OutgoingMessage(
                 chat_id,
                 f"Пост утверждён: {record['publication_id']}. "
-                + (
-                    "Лист 11 обновлён, лист 12 не менялся. "
-                    if second_post
-                    else "Лист 11 обновлён, лист 12 связан. "
-                )
+                + plan_status_text
                 + "В соцсети ничего не публикуется; published_at пуст.",
                 keyboards.main_menu(),
             )
@@ -3201,6 +3252,177 @@ class TelegramBot:
         except Exception:
             return False
 
+    def _draft_request_needs_clarification(self, text: str, location_id: str) -> bool:
+        """Запрос не покрыт базой: уточнение задаём раньше вопроса о визуале."""
+        from ..content import facts as facts_module
+
+        original = facts_module.assess_request_coverage
+        # Внешние/тестовые ассистенты без коллекции не проверяем глобальным поиском.
+        if assess_request_coverage is original and not hasattr(
+            self._assistant, "_collection"
+        ):
+            return False
+        try:
+            coverage = assess_request_coverage(
+                text, location_id, collection=self._collection()
+            )
+        except Exception:
+            return False
+        return not bool(getattr(coverage, "covered", True))
+
+    def _clarification_known_names(self, location_id: str) -> list[str]:
+        facts_factory = self._facts_factory or collect_facts
+        try:
+            facts = facts_factory(location_id, platform="Telegram")
+        except Exception:
+            return []
+        return list(facts.entity_names())
+
+    def _handle_clarification_callback(
+        self, chat_id: int, session, data: str
+    ) -> list[OutgoingMessage]:
+        if data == "clar:cancel":
+            session.reset()
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Уточнение отменено. Выберите режим и локацию.",
+                    keyboards.main_menu(),
+                )
+            ]
+        if not data.startswith("clar:use:"):
+            return [
+                OutgoingMessage(
+                    chat_id, "Неизвестная команда.", keyboards.main_menu()
+                )
+            ]
+        pending = session.pending_clarification
+        if not pending:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Уточнение уже не активно.",
+                    keyboards.main_menu(),
+                )
+            ]
+        matches = list(pending.get("matches") or ())
+        try:
+            index = int(data.split(":", 2)[2])
+        except (IndexError, ValueError):
+            index = -1
+        if index < 0 or index >= len(matches):
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Уточнение уже не активно.",
+                    keyboards.clarification_actions(matches),
+                )
+            ]
+        chosen = str(matches[index])
+        session.pending_clarification = None
+        session.awaiting_text = True
+        return self._start_clarification_generation(chat_id, session, chosen)
+
+    def _resolve_clarification_text(
+        self, chat_id: int, session, text: str
+    ) -> list[OutgoingMessage]:
+        pending = session.pending_clarification or {}
+        matches = list(pending.get("matches") or ())
+        normalized = " ".join(
+            str(text or "").lower().replace("ё", "е").split()
+        )
+        if normalized in {"отмена", "отменить", "нет", "не надо", "cancel"}:
+            session.reset()
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Уточнение отменено. Выберите режим и локацию.",
+                    keyboards.main_menu(),
+                )
+            ]
+        confirmed = normalized in {
+            "да",
+            "подтверждаю",
+            "подверждаю",
+            "верно",
+            "ок",
+            "хорошо",
+        } or normalized.startswith(("подтвержд", "подвержд"))
+        chosen = ""
+        if confirmed and matches:
+            chosen = str(matches[0])
+        elif not confirmed:
+            answer_norm = normalize_name(text)
+            location_id = str(session.location_id or "")
+            known = [*matches, *self._clarification_known_names(location_id)]
+            candidates = list(
+                dict.fromkeys(str(name) for name in known if str(name).strip())
+            )
+            for candidate in matches:
+                if answer_norm and answer_norm == normalize_name(candidate):
+                    chosen = str(candidate)
+                    break
+            if not chosen:
+                for candidate in candidates:
+                    if names_match(text, candidate):
+                        chosen = candidate
+                        break
+        if not chosen:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Уточните запрос: выберите позицию из базы или напишите её название.",
+                    keyboards.clarification_actions(matches),
+                )
+            ]
+        session.pending_clarification = None
+        session.awaiting_text = True
+        return self._start_clarification_generation(chat_id, session, chosen)
+
+    def _start_clarification_generation(
+        self, chat_id: int, session, chosen: str
+    ) -> list[OutgoingMessage]:
+        mode = session.mode
+        location_id = session.location_id
+        if not mode or not location_id:
+            session.reset()
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Сначала выберите режим и локацию.",
+                    keyboards.main_menu(),
+                )
+            ]
+        if mode == "draft":
+            if self._visual_gate and not session.visual_mode:
+                return self._ask_visual_question(
+                    chat_id,
+                    session,
+                    action="draft",
+                    location_id=location_id,
+                    text=chosen,
+                )
+            return self._run(
+                chat_id,
+                lambda: self.assistant.draft(location_id, chosen, DRAFT_VARIANTS),
+                session,
+                request_text=chosen,
+            )
+        if mode == "quick":
+            return self._run(
+                chat_id,
+                lambda: self.assistant.quick(location_id, chosen),
+                session,
+                request_text=chosen,
+            )
+        if mode == "post":
+            return self._handle_post_request(
+                chat_id, session, location_id, chosen
+            )
+        if mode == "ideas":
+            return self._dispatch(chat_id, "ideas", location_id, chosen)
+        return self._dispatch(chat_id, mode, location_id, chosen)
+
     def _dispatch(
         self,
         chat_id: int,
@@ -3229,6 +3451,15 @@ class TelegramBot:
                     chat_id, draft_session, location_id, text
                 )
             if self._visual_gate and not draft_session.visual_mode:
+                if self._draft_request_needs_clarification(text, location_id):
+                    return self._run(
+                        chat_id,
+                        lambda: self.assistant.draft(
+                            location_id, text, DRAFT_VARIANTS
+                        ),
+                        draft_session,
+                        request_text=text,
+                    )
                 return self._ask_visual_question(
                     chat_id,
                     draft_session,
@@ -3249,9 +3480,21 @@ class TelegramBot:
             return [
                 OutgoingMessage(chat_id, "Неизвестный режим.", keyboards.main_menu())
             ]
-        return self._run(chat_id, call, self._sessions.get(chat_id))
+        return self._run(
+            chat_id,
+            call,
+            self._sessions.get(chat_id),
+            request_text=text,
+        )
 
-    def _run(self, chat_id: int, call, session) -> list[OutgoingMessage]:
+    def _run(
+        self,
+        chat_id: int,
+        call,
+        session,
+        *,
+        request_text: str = "",
+    ) -> list[OutgoingMessage]:
         try:
             reply = call()
         except Exception as exc:  # сеть, модель, база знаний
@@ -3263,11 +3506,26 @@ class TelegramBot:
                 )
             ]
 
-        session.reset()
+        clarification = getattr(reply, "mode", "") == "clarification"
+        matches: tuple[str, ...] = ()
+        if clarification:
+            matches = _clarification_matches(reply)
+            session.pending_clarification = {
+                "idea": str(request_text or ""),
+                "matches": matches,
+            }
+            session.awaiting_text = True
+        else:
+            session.reset()
         parts = split_message(format_reply(reply))
         messages = [OutgoingMessage(chat_id, part) for part in parts]
+        last_keyboard = (
+            keyboards.clarification_actions(matches)
+            if clarification
+            else keyboards.after_reply_menu()
+        )
         messages[-1] = OutgoingMessage(
-            chat_id, messages[-1].text, keyboards.after_reply_menu()
+            chat_id, messages[-1].text, last_keyboard
         )
         return messages
 

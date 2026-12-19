@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 
 from .facts import Facts
+from .post_prompt import PROMO_NO_PRODUCTS_RULE, PROMO_VERBATIM_RULE
 from .validators import FORMATION_POST, PlanSlot
 
 COMMON_RULES = """\
@@ -23,8 +24,23 @@ COMMON_RULES = """\
 """
 
 
-def _facts_block(facts: Facts) -> str:
-    return f"Данные локации:\n{facts.context()}\n"
+def _facts_block(facts: Facts, promotions_block: str | None = None) -> str:
+    if promotions_block is None:
+        return f"Данные локации:\n{facts.context()}\n"
+    context = facts.context(include_promotions=False)
+    block = f"Данные локации:\n{context}\n"
+    if promotions_block:
+        block += (
+            "\nДействующие акции (подтверждены в базе):\n"
+            f"{promotions_block}\n"
+        )
+    return block
+
+
+def _promo_rules(promo_intent: bool) -> str:
+    if not promo_intent:
+        return ""
+    return f"{PROMO_VERBATIM_RULE}\n{PROMO_NO_PRODUCTS_RULE}\n"
 
 
 PREVIOUS_TOPICS_LIMIT = 10
@@ -123,6 +139,9 @@ def ideas_request(
     facts: Facts,
     source_plan: str | None = None,
     goal: str | None = None,
+    *,
+    promotions_block: str = "",
+    promo_intent: bool = False,
 ) -> str:
     plan_block = (
         f"Готовый план, по которому нужно работать:\n{source_plan}\n\n"
@@ -133,19 +152,27 @@ def ideas_request(
     return (
         f"Режим: идеи постов для «{facts.label}».\n"
         f"{plan_block}{goal_block}"
-        f"{_facts_block(facts)}"
+        f"{_facts_block(facts, promotions_block)}"
         f"{COMMON_RULES}\n"
+        f"{_promo_rules(promo_intent)}"
         "Дай 4–5 разных предложений постов. Для каждого: тема, формат, идея, "
         "визуал, CTA. Не пересоздавай план."
     )
 
 
-def quick_request(facts: Facts, request: str) -> str:
+def quick_request(
+    facts: Facts,
+    request: str,
+    *,
+    promotions_block: str | None = None,
+    promo_intent: bool = False,
+) -> str:
     return (
         f"Режим: быстрый запрос для «{facts.label}».\n"
         f"Запрос владельца: {request}\n\n"
-        f"{_facts_block(facts)}"
+        f"{_facts_block(facts, promotions_block)}"
         f"{COMMON_RULES}\n"
+        f"{_promo_rules(promo_intent)}"
         "Дай 4–5 разных предложений постов под эту задачу: тема, формат, идея, "
         "визуал, CTA. В конце отдельной строкой спроси: "
         "«Какие макеты или фотографии будем использовать: предоставите материалы, "
@@ -153,13 +180,21 @@ def quick_request(facts: Facts, request: str) -> str:
     )
 
 
-def draft_request(facts: Facts, idea: str, count: int) -> str:
+def draft_request(
+    facts: Facts,
+    idea: str,
+    count: int,
+    *,
+    promotions_block: str = "",
+    promo_intent: bool = False,
+) -> str:
     return (
         f"Режим: черновик поста для «{facts.label}».\n"
         f"Идея: {idea}\n"
         f"Подготовь {count} вариантов черновика.\n\n"
-        f"{_facts_block(facts)}"
+        f"{_facts_block(facts, promotions_block)}"
         f"{COMMON_RULES}\n"
+        f"{_promo_rules(promo_intent)}"
         "Для каждого варианта: заголовок, текст 400–800 знаков, CTA, 5–8 хештегов "
         "только из разрешённого списка. Нумеруй варианты."
     )

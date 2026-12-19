@@ -4,6 +4,7 @@ import re
 from datetime import date
 
 from ..knowledge.normalize import parse_valid_until
+from .entities import words_match
 from .facts import Facts
 from .quality_models import ClaimCheck, ContentPolicy
 
@@ -44,15 +45,53 @@ def _entity_name(row: dict) -> str:
     return str(row.get("entity_name", "")).strip()
 
 
-def _entity_for_marker(rows, marker_norm: str) -> str:
-    return next(
-        (
-            _entity_name(row)
-            for row in rows
-            if marker_norm in _norm(_entity_name(row))
-        ),
-        "",
+def _marker_words(value: str) -> list[str]:
+    return [word for word in _WORD.findall(_norm(value)) if len(word) >= 3]
+
+
+def _words_cover(marker_words: list[str], row_words: list[str]) -> bool:
+    if not marker_words or not row_words:
+        return False
+    return all(
+        any(words_match(marker_word, row_word) for row_word in row_words)
+        for marker_word in marker_words
     )
+
+
+def _entity_for_marker(
+    rows,
+    marker_norm: str,
+    *,
+    use_category: bool = False,
+) -> str:
+    """Подтверждённая позиция по названию/основе слова и категории."""
+    if not marker_norm:
+        return ""
+    marker_words = _marker_words(marker_norm)
+    for row in rows:
+        name = _entity_name(row)
+        if not name:
+            continue
+        name_norm = _norm(name)
+        if marker_norm in name_norm:
+            return name
+        if _words_cover(marker_words, _marker_words(name)):
+            return name
+        if not use_category:
+            continue
+        category = str(row.get("category", "")).strip()
+        if not category:
+            continue
+        category_norm = _norm(category)
+        if (
+            marker_norm == category_norm
+            or marker_norm in category_norm
+            or category_norm in marker_norm
+        ):
+            return name
+        if _words_cover(marker_words, _marker_words(category)):
+            return name
+    return ""
 
 
 def _service_claims(
@@ -104,7 +143,13 @@ def _product_claims(
     used: set[str] = set()
     specific_norm = {_norm(marker) for marker in specific if _norm(marker)}
     candidates = [
-        (marker, marker_norm, _entity_for_marker(facts.products, marker_norm))
+        (
+            marker,
+            marker_norm,
+            _entity_for_marker(
+                facts.products, marker_norm, use_category=True
+            ),
+        )
         for marker in (*markers, *specific)
         for marker_norm in (_norm(marker),)
         if marker_norm and marker_norm in normalized

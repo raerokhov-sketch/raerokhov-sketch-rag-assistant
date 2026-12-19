@@ -154,6 +154,43 @@ class Issue:
         return self.severity == "critical"
 
 
+_SERP_ALLOWED = re.compile(
+    r"рядом\s+с\s+Серпухов\w*(?:\s*,?\s*за\s+рекой)?", re.IGNORECASE
+)
+_SERP_PLACE = re.compile(
+    r"(?<![а-яa-z])(?:(?:в|во|из|под|г\.?|город[а-яё]*)\s+)?серпухов[а-яё]*",
+    re.IGNORECASE,
+)
+SERPUKHOV_PLACE_PHRASE = "рядом с Серпуховом, за рекой"
+
+
+def replace_serpukhov_place(text: str) -> tuple[str, list[str]]:
+    """Заменяет «Серпухов» как место на «рядом с Серпуховом, за рекой»."""
+    value = str(text or "")
+    if not value or "серпухов" not in value.lower():
+        return value, []
+    protected: list[str] = []
+
+    def keep(match: re.Match[str]) -> str:
+        protected.append(match.group(0))
+        return f"\x00SER{len(protected) - 1}\x00"
+
+    staged = _SERP_ALLOWED.sub(keep, value)
+    fixes: list[str] = []
+
+    def replace(_match: re.Match[str]) -> str:
+        fixes.append(
+            "«Серпухов» как место заменён на "
+            f"«{SERPUKHOV_PLACE_PHRASE}»"
+        )
+        return SERPUKHOV_PLACE_PHRASE
+
+    staged = _SERP_PLACE.sub(replace, staged)
+    for index, original in enumerate(protected):
+        staged = staged.replace(f"\x00SER{index}\x00", original)
+    return staged, fixes
+
+
 def _stop_words(location_id: str) -> tuple[str, ...]:
     return SALON_STOP_WORDS if location_id == LOCATION_TK else SHOP_STOP_WORDS
 
@@ -330,6 +367,16 @@ def _remove_forbidden_sentences(
         if kept:
             kept_lines.append(" ".join(kept))
     return "\n".join(kept_lines).strip(), removed
+
+
+def remove_forbidden_sentences(
+    text: str,
+    *,
+    location_id: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Удаляет предложения с запрещёнными формулировками (тот же фильтр)."""
+    cleaned, fixes = _remove_forbidden_sentences(text, location_id)
+    return cleaned, tuple(fixes)
 
 
 def _availability_markers(location_id, policy_dir=None):

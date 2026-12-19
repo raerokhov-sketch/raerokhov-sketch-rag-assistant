@@ -1837,5 +1837,820 @@ class CheckModeMedicalClaimTests(unittest.TestCase):
         self.assertNotIn("не найдено в базе знаний", reply.render())
 
 
+class _LinkWriter(_FakeWriter):
+    """Писатель с фиксацией публикаций и связей листа 12."""
+
+    def __init__(self, rows=None) -> None:
+        super().__init__(rows)
+        self.publications: list[dict] = []
+        self.links: list[tuple] = []
+
+    def append_publication(self, record):
+        self.publications.append(dict(record))
+        return SimpleNamespace(created=(record["publication_id"],))
+
+    def update_plan_link(self, plan_id, date, topic, publication_id, status):
+        self.links.append((plan_id, date, topic, publication_id, status))
+        return True
+
+
+def _freeze_day(day: date):
+    return patch(
+        "rag_assistant.bot.handlers.project_today",
+        side_effect=lambda now=None: day,
+    )
+
+
+def _idea_date_bot(rows=None):
+    writer = _LinkWriter(rows or [])
+    generator = _RecordingGenerator()
+    bot = TelegramBot(
+        writer_factory=lambda: writer,
+        post_generator_factory=lambda: generator,
+        facts_factory=lambda location_id, platform="Telegram": facts_tk(),
+        visual_gate=False,
+        allowed_user_ids=(USER_ID,),
+    )
+    return bot, generator, writer
+
+
+class IdeaPostDateTests(unittest.TestCase):
+    """Пункт 31: дата из идеи попадает в черновик, лист 11 и связывание."""
+
+    def test_idea_tomorrow_uses_tomorrow_date(self) -> None:
+        bot, generator, _writer = _idea_date_bot()
+        with _freeze_day(date(2026, 12, 18)), _env(), _idea_env():
+            bot.handle(_cb("mode:post"))
+            bot.handle(_cb("loc:TK"))
+            messages = bot.handle(_msg("Пост про акции на завтра"))
+
+        self.assertEqual(len(generator.calls), 1)
+        self.assertEqual(generator.calls[0]["date"], "2026-12-19")
+        self.assertEqual(bot._sessions.get(CHAT_ID).pending_post.date, "2026-12-19")
+        self.assertIn("Дата: 2026-12-19", messages[0].text)
+
+    def test_idea_without_date_uses_today(self) -> None:
+        bot, generator, _writer = _idea_date_bot()
+        with _freeze_day(date(2026, 12, 18)), _env(), _idea_env():
+            bot.handle(_cb("mode:post"))
+            bot.handle(_cb("loc:TK"))
+            messages = bot.handle(_msg("Пост про акции"))
+
+        self.assertEqual(generator.calls[0]["date"], "2026-12-18")
+        self.assertIn("Дата: 2026-12-18", messages[0].text)
+
+    def test_idea_date_phrases_are_parsed(self) -> None:
+        cases = (
+            ("Пост про акции послезавтра", "2026-12-20"),
+            ("Пост про акции на 25 декабря", "2026-12-25"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                bot, generator, _writer = _idea_date_bot()
+                with _freeze_day(date(2026, 12, 18)), _env(), _idea_env():
+                    bot.handle(_cb("mode:post"))
+                    bot.handle(_cb("loc:TK"))
+                    bot.handle(_msg(text))
+                self.assertEqual(generator.calls[0]["date"], expected)
+
+    def test_approve_links_plan_row_on_idea_date_only(self) -> None:
+        from rag_assistant.content import sheet_writer
+
+        rows = [
+            _plan_row_for("plan-18", "2026-12-18", "Тема 18"),
+            _plan_row_for("plan-19", "2026-12-19", "Тема 19"),
+        ]
+        bot, _generator, writer = _idea_date_bot(rows)
+        with _freeze_day(date(2026, 12, 18)), _env(), _idea_env(), patch.object(
+            sheet_writer,
+            "validate_post_draft",
+            return_value=SimpleNamespace(decision="approve", score=95.0, issues=[]),
+        ), patch.object(
+            sheet_writer, "save_validation_report", return_value="report.json"
+        ), patch.object(
+            sheet_writer, "format_validation_summary", return_value="CQG: approve"
+        ):
+            bot.handle(_cb("mode:post"))
+            bot.handle(_cb("loc:TK"))
+            bot.handle(_msg("Пост про акции на завтра"))
+            approved = bot.handle(_msg("утверждаю"))
+
+        self.assertEqual(writer.publications[-1]["date"], "2026-12-19")
+        self.assertEqual(len(writer.links), 1)
+        plan_id, link_date, _topic, publication_id, status = writer.links[0]
+        self.assertEqual(plan_id, "plan-19")
+        self.assertEqual(link_date, "2026-12-19")
+        self.assertEqual(publication_id, writer.publications[-1]["publication_id"])
+        self.assertEqual(status, "approved")
+        self.assertIn("лист 12 связан", approved[0].text)
+
+    def test_approve_without_row_on_date_does_not_link_foreign_row(self) -> None:
+        from rag_assistant.content import sheet_writer
+
+        rows = [_plan_row_for("plan-18", "2026-12-18", "Тема 18")]
+        bot, _generator, writer = _idea_date_bot(rows)
+        with _freeze_day(date(2026, 12, 18)), _env(), _idea_env(), patch.object(
+            sheet_writer,
+            "validate_post_draft",
+            return_value=SimpleNamespace(decision="approve", score=95.0, issues=[]),
+        ), patch.object(
+            sheet_writer, "save_validation_report", return_value="report.json"
+        ), patch.object(
+            sheet_writer, "format_validation_summary", return_value="CQG: approve"
+        ):
+            bot.handle(_cb("mode:post"))
+            bot.handle(_cb("loc:TK"))
+            bot.handle(_msg("Пост про акции на завтра"))
+            approved = bot.handle(_msg("утверждаю"))
+
+        self.assertEqual(writer.links, [])
+        self.assertEqual(writer.publications[-1]["date"], "2026-12-19")
+        self.assertIn("лист 12 не менялся", approved[0].text)
+
+
+class ForbiddenPhrasePostTests(unittest.TestCase):
+    """Пункт 32: запрещённые фразы удаляются и в «Готовом посте»."""
+
+    def _generate_post(self, text: str):
+        import json as _json
+
+        from quality_fixtures import facts_tk
+
+        from rag_assistant.content.post_generator import generate_post
+
+        payload = _json.dumps(
+            {
+                "title": "Зимний уход за волосами",
+                "text": text,
+                "hashtags": "#БьютиМенжинского",
+                "cta": "Запишитесь через онлайн-запись салона.",
+                "visual_description": "Нейтральный фон.",
+                "notes": "",
+            },
+            ensure_ascii=False,
+        )
+        plan = {
+            "plan_id": "plan-TK-test",
+            "location_id": "TK",
+            "date": "2026-12-08",
+            "format": "Пост",
+            "topic": "Уход за волосами",
+            "idea": "Уход",
+            "status": "draft",
+        }
+        with patch(
+            "rag_assistant.content.post_generator.save_post_draft",
+            return_value=None,
+        ):
+            return generate_post(
+                plan,
+                facts=facts_tk(),
+                llm=lambda system, user, temperature: payload,
+                today=date(2026, 12, 8),
+            )
+
+    def test_forbidden_sentence_is_removed(self) -> None:
+        from quality_fixtures import TK_TEXT
+
+        draft = self._generate_post(
+            f"{TK_TEXT} Не упустите шанс воспользоваться этими выгодными "
+            "предложениями."
+        )
+
+        self.assertNotIn("Не упустите", draft.text)
+        self.assertIn("Зимой волосы требуют бережного внимания", draft.text)
+        self.assertIn("удалено предложение", draft.notes)
+
+    def test_neutral_text_is_unchanged(self) -> None:
+        from quality_fixtures import TK_TEXT
+
+        draft = self._generate_post(TK_TEXT)
+
+        self.assertEqual(draft.text, TK_TEXT)
+
+    def test_incoherent_after_removal_raises_error(self) -> None:
+        from rag_assistant.content.post_generator import PostGenerationError
+
+        with self.assertRaises(PostGenerationError):
+            self._generate_post(
+                "Не упустите шанс воспользоваться этими выгодными предложениями."
+            )
+
+
+class _ClarifyingAssistant:
+    """Фейковый ассистент: первый запрос просит уточнение по базе."""
+
+    def __init__(self) -> None:
+        self.drafts: list[tuple] = []
+
+    def draft(self, location_id, idea, count=3):
+        from rag_assistant.content.safety import Issue
+
+        self.drafts.append((location_id, idea))
+        if "раковую неделю" in idea.lower():
+            return Reply(
+                mode="clarification",
+                location_id=location_id,
+                text=(
+                    "Требуется уточнение: в базе знаний нет подтверждённых данных "
+                    "по запросу «Анонсировать раковую неделю».\n"
+                    "Ближайшее подтверждённое в базе: Раки живые крупные.\n"
+                    "Уточните товар, услугу или тему — и я подготовлю идеи."
+                ),
+                status="Требует правки",
+                issues=(
+                    Issue(
+                        code="no_confirmed_data",
+                        severity="critical",
+                        message="нет подтверждённых данных",
+                    ),
+                ),
+            )
+        return Reply(
+            mode="draft",
+            location_id=location_id,
+            text=f"Черновик поста по «{idea}».",
+            status="Готов к проверке",
+        )
+
+
+def _clarification_bot(*, visual_gate: bool = False):
+    assistant = _ClarifyingAssistant()
+    bot = TelegramBot(
+        assistant=assistant,
+        writer_factory=lambda: _FakeWriter([]),
+        facts_factory=lambda location_id, platform="Telegram": facts_tk(),
+        visual_gate=visual_gate,
+        allowed_user_ids=(USER_ID,),
+    )
+    return bot, assistant
+
+
+def _button_labels(markup: dict | None) -> list[str]:
+    if not markup:
+        return []
+    return [
+        button.get("text", "")
+        for row in markup.get("inline_keyboard", [])
+        for button in row
+    ]
+
+
+def _start_clarification(*, visual_gate: bool = False):
+    bot, assistant = _clarification_bot(visual_gate=visual_gate)
+    bot.handle(_cb("mode:draft"))
+    bot.handle(_cb("loc:ZH_S"))
+    messages = bot.handle(_msg("Анонсировать раковую неделю"))
+    return bot, assistant, messages
+
+
+class ClarificationDialogTests(unittest.TestCase):
+    """Пункт 26: уточнение не рвёт диалог и хранит режим/локацию."""
+
+    def test_clarification_keeps_mode_and_offers_buttons(self) -> None:
+        bot, _assistant, messages = _start_clarification()
+
+        text = messages[0].text
+        self.assertIn("Режим: уточнение", text)
+        self.assertNotIn("Режим: clarification", text)
+        labels = _button_labels(messages[0].reply_markup)
+        self.assertIn("Использовать: Раки живые крупные", labels)
+        self.assertIn("Отмена", labels)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.mode, "draft")
+        self.assertEqual(session.location_id, "ZH_S")
+        self.assertIsNotNone(session.pending_clarification)
+        self.assertEqual(
+            session.pending_clarification["idea"], "Анонсировать раковую неделю"
+        )
+        self.assertIn(
+            "Раки живые крупные", session.pending_clarification["matches"]
+        )
+
+    def test_position_name_answer_starts_generation(self) -> None:
+        bot, assistant, _messages = _start_clarification()
+
+        reply = bot.handle(_msg("Раки живые крупные"))
+
+        self.assertIn("Черновик поста", reply[0].text)
+        self.assertEqual(assistant.drafts[-1], ("ZH_S", "Раки живые крупные"))
+        session = bot._sessions.get(CHAT_ID)
+        self.assertIsNone(session.pending_clarification)
+
+    def test_confirm_word_starts_generation(self) -> None:
+        for answer in ("подтверждаю", "подверждаю", "да"):
+            with self.subTest(answer=answer):
+                bot, assistant, _messages = _start_clarification()
+                reply = bot.handle(_msg(answer))
+                self.assertIn("Черновик поста", reply[0].text)
+                self.assertEqual(
+                    assistant.drafts[-1], ("ZH_S", "Раки живые крупные")
+                )
+
+
+    def test_use_button_and_cancel_button(self) -> None:
+        bot, assistant, messages = _start_clarification()
+        data = None
+        for row in messages[0].reply_markup["inline_keyboard"]:
+            for button in row:
+                if button["text"] == "Использовать: Раки живые крупные":
+                    data = button["callback_data"]
+        self.assertIsNotNone(data)
+
+        reply = bot.handle(_cb(data))
+
+        self.assertIn("Черновик поста", reply[0].text)
+        self.assertEqual(assistant.drafts[-1], ("ZH_S", "Раки живые крупные"))
+
+        bot, _assistant, _messages = _start_clarification()
+        cancelled = bot.handle(_cb("clar:cancel"))
+        self.assertIn("Выберите режим", cancelled[0].text)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertIsNone(session.pending_clarification)
+        self.assertIsNone(session.mode)
+        self.assertIsNone(session.location_id)
+
+    def test_cancel_text_resets_clarification(self) -> None:
+        bot, assistant, _messages = _start_clarification()
+
+        reply = bot.handle(_msg("Отмена"))
+
+        self.assertIn("Выберите режим", reply[0].text)
+        self.assertEqual(assistant.drafts, [("ZH_S", "Анонсировать раковую неделю")])
+        self.assertIsNone(bot._sessions.get(CHAT_ID).pending_clarification)
+
+    def test_base_check_runs_before_visual_question(self) -> None:
+        bot, assistant = _clarification_bot(visual_gate=True)
+        calls: list[str] = []
+
+        def coverage(request, location_id, **kwargs):
+            calls.append(request)
+            return SimpleNamespace(
+                covered="раковую неделю" not in request.lower(),
+                best_entity="Раки живые крупные",
+            )
+
+        with patch(
+            "rag_assistant.bot.handlers.assess_request_coverage",
+            side_effect=coverage,
+        ):
+            bot.handle(_cb("mode:draft"))
+            bot.handle(_cb("loc:ZH_S"))
+            messages = bot.handle(_msg("Анонсировать раковую неделю"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertTrue(calls)
+        self.assertIn("Требуется уточнение", texts)
+        self.assertIn("Режим: уточнение", texts)
+        self.assertNotIn(VISUAL_QUESTION_TEXT, texts)
+        self.assertTrue(assistant.drafts)
+        self.assertEqual(bot._sessions.get(CHAT_ID).mode, "draft")
+        self.assertEqual(bot._sessions.get(CHAT_ID).location_id, "ZH_S")
+
+
+class _CaptureChat:
+    def __init__(self, answer: str = "") -> None:
+        self.answer = answer
+        self.prompts: list[str] = []
+        self.calls = 0
+
+    def __call__(self, system: str, request: str, temperature: float) -> str:
+        self.calls += 1
+        self.prompts.append(request)
+        return self.answer
+
+
+def _promo_facts():
+    from dataclasses import replace
+
+    from quality_fixtures import facts_zh
+
+    return replace(
+        facts_zh(),
+        promotions=(
+            {
+                "entity_name": "От 3 литров пенного дешевле",
+                "promo_available": True,
+                "valid_until": "2027-01-14",
+                "conditions": "Скидка 10%",
+                "restrictions": "При одновременной покупке 3 литров разливного пива",
+            },
+            {
+                "entity_name": "Экономия при предзаказе",
+                "promo_available": True,
+                "valid_until": "2027-01-14",
+                "conditions": "Скидка 10%",
+                "restrictions": "При заказе ящика пива за 7 дней",
+            },
+        ),
+    )
+
+
+PROMO_ANSWER = (
+    "От 3 литров пенного дешевле — скидка 10% до 14.01.2027.\n"
+    "Экономия при предзаказе — скидка 10% до 14.01.2027."
+)
+
+
+class DraftIdeasPromotionTests(unittest.TestCase):
+    """Пункт 27: «Черновик» и «Идеи» видят те же действующие акции."""
+
+    def setUp(self) -> None:
+        from rag_assistant.cache import SQLiteAnswerCache
+        from rag_assistant.content import assistant as assistant_module
+        from rag_assistant.content.assistant import ContentAssistant
+        from rag_assistant.content.registry import ContentRegistry
+
+        self.assistant_module = assistant_module
+        self._content_assistant = ContentAssistant
+        self._cache_cls = SQLiteAnswerCache
+        self._registry_cls = ContentRegistry
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self._counter = 0
+
+    def _assistant(self, chat):
+        self._counter += 1
+        directory = Path(self._temporary.name)
+        return self._content_assistant(
+            cache=self._cache_cls(directory / f"cache-{self._counter}.sqlite3"),
+            chat=chat,
+            system_prompt="Ты контент-ассистент. Работай только по базе знаний.",
+            registry=self._registry_cls(
+                directory / f"registry-{self._counter}.sqlite3"
+            ),
+        )
+
+    def _patches(self, facts, day):
+        stack = ExitStack()
+        stack.enter_context(
+            patch.object(
+                self.assistant_module, "collect_facts", lambda *a, **k: facts
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                self.assistant_module,
+                "assess_request_coverage",
+                lambda *a, **k: SimpleNamespace(covered=True, best_entity=""),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                self.assistant_module, "project_today", return_value=day
+            )
+        )
+        return stack
+
+    def test_draft_uses_same_two_promotions_and_deadline(self) -> None:
+        chat = _CaptureChat(PROMO_ANSWER)
+        assistant = self._assistant(chat)
+        with self._patches(_promo_facts(), date(2026, 12, 18)):
+            assistant.draft("ZH_L", "пост про акции", 3)
+
+        prompt = chat.prompts[0]
+        self.assertIn("От 3 литров пенного дешевле", prompt)
+        self.assertIn("Экономия при предзаказе", prompt)
+        self.assertIn("Скидка 10%", prompt)
+        self.assertIn("Действует до: 14.01.2027", prompt)
+        self.assertIn("Действующие акции", prompt)
+
+    def test_ideas_use_same_two_promotions_and_deadline(self) -> None:
+        chat = _CaptureChat(PROMO_ANSWER)
+        assistant = self._assistant(chat)
+        with self._patches(_promo_facts(), date(2026, 12, 18)):
+            assistant.ideas("ZH_L", source_plan="пост про акции")
+
+        prompt = chat.prompts[0]
+        self.assertIn("От 3 литров пенного дешевле", prompt)
+        self.assertIn("Экономия при предзаказе", prompt)
+        self.assertIn("Действует до: 14.01.2027", prompt)
+
+    def test_expired_promotions_on_date_return_explicit_message(self) -> None:
+        chat = _CaptureChat("варианты не должны генерироваться")
+        assistant = self._assistant(chat)
+        with self._patches(_promo_facts(), date(2027, 1, 15)):
+            draft = assistant.draft("ZH_L", "пост про акции", 3)
+            ideas = assistant.ideas("ZH_L", source_plan="пост про акции")
+
+        self.assertIn("Действующих акций на 2027-01-15 в базе нет", draft.text)
+        self.assertIn("Действующих акций на 2027-01-15 в базе нет", ideas.text)
+        self.assertEqual(chat.calls, 0)
+
+
+class AutofixTests(unittest.TestCase):
+    """Пункт 28: автоисправление CTA, «Серпухова» и акционных хештегов."""
+
+    def setUp(self) -> None:
+        from rag_assistant.cache import SQLiteAnswerCache
+        from rag_assistant.content import assistant as assistant_module
+        from rag_assistant.content.assistant import ContentAssistant
+        from rag_assistant.content.registry import ContentRegistry
+
+        self.assistant_module = assistant_module
+        self._content_assistant = ContentAssistant
+        self._cache_cls = SQLiteAnswerCache
+        self._registry_cls = ContentRegistry
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self._counter = 0
+
+    def _assistant(self, chat):
+        self._counter += 1
+        directory = Path(self._temporary.name)
+        return self._content_assistant(
+            cache=self._cache_cls(directory / f"cache-{self._counter}.sqlite3"),
+            chat=chat,
+            system_prompt="Ты контент-ассистент. Работай только по базе знаний.",
+            registry=self._registry_cls(
+                directory / f"registry-{self._counter}.sqlite3"
+            ),
+        )
+
+    def _patches(self, facts, day=date(2026, 12, 18)):
+        stack = ExitStack()
+        stack.enter_context(
+            patch.object(
+                self.assistant_module, "collect_facts", lambda *a, **k: facts
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                self.assistant_module,
+                "assess_request_coverage",
+                lambda *a, **k: SimpleNamespace(covered=True, best_entity=""),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                self.assistant_module, "project_today", return_value=day
+            )
+        )
+        return stack
+
+    def test_foreign_cta_and_unknown_phone_replaced(self) -> None:
+        chat = _CaptureChat(
+            "Текст поста про уход. **CTA:** Звоните +7 (999) 123-45-67 "
+            "**Хештеги:** #БьютиМенжинского"
+        )
+        assistant = self._assistant(chat)
+        with self._patches(facts_tk()):
+            reply = assistant.draft("TK", "уход за волосами", 3)
+
+        self.assertIn("Запишитесь через онлайн-запись салона.", reply.text)
+        self.assertNotIn("999", reply.text)
+        self.assertNotIn("cta_not_allowed", {issue.code for issue in reply.issues})
+        self.assertTrue(any("CTA «" in fix for fix in reply.fixes))
+
+    def test_allowed_cta_with_unknown_phone_is_cleaned(self) -> None:
+        chat = _CaptureChat(
+            "Текст поста. CTA: Запишитесь через онлайн-запись салона. "
+            "+7 (999) 123-45-67"
+        )
+        assistant = self._assistant(chat)
+        with self._patches(facts_tk()):
+            reply = assistant.draft("TK", "уход за волосами", 3)
+
+        self.assertNotIn("999", reply.text)
+        self.assertEqual(
+            reply.text.count("Запишитесь через онлайн-запись салона."), 1
+        )
+        self.assertTrue(any("CTA «" in fix for fix in reply.fixes))
+
+    def test_serpukhov_as_place_is_replaced(self) -> None:
+        from quality_fixtures import facts_zh
+
+        chat = _CaptureChat(
+            "Наш магазин в Серпухове, улица Лесная. "
+            "Наличие уточняйте перед поездкой."
+        )
+        assistant = self._assistant(chat)
+        with self._patches(facts_zh()):
+            reply = assistant.ideas("ZH_L", source_plan="идея")
+
+        self.assertIn("рядом с Серпуховом, за рекой", reply.text)
+        self.assertNotIn("в Серпухове", reply.text)
+        self.assertNotIn(
+            "forbidden_location", {issue.code for issue in reply.issues}
+        )
+        self.assertTrue(
+            any("«Серпухов» как место заменён" in fix for fix in reply.fixes)
+        )
+
+    def test_promo_hashtag_not_substituted_without_active_promotion(self) -> None:
+        from dataclasses import replace
+
+        facts = replace(
+            _promo_facts(),
+            hashtags=(
+                *_promo_facts().hashtags,
+                ("#АкцииМосковскаяОбласть", "ZH_REGION"),
+            ),
+        )
+        chat = _CaptureChat("Текст поста без акций. #НеизвестныйТег")
+        assistant = self._assistant(chat)
+        with self._patches(facts):
+            reply = assistant.ideas("ZH_L", source_plan="пост без акций")
+
+        self.assertNotIn("#АкцииМосковскаяОбласть", reply.text)
+        self.assertNotIn("#АкцииМосковскаяОбласть", chat.prompts[0])
+        self.assertIn("#РазливноеЛукьяново", reply.text)
+
+    def test_post_prompt_excludes_promo_hashtag_for_no_promo_request(self) -> None:
+        from dataclasses import replace
+
+        from rag_assistant.content.post_prompt import build_post_prompt
+
+        facts = replace(
+            _promo_facts(),
+            hashtags=(
+                *_promo_facts().hashtags,
+                ("#АкцииМосковскаяОбласть", "ZH_REGION"),
+            ),
+        )
+        plan = {
+            "plan_id": "",
+            "location_id": "ZH_L",
+            "date": "2026-12-08",
+            "format": "Пост",
+            "topic": "пост без акций",
+            "idea": "без акций",
+            "status": "draft",
+        }
+
+        _system, user = build_post_prompt(
+            plan, facts, platform="Telegram", today=date(2026, 12, 8)
+        )
+
+        self.assertNotIn("#АкцииМосковскаяОбласть", user)
+
+
+class ProductLemmaClaimTests(unittest.TestCase):
+    """Пункт 29: товары в множественном числе подтверждаются по основе/категории."""
+
+    def _facts_with_brooms(self):
+        from dataclasses import replace
+
+        from quality_fixtures import facts_zh
+
+        return replace(
+            facts_zh(),
+            products=(
+                {
+                    "entity_name": "IPA Starovar",
+                    "price_value": 350,
+                    "unit": "л.",
+                    "category": "розлив",
+                },
+                {
+                    "entity_name": "Веник для бани берёзовый",
+                    "price_value": 550,
+                    "category": "веники",
+                },
+                {
+                    "entity_name": "Шапка для бани",
+                    "price_value": 400,
+                    "category": "шапки",
+                },
+                {"entity_name": "Дрова", "price_value": 500, "category": "дрова"},
+            ),
+        )
+
+    def test_plural_products_are_confirmed_by_stem_and_category(self) -> None:
+        from dataclasses import replace
+
+        from rag_assistant.content.claims import extract_claims
+        from rag_assistant.content.policies import load_content_policy
+
+        policy = replace(
+            load_content_policy("drinks"),
+            product_markers=("веники", "шапки", "дрова"),
+            specific_product_markers=(),
+        )
+        claims = extract_claims(
+            "Веники, шапки и дрова.",
+            self._facts_with_brooms(),
+            policy,
+            post_date=date(2026, 12, 8),
+        )
+        unconfirmed = [
+            claim
+            for claim in claims
+            if claim.claim_type == "product" and not claim.confirmed
+        ]
+
+        self.assertEqual(unconfirmed, [])
+        confirmed_values = {
+            claim.value
+            for claim in claims
+            if claim.claim_type == "product" and claim.confirmed
+        }
+        self.assertTrue(confirmed_values)
+
+    def test_brooms_are_not_product_error_in_gate(self) -> None:
+        from quality_fixtures import PLAN_ZH, plan_row, valid_post_zh
+
+        from rag_assistant.content.quality_gate import validate_post_draft
+
+        report = validate_post_draft(
+            valid_post_zh(text="Веники для бани. 18+"),
+            plan_row=plan_row(PLAN_ZH),
+            facts=self._facts_with_brooms(),
+            today=date(2026, 12, 8),
+            with_judge=False,
+        )
+        product_errors = [
+            issue
+            for issue in report.errors()
+            if issue.code == "unconfirmed_claim"
+            and "product" in issue.message
+        ]
+
+        self.assertEqual(product_errors, [])
+
+    def test_missing_product_stays_error(self) -> None:
+        from quality_fixtures import PLAN_ZH, facts_zh, plan_row, valid_post_zh
+
+        from rag_assistant.content.quality_gate import validate_post_draft
+
+        report = validate_post_draft(
+            valid_post_zh(text="Веники для бани. 18+"),
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts_zh(),
+            today=date(2026, 12, 8),
+            with_judge=False,
+        )
+        product_errors = [
+            issue
+            for issue in report.errors()
+            if issue.code == "unconfirmed_claim"
+            and "product" in issue.message
+            and "веники" in issue.message.lower()
+        ]
+
+        self.assertTrue(product_errors)
+
+
+class SupplyClaimGateTests(unittest.TestCase):
+    """Пункт 30: выдуманная поставка — supply_claim severity=error."""
+
+    def test_tomorrow_appear_claim_is_error(self) -> None:
+        from quality_fixtures import PLAN_ZH, facts_zh, plan_row, valid_post_zh
+
+        from rag_assistant.content.quality_gate import validate_post_draft
+
+        report = validate_post_draft(
+            valid_post_zh(text="Завтра появятся живые раки. 18+"),
+            plan_row=plan_row(PLAN_ZH),
+            facts=facts_zh(),
+            today=date(2026, 12, 8),
+            with_judge=False,
+        )
+        codes = {(issue.code, issue.severity) for issue in report.issues}
+
+        self.assertIn(("supply_claim", "error"), codes)
+        self.assertEqual(report.decision, "rejected")
+
+    def test_allowed_availability_phrase_has_no_supply_claim(self) -> None:
+        from quality_fixtures import facts_zh, valid_post_zh
+
+        from rag_assistant.content.policies import load_content_policy
+        from rag_assistant.content.quality_gate import check_supply_claims
+
+        draft = valid_post_zh(text="Наличие уточняйте перед поездкой. 18+")
+
+        issues = check_supply_claims(
+            draft, facts_zh(), load_content_policy("drinks")
+        )
+
+        self.assertEqual(issues, [])
+
+    def test_check_mode_reports_supply_claim(self) -> None:
+        from rag_assistant.cache import SQLiteAnswerCache
+        from rag_assistant.content import assistant as assistant_module
+        from rag_assistant.content.assistant import ContentAssistant
+        from rag_assistant.content.registry import ContentRegistry
+        from quality_fixtures import facts_zh
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            chat = _CaptureChat("| Проблема | Фрагмент | Как исправить | Критичность |")
+            assistant = ContentAssistant(
+                cache=SQLiteAnswerCache(directory / "cache.sqlite3"),
+                chat=chat,
+                system_prompt="Ты контент-ассистент. Работай только по базе знаний.",
+                registry=ContentRegistry(directory / "registry.sqlite3"),
+            )
+            with patch.object(
+                assistant_module, "collect_facts", lambda *a, **k: facts_zh()
+            ):
+                reply = assistant.check(
+                    "ZH_L", "Завтра появятся живые раки."
+                )
+
+        self.assertIn("supply_claim", {issue.code for issue in reply.issues})
+        self.assertEqual(reply.status, "Требует правки")
+
+
 if __name__ == "__main__":
     unittest.main()

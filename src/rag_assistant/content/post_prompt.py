@@ -6,7 +6,7 @@ from datetime import date
 
 from ..knowledge.locations import LOCATION_TK, ZH_LOCATIONS, hashtag_allowed_for
 from .entities import contains_name, normalize_name, words_match
-from .facts import Facts, has_promotion_intent
+from .facts import Facts, has_promotion_intent, is_promotional_hashtag
 from .policies import DEFAULT_POLICY_DIR, content_generic_words_for_location
 from .post_source import MONTHS_GENITIVE
 
@@ -408,6 +408,10 @@ def collect_prompt_facts(
         tag
         for tag, geo in facts.hashtags
         if hashtag_allowed_for(geo, location_id)
+        and (
+            not is_promotional_hashtag(tag)
+            or (promo_intent and bool(promotions))
+        )
     )
     if not hashtags:
         warnings.append("Нет разрешённых хештегов для платформы/локации.")
@@ -502,6 +506,14 @@ def _promotions_block(
         if until:
             lines.append(f"  Действует до: {until}")
     return lines
+
+
+def promotions_block(
+    promotions: tuple[dict, ...],
+    post_date: date,
+) -> str:
+    """Текстовый блок действующих акций для промптов (дословно)."""
+    return "\n".join(_promotions_block(promotions, post_date))
 
 
 def _topics_block(topics: tuple[dict, ...]) -> list[str]:

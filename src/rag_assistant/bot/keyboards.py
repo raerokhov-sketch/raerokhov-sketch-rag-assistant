@@ -115,6 +115,18 @@ def post_actions(*, allow_approve: bool = True) -> dict:
     return _keyboard(buttons)
 
 
+def clarification_actions(matches: list[str] | tuple[str, ...] = ()) -> dict:
+    """Кнопки под сообщением уточнения: найденные позиции и отмена."""
+    buttons: list[list[tuple[str, str]]] = []
+    for index, match in enumerate(matches):
+        label = str(match or "").strip()
+        if not label:
+            continue
+        buttons.append([(f"Использовать: {label}", f"clar:use:{index}")])
+    buttons.append([("Отмена", "clar:cancel")])
+    return _keyboard(buttons)
+
+
 def visual_choice() -> dict:
     """Ответ на обязательный вопрос о визуале (кнопки из реестра actions.py)."""
     return _keyboard([[item] for item in VISUAL_CHOICE_BUTTONS])
