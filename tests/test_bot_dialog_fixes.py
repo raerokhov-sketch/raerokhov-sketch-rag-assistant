@@ -2652,5 +2652,542 @@ class SupplyClaimGateTests(unittest.TestCase):
         self.assertEqual(reply.status, "Требует правки")
 
 
+# --- Пункт 18: просьба о визуале — глаголы, объекты, повтор при выбранном визуале ---
+
+
+def _visual_run_bot(*, template: bool = False, image_generator=None):
+    """Бот для пунктов 18 и 33: визуал-гейт, генерация и шаблон под контролем."""
+    from rag_assistant.content.media_bank import MediaEntry, MediaFile
+
+    generator = _RecordingGenerator()
+    generated: list[str] = []
+
+    def default_image_generator(draft, crop_story=False):
+        generated.append(draft.publication_id)
+        return SimpleNamespace(
+            path=Path(tempfile.gettempdir()) / "gen-run.png",
+            model="gpt-image-2",
+            size="1024x1536",
+            variant=1,
+        )
+
+    class _Resolver:
+        def resolve(self, *args, **kwargs):
+            if not template:
+                return MediaResolution()
+            return MediaResolution(
+                entries=(MediaEntry(entry_id="entry-1", location_ids=("TK",)),),
+                files=(
+                    MediaFile(
+                        file_id="file-1",
+                        name="template.png",
+                        local_path=Path(tempfile.gettempdir()) / "template.png",
+                        entry_id="entry-1",
+                    ),
+                ),
+            )
+
+    tomorrow = project_today() + timedelta(days=1)
+    rows = [
+        _plan_row_for("plan-tomorrow", tomorrow.isoformat(), "Тема на завтра"),
+    ]
+    bot = TelegramBot(
+        writer_factory=lambda: _FakeWriter(rows),
+        post_generator_factory=lambda: generator,
+        facts_factory=lambda location_id, platform="Telegram": facts_tk(),
+        visual_gate=True,
+        media_resolver_factory=lambda: _Resolver(),
+        image_generator_factory=image_generator or default_image_generator,
+        allowed_user_ids=(USER_ID,),
+    )
+    return bot, generator, generated
+
+
+class VisualRequestMarkersTests(unittest.TestCase):
+    """Пункт 18: «создай/нарисуй фото/макет/баннер» — просьба о визуале."""
+
+    def test_new_verbs_and_objects_are_visual_requests(self) -> None:
+        from rag_assistant.bot.actions import is_visual_request
+
+        for phrase in (
+            "Создай визуал к посту на сегодня для Точки Красоты",
+            "Создать макет к посту",
+            "Создайте баннер для поста",
+            "Нарисуй фото к посту",
+            "Нарисовать картинку к посту",
+            "Сгенерируй картинку к этому посту",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertTrue(is_visual_request(phrase))
+
+    def test_text_visual_request_with_location_keeps_location(self) -> None:
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:ZH_L"))
+        with _env():
+            messages = bot.handle(
+                _msg("Создай визуал к посту на сегодня для Точки Красоты")
+            )
+
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.location_id, "ZH_L")
+        self.assertEqual(session.mode, "quick")
+        self.assertIn("Сначала нужен черновик", messages[0].text)
+        self.assertEqual(generator.calls, [])
+
+    def test_voice_visual_request_with_location_keeps_location(self) -> None:
+        phrase = "Создай визуал к посту на сегодня для Точки Красоты"
+        bot, generator = _voice_bot(phrase)
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:ZH_L"))
+        with _env():
+            messages = bot.handle(_voice_message_update())
+
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(messages[0].text, f"{VOICE_RECOGNIZED_PREFIX}{phrase}")
+        self.assertEqual(session.location_id, "ZH_L")
+        self.assertEqual(session.mode, "quick")
+        self.assertEqual(generator.calls, [])
+
+    def test_generate_image_phrase_works_on_ready_draft(self) -> None:
+        bot, generator = _bot(visual_gate=False)
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            messages = bot.handle(_msg("Сгенерируй картинку к этому посту"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn("Картинка сгенерирована", texts)
+        self.assertTrue(any(message.photo_paths for message in messages))
+        self.assertEqual(len(generator.calls), 1)
+
+    def test_draw_photo_phrase_asks_visual_question(self) -> None:
+        bot, generator = _bot(visual_gate=False)
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            messages = bot.handle(_msg("Нарисуй фото к посту"))
+
+        self.assertIn(VISUAL_QUESTION_TEXT, messages[0].text)
+        self.assertIn("visual:generate", _button_data(messages[0].reply_markup))
+        self.assertEqual(len(generator.calls), 1)
+
+
+class VisualChangeConfirmTests(unittest.TestCase):
+    """Пункт 18: повтор при выбранном визуале — «Изменить?» с кнопками."""
+
+    def _draft_with_generated_visual(self):
+        bot, generator, generated = _visual_run_bot()
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            drafted = bot.handle(_cb("visual:generate"))
+        self.assertIn(
+            "Картинка сгенерирована",
+            "\n".join(message.text for message in drafted),
+        )
+        self.assertEqual(len(generated), 1)
+        return bot, generator, generated
+
+    def test_repeat_visual_request_asks_change_or_keep(self) -> None:
+        bot, _generator, generated = self._draft_with_generated_visual()
+        with _env():
+            confirm = bot.handle(
+                _msg("Создай визуал к посту на сегодня для Точки Красоты")
+            )
+
+        self.assertIn("Визуал уже выбран", confirm[0].text)
+        self.assertIn("Изменить?", confirm[0].text)
+        self.assertEqual(
+            _button_data(confirm[0].reply_markup), ["visual:change", "visual:keep"]
+        )
+        self.assertTrue(bot._sessions.get(CHAT_ID).awaiting_visual_change_confirm)
+        self.assertEqual(len(generated), 1)
+
+    def test_change_button_reopens_visual_question_without_generation(self) -> None:
+        bot, _generator, generated = self._draft_with_generated_visual()
+        with _env():
+            bot.handle(
+                _msg("Создай визуал к посту на сегодня для Точки Красоты")
+            )
+            question = bot.handle(_cb("visual:change"))
+
+        self.assertIn(VISUAL_QUESTION_TEXT, question[0].text)
+        data = _button_data(question[0].reply_markup)
+        for expected in ("visual:own", "visual:bank", "visual:brief", "visual:generate"):
+            self.assertIn(expected, data)
+        self.assertEqual(len(generated), 1)
+        self.assertFalse(bot._sessions.get(CHAT_ID).awaiting_visual_change_confirm)
+
+    def test_keep_button_keeps_visual_without_generation(self) -> None:
+        bot, generator, generated = self._draft_with_generated_visual()
+        with _env():
+            bot.handle(
+                _msg("Создай визуал к посту на сегодня для Точки Красоты")
+            )
+            kept = bot.handle(_cb("visual:keep"))
+
+        self.assertEqual(kept[0].text, "Оставил текущий визуал.")
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(len(generator.calls), 1)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.pending_post.visual_source, "generated")
+        self.assertFalse(session.awaiting_visual_change_confirm)
+
+
+# --- Пункт 19: фраза-локация не затирает отложенный запрос ---
+
+
+def _location_rows() -> list[dict]:
+    """Строки плана «Жидкого хлеба» на завтра и послезавтра (18-19.12)."""
+    rows: list[dict] = []
+    for plan_id, location_id, date_value, topic in (
+        ("plan-zh-s-18", "ZH_S", "2026-12-18", "Раки"),
+        ("plan-zh-s-19", "ZH_S", "2026-12-19", "Коты"),
+        ("plan-zh-l-18", "ZH_L", "2026-12-18", "Раки"),
+        ("plan-zh-l-19", "ZH_L", "2026-12-19", "Коты"),
+    ):
+        row = _plan_row_for(plan_id, date_value, topic)
+        row["location_id"] = location_id
+        rows.append(row)
+    return rows
+
+
+class DeferredLocationPhraseTests(unittest.TestCase):
+    """Пункт 19: «Пост для Скрипова»/«Лукьяново» выполняет отложенный запрос."""
+
+    REQUEST = "Создай пост про раков на завтра"
+
+    def _voice_bot_for(self, rows, phrases):
+        pending = list(phrases)
+        bot, generator = _dialog_bot(
+            rows=rows,
+            fetcher=_FakeFetcher(content=b"OggS"),
+            transcriber=lambda audio, filename="voice.ogg": pending.pop(0),
+        )
+        return bot, generator
+
+    def test_text_location_phrase_runs_deferred_request(self) -> None:
+        from rag_assistant.knowledge.locations import LOCATION_NAMES
+
+        cases = (
+            ("Пост для Скрипова", "ZH_S"),
+            ("для салона", "TK"),
+            ("Лукьяново", "ZH_L"),
+        )
+        for phrase, location_id in cases:
+            with self.subTest(phrase=phrase):
+                bot, generator = _dialog_bot(
+                    rows=_location_rows() + _dated_rows()
+                )
+                bot.handle(_cb("mode:post"))
+                with _freeze_today(FROZEN_EVENING_MSK), _env(), _idea_env():
+                    ask = bot.handle(_msg(self.REQUEST))
+                    self.assertIn("Выберите локацию", ask[0].text)
+                    messages = bot.handle(_msg(phrase))
+
+                texts = "\n".join(message.text for message in messages)
+                self.assertIn(f"Локация: {LOCATION_NAMES[location_id]}.", texts)
+                self.assertIn("Черновик поста", texts)
+                self.assertEqual(len(generator.calls), 1)
+                self.assertEqual(generator.calls[0]["location_id"], location_id)
+                self.assertEqual(generator.calls[0]["date"], "2026-12-18")
+                self.assertIn("раков", generator.calls[0]["topic"].lower())
+                session = bot._sessions.get(CHAT_ID)
+                self.assertEqual(session.location_id, location_id)
+                self.assertIsNone(session.deferred_request)
+
+    def test_voice_short_location_phrase_runs_deferred_request(self) -> None:
+        cases = (
+            ("Пост для Скрипова", "ZH_S"),
+            ("для салона", "TK"),
+            ("Лукьяново", "ZH_L"),
+        )
+        for phrase, location_id in cases:
+            with self.subTest(phrase=phrase):
+                bot, generator = self._voice_bot_for(
+                    _location_rows() + _dated_rows(), [self.REQUEST, phrase]
+                )
+                bot.handle(_cb("mode:post"))
+                with _freeze_today(FROZEN_EVENING_MSK), _env(), _idea_env():
+                    ask = bot.handle(_voice_message_update())
+                    self.assertIn("Выберите локацию", ask[-1].text)
+                    messages = bot.handle(_voice_message_update())
+
+                self.assertEqual(
+                    messages[0].text, f"{VOICE_RECOGNIZED_PREFIX}{phrase}"
+                )
+                texts = "\n".join(message.text for message in messages)
+                self.assertIn("Черновик поста", texts)
+                self.assertEqual(len(generator.calls), 1)
+                self.assertEqual(generator.calls[0]["location_id"], location_id)
+                self.assertEqual(generator.calls[0]["date"], "2026-12-18")
+                self.assertIn("раков", generator.calls[0]["topic"].lower())
+                session = bot._sessions.get(CHAT_ID)
+                self.assertEqual(session.location_id, location_id)
+                self.assertIsNone(session.deferred_request)
+
+    def test_new_topic_replaces_deferred_request(self) -> None:
+        bot, generator = _dialog_bot(
+            rows=_location_rows() + _dated_rows()
+        )
+        bot.handle(_cb("mode:post"))
+        with _freeze_today(FROZEN_EVENING_MSK), _env(), _idea_env():
+            bot.handle(_msg(self.REQUEST))
+            replaced = bot.handle(_msg("Создай пост про котов на 19 декабря"))
+            self.assertEqual(
+                bot._sessions.get(CHAT_ID).deferred_request,
+                "Создай пост про котов на 19 декабря",
+            )
+            messages = bot.handle(_msg("Лукьяново"))
+
+        self.assertIn("Выберите локацию", replaced[0].text)
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn("Черновик поста", texts)
+        self.assertEqual(len(generator.calls), 1)
+        self.assertEqual(generator.calls[0]["location_id"], "ZH_L")
+        self.assertEqual(generator.calls[0]["date"], "2026-12-19")
+        self.assertIn("котов", generator.calls[0]["topic"].lower())
+        self.assertNotIn("раков", generator.calls[0]["topic"].lower())
+
+
+# --- Пункт 21а: двойное нажатие loc: не дублирует «Локация: …» ---
+
+
+class _DraftAssistant:
+    """Фейковый ассистент для режима «Черновик поста»."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def draft(self, location_id, idea, count=3):
+        self.calls.append((location_id, idea, count))
+        return Reply(
+            mode="draft",
+            location_id=location_id,
+            text="Черновик подготовлен.",
+            status="Готов к проверке",
+        )
+
+
+class LocationDoubleClickTests(unittest.TestCase):
+    """Пункт 21а: повторный loc: той же локации не дублирует сообщение."""
+
+    def test_repeated_location_click_is_ignored(self) -> None:
+        bot, _generator = _dialog_bot(rows=_location_rows())
+        bot.handle(_cb("mode:draft"))
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            picked = bot.handle(_cb("loc:ZH_L"))
+            again = bot.handle(_cb("loc:ZH_L"))
+
+        self.assertEqual(len(picked), 1)
+        self.assertIn("Локация: Жидкий хлеб — Лукьяново.", picked[0].text)
+        self.assertIn("Выберите строку контент-плана", picked[0].text)
+        self.assertEqual(again, [])
+
+    def test_deferred_draft_reply_has_single_location_line(self) -> None:
+        assistant = _DraftAssistant()
+        bot, _generator = _dialog_bot(rows=_dated_rows(), assistant=assistant)
+        bot.handle(_cb("mode:draft"))
+        with _freeze_today(FROZEN_EVENING_MSK), _env():
+            bot.handle(_msg("Идея про раков"))
+            messages = bot.handle(_cb("loc:TK"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertEqual(texts.count("Локация:"), 1)
+        self.assertIn("Выберите строку контент-плана", texts)
+        self.assertIn("Черновик подготовлен.", texts)
+        self.assertEqual(assistant.calls[0][0], "TK")
+
+
+# --- Пункт 21б: дисклеймер для тем про цвет ---
+
+
+class ColorChangeDisclaimerTests(unittest.TestCase):
+    """Пункт 21б: смена цвета/окрашивание требуют дисклеймер."""
+
+    def test_color_change_texts_get_disclaimer(self) -> None:
+        from rag_assistant.content.safety import (
+            DISCLAIMER,
+            check_text,
+            requires_disclaimer,
+            sanitize_text,
+        )
+        from rag_assistant.knowledge.locations import LOCATION_TK
+
+        for text in (
+            "Смена цвета: подберём оттенок на консультации.",
+            "Хотите изменить длину или цвет волос? Начнём с консультации.",
+            "Окрашивание в блонд после консультации мастера.",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(requires_disclaimer(text))
+                before = {
+                    issue.code
+                    for issue in check_text(text, location_id=LOCATION_TK)
+                }
+                self.assertIn("missing_disclaimer", before)
+
+                result = sanitize_text(text, location_id=LOCATION_TK)
+
+                self.assertIn(DISCLAIMER, result.text)
+                after = {
+                    issue.code
+                    for issue in check_text(result.text, location_id=LOCATION_TK)
+                }
+                self.assertNotIn("missing_disclaimer", after)
+
+    def test_haircut_or_styling_still_has_no_disclaimer(self) -> None:
+        from rag_assistant.content.safety import (
+            DISCLAIMER,
+            requires_disclaimer,
+            sanitize_text,
+        )
+        from rag_assistant.knowledge.locations import LOCATION_TK
+
+        text = "Женская стрижка и укладка."
+        self.assertFalse(requires_disclaimer(text))
+        result = sanitize_text(text, location_id=LOCATION_TK)
+        self.assertNotIn(DISCLAIMER, result.text)
+
+    def test_microneedling_still_gets_disclaimer(self) -> None:
+        from rag_assistant.content.safety import DISCLAIMER, sanitize_text
+        from rag_assistant.knowledge.locations import LOCATION_TK
+
+        result = sanitize_text(
+            "Микронидлинг для лица после консультации.", location_id=LOCATION_TK
+        )
+
+        self.assertIn(DISCLAIMER, result.text)
+
+    def test_ideal_color_sentence_is_removed(self) -> None:
+        from rag_assistant.content.safety import sanitize_text
+        from rag_assistant.knowledge.locations import LOCATION_TK
+
+        result = sanitize_text(
+            "Сделаем идеальный цвет волос. Запишитесь на консультацию.",
+            location_id=LOCATION_TK,
+        )
+
+        self.assertNotIn("идеальный цвет", result.text.lower())
+        self.assertIn("Запишитесь на консультацию", result.text)
+        self.assertTrue(
+            any("удалено предложение" in fix for fix in result.fixes)
+        )
+
+
+# --- Пункт 33: «Сгенерировать картинку» — явный вариант вопроса о макетах ---
+
+
+class VisualChoiceGenerateTests(unittest.TestCase):
+    """Пункт 33: генерация картинки как четвёртый вариант вопроса о макетах."""
+
+    def test_choice_question_has_generate_button(self) -> None:
+        data = _button_data(keyboards.visual_choice())
+
+        self.assertIn("visual:generate", data)
+        self.assertEqual(
+            data, ["visual:own", "visual:bank", "visual:brief", "visual:generate"]
+        )
+
+    def test_generate_choice_creates_draft_and_image(self) -> None:
+        bot, generator, generated = _visual_run_bot()
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            question = bot.handle(_msg("на завтра"))
+            self.assertIn(VISUAL_QUESTION_TEXT, question[0].text)
+            self.assertIn(
+                "visual:generate", _button_data(question[0].reply_markup)
+            )
+            messages = bot.handle(_cb("visual:generate"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn("Черновик поста", texts)
+        self.assertIn("Картинка сгенерирована", texts)
+        self.assertTrue(any(message.photo_paths for message in messages))
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(len(generator.calls), 1)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.pending_post.visual_source, "generated")
+        self.assertTrue(session.pending_post.visual_paths)
+
+    def test_generate_choice_wins_over_found_template(self) -> None:
+        bot, generator, generated = _visual_run_bot(template=True)
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            messages = bot.handle(_cb("visual:generate"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn("Картинка сгенерирована", texts)
+        self.assertNotIn("Шаблон из медиабанка приложен", texts)
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(len(generator.calls), 1)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.pending_post.visual_source, "generated")
+        self.assertFalse(session.visual_template_found)
+
+    def test_bank_choice_with_template_still_attaches_template(self) -> None:
+        bot, generator, generated = _visual_run_bot(template=True)
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            messages = bot.handle(_cb("visual:bank"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn("Шаблон из медиабанка приложен", texts)
+        self.assertEqual(generated, [])
+        self.assertEqual(len(generator.calls), 1)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.pending_post.visual_source, "drive")
+        self.assertTrue(session.pending_post.visual_paths)
+
+    def test_text_generate_command_at_question_stage(self) -> None:
+        bot, generator, generated = _visual_run_bot()
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            messages = bot.handle(_msg("сгенерируй картинку"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn("Черновик поста", texts)
+        self.assertIn("Картинка сгенерирована", texts)
+        self.assertNotIn("Нет черновика для генерации картинки", texts)
+        self.assertEqual(len(generated), 1)
+        self.assertEqual(len(generator.calls), 1)
+
+    def test_generate_choice_error_is_shown_as_text(self) -> None:
+        from rag_assistant.content.visuals import VisualError
+
+        def failing_generator(draft, crop_story=False):
+            raise VisualError("нет доступа к модели изображений")
+
+        bot, generator, _generated = _visual_run_bot(
+            image_generator=failing_generator
+        )
+        bot.handle(_cb("mode:post"))
+        bot.handle(_cb("loc:TK"))
+        with _env():
+            bot.handle(_msg("на завтра"))
+            messages = bot.handle(_cb("visual:generate"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn(
+            "Не удалось сгенерировать картинку: нет доступа к модели изображений",
+            texts,
+        )
+        self.assertEqual(len(generator.calls), 1)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.pending_post.visual_source, "none")
+        self.assertFalse(session.pending_post.visual_paths)
+
+
 if __name__ == "__main__":
     unittest.main()

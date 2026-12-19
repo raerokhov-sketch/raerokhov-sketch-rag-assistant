@@ -61,11 +61,14 @@ def voice_duration_seconds(duration: object) -> float | None:
         return None
 
 
-def looks_like_hallucination(text: str, *, duration: object = None) -> bool:
+def looks_like_hallucination(
+    text: str, *, duration: object = None, min_words: int = MIN_VOICE_WORDS
+) -> bool:
     """True, если распознанный текст — галлюцинация Whisper.
 
     Условия: голосовое короче секунды, известная служебная фраза субтитров
-    или меньше трёх слов. Такой текст нельзя маршрутизировать как запрос.
+    или меньше ``min_words`` слов (по умолчанию трёх). Порог снижается, когда
+    бот ждёт короткий ответ-локацию («Лукьяново», «для салона»).
     """
     seconds = voice_duration_seconds(duration)
     if seconds is not None and seconds < MIN_VOICE_DURATION_SECONDS:
@@ -73,7 +76,7 @@ def looks_like_hallucination(text: str, *, duration: object = None) -> bool:
     normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
     if any(phrase in normalized for phrase in HALLUCINATION_PHRASES):
         return True
-    return len(_WORD.findall(normalized)) < MIN_VOICE_WORDS
+    return len(_WORD.findall(normalized)) < min_words
 
 
 def transcribe_voice(

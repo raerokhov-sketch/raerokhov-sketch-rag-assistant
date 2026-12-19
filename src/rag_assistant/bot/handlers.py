@@ -8,8 +8,10 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import json
 import re
+import time
 
 from ..knowledge.locations import LOCATION_NAMES, LOCATION_TK
+from ..content.assistant import GENERIC_CONTENT_WORDS
 from ..content.facts import assess_request_coverage, collect_facts
 from ..content.drafts import (
     POST_DRAFTS_DIR,
@@ -79,6 +81,7 @@ from ..content.post_style import load_post_style
 from ..content.safety import FREE_SLOTS_FORMAT
 from ..content.voice import (
     MIN_VOICE_DURATION_SECONDS,
+    MIN_VOICE_WORDS,
     VoiceError,
     looks_like_hallucination,
     transcribe_voice,
@@ -92,7 +95,7 @@ from ..sheets.errors import PlanDateConflictError, SheetsError
 from . import actions as visual_actions_registry
 from . import keyboards
 from .client import split_message
-from .intents import parse_voice_intent
+from .intents import detect_location, parse_voice_intent
 from .session import DRAFT_VARIANTS, MODE_TITLES, MODES, SessionStore
 from .visual_state import (
     VISUAL_STAGE_DRAFT,
@@ -243,7 +246,63 @@ VISUAL_ACTION_APPROVED = "approved"
 VISUAL_ALREADY_CHOSEN_TEXT = "Визуал для этого поста уже выбран"
 # Повторная просьба о визуале, когда визуал уже выбран (пункт 18).
 VISUAL_ALREADY_CHOSEN_QUESTION = "Визуал уже выбран ({label}). Изменить?"
-VISUAL_KEPT_TEXT = "Хорошо, оставляю выбранный визуал."
+VISUAL_KEPT_TEXT = "Оставил текущий визуал."
+# Короткие фразы-локации в ответ на отложенный запрос (пункт 19):
+# служебные слова, которые можно убрать перед проверкой «только локация».
+LOCATION_ONLY_SERVICE_WORDS = frozenset(
+    {"пост", "для", "создай", *GENERIC_CONTENT_WORDS}
+)
+LOCATION_ONLY_FILLER = frozenset(
+    {
+        "для",
+        "в",
+        "во",
+        "на",
+        "из",
+        "по",
+        "и",
+        "с",
+        "к",
+        "точка",
+        "точки",
+        "точке",
+        "точку",
+        "точкой",
+        "красоты",
+        "красота",
+        "салон",
+        "салона",
+        "салоне",
+        "салону",
+        "салоном",
+        "жидкий",
+        "жидкого",
+        "жидкому",
+        "жидком",
+        "жидким",
+        "жидкие",
+        "хлеб",
+        "хлеба",
+        "хлебу",
+        "хлебом",
+        "лукьяново",
+        "лукьянова",
+        "лукьянове",
+        "лукьянов",
+        "скрипово",
+        "скрипова",
+        "скрипове",
+        "скрипов",
+        "тк",
+        "tk",
+        "деревня",
+        "деревне",
+        "деревни",
+        "деревню",
+    }
+)
+# Окно защиты от двойного нажатия кнопки локации (пункт 21а).
+LOCATION_PICK_DEDUP_SECONDS = 2.0
 # Жизнь last_approved — 24 часа.
 LAST_APPROVED_TTL = timedelta(hours=24)
 VISUAL_GENERATED_TEXT = (
@@ -624,6 +683,76 @@ def _draft_visual_applied(draft) -> bool:
     return bool(source) and source != SOURCE_NONE
 
 
+def _draft_visual_attached(draft) -> bool:
+    """Визуал не только назван словом, но и реально приложен файлами.
+
+    «Предоставлю материалы»/«подготовлю сам» без файлов — обещание, а не
+    выбранный визуал: на повторную просьбу снова спрашиваем о макетах.
+    """
+    if not _draft_visual_applied(draft):
+        return False
+    return bool(tuple(getattr(draft, "visual_paths", ()) or ()))
+
+
+def _visual_label(draft) -> str:
+    """Короткая подпись выбранного визуала для вопроса «Изменить?»."""
+    source = str(getattr(draft, "visual_source", "") or "")
+    label = VISUAL_SOURCE_LABELS.get(source, source or "визуал")
+    paths = tuple(getattr(draft, "visual_paths", ()) or ())
+    names = ", ".join(Path(str(item)).name for item in paths[:2] if str(item))
+    return f"{label}: {names}" if names else label
+
+
+def _location_only_request(text: str) -> str | None:
+    """Локация из фразы без темы: «Пост для Скрипова», «для салона», «Лукьяново».
+
+    Служебные слова («пост», «для», «создай», ``GENERIC_CONTENT_WORDS``)
+    отбрасываются; если после них остались только слова локации, возвращается
+    её идентификатор. Тема или дата во фразе → ``None`` (это новый запрос).
+    """
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return None
+    tokens = [
+        token
+        for token in re.findall(r"[а-яa-z0-9]+", normalized)
+        if token not in LOCATION_ONLY_SERVICE_WORDS
+    ]
+    if not tokens:
+        return None
+    if any(token not in LOCATION_ONLY_FILLER for token in tokens):
+        return None
+    location_id, ambiguous = detect_location(normalized)
+    if ambiguous:
+        return None
+    if location_id is None:
+        if any(token.startswith("салон") for token in tokens):
+            return LOCATION_TK
+        return None
+    return location_id
+
+
+def _strip_location_header(messages: list[OutgoingMessage]) -> list[OutgoingMessage]:
+    """Убирает повторную строку «Локация: …» из ответа по отложенному запросу."""
+    result: list[OutgoingMessage] = []
+    for message in messages:
+        text = str(message.text or "")
+        if text.startswith("Локация: ") and "\n" in text:
+            _first_line, rest = text.split("\n", 1)
+            if rest.startswith("Режим:"):
+                result.append(
+                    OutgoingMessage(
+                        message.chat_id,
+                        rest.lstrip("\n"),
+                        message.reply_markup,
+                        message.photo_paths,
+                    )
+                )
+                continue
+        result.append(message)
+    return result
+
+
 def _parse_utc_datetime(value: object) -> datetime | None:
     """ISO-строка с датой-временем в UTC (для TTL ``last_approved``)."""
     text = str(value or "").strip()
@@ -687,6 +816,9 @@ class TelegramBot:
         )
         self._allowed = set(allowed_user_ids)
         self._sessions = sessions if sessions is not None else SessionStore()
+        # Последнее нажатие кнопки локации: (location_id, момент) — защита от
+        # двойного клика (пункт 21а).
+        self._location_picks: dict[int, tuple[str, float]] = {}
 
     def _get_writer(self):
         if self._writer_factory is None:
@@ -951,10 +1083,19 @@ class TelegramBot:
         # Защита от галлюцинаций Whisper (тишина, шум, титры): короткий текст
         # и служебные фразы не маршрутизируем; режим, локация и состояние
         # сессии не меняются. Служебные команды («/start», «/cancel») — команды.
+        # Короткие фразы-локации («Лукьяново», «для салона») не отсекаем
+        # порогом слов, пока ждём локацию или есть отложенный запрос (пункт 19).
+        location_expected = bool(session.deferred_request) or (
+            bool(session.mode) and not session.location_id
+        )
         if (
             is_voice
             and not text.startswith("/")
-            and looks_like_hallucination(text, duration=duration)
+            and looks_like_hallucination(
+                text,
+                duration=duration,
+                min_words=1 if location_expected else MIN_VOICE_WORDS,
+            )
         ):
             return [
                 OutgoingMessage(
@@ -964,6 +1105,15 @@ class TelegramBot:
         recognised = OutgoingMessage(
             chat_id, f"{VOICE_RECOGNIZED_PREFIX}{text}"
         )
+        if not text.startswith("/") and session.deferred_request:
+            # Ответил только локацией — применяем её и выполняем отложенный
+            # запрос целиком, не сбрасывая его (пункт 19).
+            location_id = _location_only_request(text)
+            if location_id is not None:
+                return [
+                    recognised,
+                    *self._apply_deferred_location(chat_id, session, location_id),
+                ]
         if text.startswith("/") or visual_actions_registry.is_visual_request(text):
             # Команды и просьба о визуале не меняют режим и локацию:
             # «сделай визуал к готовому посту» — это визуал, а не «Готовый пост».
@@ -1059,6 +1209,12 @@ class TelegramBot:
                     keyboards.main_menu(),
                 )
             ]
+        if session.deferred_request:
+            # Фраза-локация («Пост для Скрипова», «Лукьяново») — применяем
+            # локацию и выполняем отложенный запрос (пункт 19).
+            location_id = _location_only_request(text)
+            if location_id is not None:
+                return self._apply_deferred_location(chat_id, session, location_id)
 
         lowered = " ".join(text.lower().replace("ё", "е").split())
         if lowered in SAVE_PLAN_COMMANDS:
@@ -1082,6 +1238,14 @@ class TelegramBot:
             elif choice in {"own", "bank", "brief"}:
                 if visual_pending.stage == VISUAL_STAGE_QUESTION:
                     return self._resolve_visual_choice(chat_id, session, choice)
+            elif choice == "generate":
+                # «Сгенерируй картинку» на вопросе о макетах — выбор варианта
+                # генерации, а не кнопка «Другая картинка» (пункт 33).
+                if visual_pending.stage == VISUAL_STAGE_QUESTION:
+                    return self._resolve_visual_choice(chat_id, session, choice)
+                return self._handle_visual_callback(
+                    chat_id, session, "visual:generate"
+                )
             else:
                 return self._handle_visual_callback(
                     chat_id,
@@ -1211,6 +1375,10 @@ class TelegramBot:
             location_id = data.split(":", 1)[1]
             if session.mode is None:
                 return [OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())]
+            if self._is_repeated_location_pick(int(chat_id), session, location_id):
+                # Двойное нажатие той же кнопки локации в том же состоянии:
+                # повторное сообщение «Локация: …» не отправляем (пункт 21а).
+                return []
             replies: list[OutgoingMessage] = []
             if session.location_id != location_id:
                 if session.location_id:
@@ -1237,7 +1405,9 @@ class TelegramBot:
                     session.awaiting_text = True
                     messages = [
                         *messages,
-                        *self._route_text(int(chat_id), session, deferred),
+                        *_strip_location_header(
+                            self._route_text(int(chat_id), session, deferred)
+                        ),
                     ]
                 return [*replies, *messages]
             session.awaiting_text = True
@@ -1249,8 +1419,14 @@ class TelegramBot:
                 )
             ]
             if deferred:
-                # Запрос, ждавший выбора локации, выполняем автоматически.
-                messages.extend(self._route_text(int(chat_id), session, deferred))
+                # Запрос, ждавший выбора локации, выполняем автоматически;
+                # строка «Локация: …» уже выведена — в ответе ассистента её не
+                # повторяем (пункт 21а).
+                messages.extend(
+                    _strip_location_header(
+                        self._route_text(int(chat_id), session, deferred)
+                    )
+                )
             return [*replies, *messages]
 
         if data.startswith("period:"):
@@ -1448,6 +1624,61 @@ class TelegramBot:
             return load_recent_publications(writer, location_id, days=30)
         except Exception:
             return []
+
+    def _is_repeated_location_pick(
+        self, chat_id: int, session, location_id: str
+    ) -> bool:
+        """True для повторного нажатия той же локации в том же состоянии.
+
+        Защита от двойного клика по кнопке ``loc:`` (по образцу ``visual:bank``):
+        то же нажатие в пределах короткого окна игнорируется (пункт 21а).
+        """
+        now = time.monotonic()
+        previous = self._location_picks.get(chat_id)
+        if (
+            previous is not None
+            and previous[0] == location_id
+            and session.location_id == location_id
+            and now - previous[1] <= LOCATION_PICK_DEDUP_SECONDS
+        ):
+            self._location_picks[chat_id] = (location_id, now)
+            return True
+        self._location_picks[chat_id] = (location_id, now)
+        return False
+
+    def _apply_deferred_location(
+        self, chat_id: int, session, location_id: str
+    ) -> list[OutgoingMessage]:
+        """Применяет локацию из короткой фразы и выполняет отложенный запрос.
+
+        Используется и текстом, и голосом: deferred_request не сбрасывается в
+        пользу фразы-локации, а выполняется целиком (пункт 19).
+        """
+        replies: list[OutgoingMessage] = []
+        if session.location_id and session.location_id != location_id:
+            self._reset_plan_history(session)
+        if session.location_id != location_id:
+            warning = self._drop_pending_post(chat_id, session)
+            if warning:
+                replies.append(OutgoingMessage(chat_id, warning))
+        session.location_id = location_id
+        replies.append(
+            OutgoingMessage(
+                chat_id, f"Локация: {_location_title(location_id)}."
+            )
+        )
+        deferred = session.deferred_request
+        session.deferred_request = None
+        if deferred:
+            session.awaiting_text = True
+            replies.extend(
+                _strip_location_header(
+                    self._route_text(chat_id, session, deferred)
+                )
+            )
+        else:
+            session.awaiting_text = True
+        return replies
 
     def _handle_post_request(self, chat_id: int, session, location_id: str, text: str):
         if _free_slots_requested(text):
@@ -1680,8 +1911,11 @@ class TelegramBot:
         self, chat_id: int, session, choice: str
     ) -> list[OutgoingMessage]:
         """Запоминает выбор визуала и продолжает прерванное действие."""
+        # choice == "generate" (кнопка «Сгенерировать картинку» на вопросе о
+        # макетах) тоже просто запоминается: генерацию выполнит _apply_visual.
         session.visual_mode = choice
         session.awaiting_visual_answer = False
+        session.awaiting_visual_change_confirm = False
         session.awaiting_text = False
         session.visual_template_found = False
         session.visual_generated = False
@@ -1737,6 +1971,20 @@ class TelegramBot:
         )
         if _parse_visual_answer(text) == "generate":
             return self._generate_visual_for_pending_post(chat_id, session)
+        if _draft_visual_attached(draft):
+            # Визуал для этого поста уже выбран — спрашиваем, менять ли его
+            # (пункт 18), вместо повторного вопроса о макетах.
+            session.pending_visual_approve = False
+            session.awaiting_visual_change_confirm = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_ALREADY_CHOSEN_QUESTION.format(
+                        label=_visual_label(draft)
+                    ),
+                    keyboards.visual_confirm_change(),
+                )
+            ]
         location_id = str(
             getattr(draft, "location_id", "") or session.location_id or ""
         )
@@ -1941,6 +2189,16 @@ class TelegramBot:
                     )
                 ]
             return self._resolve_visual_choice(chat_id, session, action)
+        if action in {"change", "keep"}:
+            # Ответ на «Визуал уже выбран. Изменить?» (пункт 18).
+            return self._resolve_visual_change_confirm(chat_id, session, action)
+        if action == "generate" and (
+            pending is not None
+            and pending.stage == VISUAL_STAGE_QUESTION
+            and not self._visual_states.is_expired(pending)
+        ):
+            # Кнопка «Сгенерировать картинку» на вопросе о макетах (пункт 33).
+            return self._resolve_visual_choice(chat_id, session, "generate")
         # «Сгенерировать картинку» и «Другая картинка» вызывают реальную
         # генерацию (content/visuals.generate_image). Маршрут не зависит от
         # снимка состояния визуала: после TTL, перезапуска процесса или смены
@@ -1954,6 +2212,48 @@ class TelegramBot:
             ]
         return self._generate_visual_for_pending_post(
             chat_id, session, regenerate=(action == "another")
+        )
+
+    def _resolve_visual_change_confirm(
+        self, chat_id: int, session, action: str
+    ) -> list[OutgoingMessage]:
+        """«Изменить» — заново открыть вопрос о макетах; «Оставить» — без правок."""
+        session.awaiting_visual_change_confirm = False
+        if action == "keep":
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_KEPT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        draft = session.pending_post
+        visual_action = VISUAL_ACTION_CURRENT
+        if draft is None:
+            draft = self._approved_draft(session)
+            visual_action = VISUAL_ACTION_APPROVED
+        if draft is None:
+            session.pending_visual_approve = False
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_NEEDS_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        session.visual_mode = None
+        session.pending_visual_approve = False
+        location_id = str(
+            getattr(draft, "location_id", "") or session.location_id or ""
+        )
+        pending = self._visual_states.get(chat_id)
+        request_text = (
+            (pending.request_text if pending is not None else "")
+            or session.pending_visual_request
+            or ""
+        )
+        return self._ask_visual_question(
+            chat_id,
+            session,
+            action=visual_action,
+            location_id=location_id,
+            text=request_text,
         )
 
     def _find_visual_template(self, draft) -> MediaResolution:
@@ -2013,6 +2313,10 @@ class TelegramBot:
                 draft=replace(draft, visual_source=SOURCE_BRIEF, visual_paths=()),
                 extra_messages=((VISUAL_BRIEF_TEXT, None),),
             )
+        if mode == "generate":
+            # Явный выбор «Сгенерировать картинку»: генерация сразу, до поиска
+            # шаблона в медиабанке (пункт 33).
+            return self._generated_visual_outcome(chat_id, draft, session)
         resolution = self._find_visual_template(draft)
         if resolution.files:
             paths = tuple(
@@ -2045,6 +2349,45 @@ class TelegramBot:
                 (
                     message,
                     keyboards.visual_actions(has_image=session.visual_generated),
+                ),
+            ),
+        )
+
+    def _generated_visual_outcome(
+        self, chat_id: int, draft, session
+    ) -> VisualOutcome:
+        """Генерирует картинку по явному выбору «Сгенерировать картинку»."""
+        session.visual_template_found = False
+        generator = self._image_generator_factory or generate_image
+        try:
+            result = generator(draft, crop_story=True)
+        except Exception as exc:
+            return VisualOutcome(
+                draft=replace(draft, visual_source=SOURCE_NONE, visual_paths=()),
+                extra_messages=(
+                    (
+                        VISUAL_GENERATE_ERROR_TEXT.format(error=exc),
+                        keyboards.visual_actions(
+                            has_image=session.visual_generated
+                        ),
+                    ),
+                ),
+            )
+        path = str(result.path)
+        session.visual_generated = True
+        return VisualOutcome(
+            draft=replace(
+                draft, visual_source=SOURCE_GENERATED, visual_paths=(path,)
+            ),
+            photo_paths=(path,),
+            extra_messages=(
+                (
+                    VISUAL_GENERATED_TEXT.format(
+                        name=Path(path).name,
+                        model=getattr(result, "model", ""),
+                        size=getattr(result, "size", ""),
+                    ),
+                    keyboards.visual_actions(has_image=True),
                 ),
             ),
         )
