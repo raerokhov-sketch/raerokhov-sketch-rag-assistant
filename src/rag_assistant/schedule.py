@@ -826,8 +826,12 @@ def get_free_windows(
                 if end_minute <= now_minutes:
                     continue
                 if start_minute < now_minutes:
-                    start_minute = now_minutes
+                    # Начало окна округляется вверх до ближайших 5 минут:
+                    # 17:49 → 17:50 (пункт 5а).
+                    start_minute = ((now_minutes + 4) // 5) * 5
                     declared = None
+                    if start_minute >= end_minute:
+                        continue
             clipped = FreeWindow(start_minute, end_minute, declared)
             if min_minutes is not None and clipped.minutes < min_minutes:
                 continue

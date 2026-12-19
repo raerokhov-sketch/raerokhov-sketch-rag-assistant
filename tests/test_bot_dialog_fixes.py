@@ -3486,5 +3486,41 @@ class ScheduleQuestionBotTests(unittest.TestCase):
         self.assertEqual(generator.calls, [])
 
 
+class DeferredScheduleLocationTests(unittest.TestCase):
+    """Пункт 5а: отложенный вопрос о расписании после выбора локации."""
+
+    HEADER = "Свободные окна на 18.12 (пятница, Точка Красоты):"
+
+    def _data(self):
+        from rag_assistant import schedule as schedule_module
+
+        return schedule_module.parse_schedule(_schedule_xlsx())
+
+    def test_after_location_choice_schedule_answer_has_no_text_hint(self) -> None:
+        from rag_assistant import schedule as schedule_module
+
+        bot, generator = _dialog_bot()
+        with _freeze_today(FROZEN_EVENING_MSK), _env(), patch.object(
+            schedule_module, "SCHEDULE_SHEET_ID", "sheet-1"
+        ), patch.object(
+            schedule_module, "load_schedule", lambda **kwargs: self._data()
+        ), patch.object(
+            schedule_module,
+            "branch_for_location",
+            lambda location_id, path=None: {"TK": "183947"}.get(
+                str(location_id or "")
+            ),
+        ):
+            ask = bot.handle(_msg("Есть свободные окна на завтра?"))
+            self.assertIn("Выберите локацию", ask[0].text)
+            picked = bot.handle(_cb("loc:TK"))
+
+        texts = "\n".join(message.text for message in picked)
+        self.assertNotIn("Пришлите запрос текстом.", texts)
+        self.assertIn(self.HEADER, texts)
+        self.assertIn("Карина: 10:00–11:00, 11:30–15:00, 15:30–22:00", texts)
+        self.assertEqual(generator.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

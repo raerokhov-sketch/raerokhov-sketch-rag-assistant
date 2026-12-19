@@ -1435,7 +1435,19 @@ class TelegramBot:
                         ),
                     ]
                 return [*replies, *messages]
+            deferred_schedule = bool(
+                deferred and schedule_data.is_schedule_question(deferred)
+            )
             session.awaiting_text = True
+            if deferred_schedule:
+                # Вопрос о расписании ждал выбора локации: сразу отвечаем по
+                # расписанию, без подсказки «Пришлите запрос текстом.» (п. 5а).
+                return [
+                    *replies,
+                    *_strip_location_header(
+                        self._route_text(int(chat_id), session, deferred)
+                    ),
+                ]
             messages = [
                 OutgoingMessage(
                     int(chat_id),
