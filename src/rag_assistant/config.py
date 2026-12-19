@@ -62,6 +62,13 @@ DRIVE_CACHE_DIR = PROJECT_ROOT / os.getenv(
     "data/raw/google",
 ).strip().replace("/", os.sep)
 
+# Расписание мастеров (свободные окна). ID публичной таблицы Google Sheets
+# (нативная таблица, экспортируется в xlsx только на чтение). Пусто — фича
+# отключена: команды и бот сообщают, что расписание не подключено.
+# SCHEDULE_SHEET_NAME — имя листа в книге; пусто — первый лист.
+SCHEDULE_SHEET_ID = os.getenv("SCHEDULE_SHEET_ID", "").strip()
+SCHEDULE_SHEET_NAME = os.getenv("SCHEDULE_SHEET_NAME", "").strip()
+
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
 GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()
 GOOGLE_SHEET_PLANS = os.getenv("GOOGLE_SHEET_PLANS", "12_Контент-планы").strip()

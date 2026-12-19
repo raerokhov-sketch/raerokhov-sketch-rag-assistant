@@ -3189,5 +3189,302 @@ class VisualChoiceGenerateTests(unittest.TestCase):
         self.assertFalse(session.pending_post.visual_paths)
 
 
+# --- Пункт 5: свободные окна мастеров из таблицы расписания ---
+
+
+def _schedule_xlsx(rows=None) -> bytes:
+    import io
+
+    from openpyxl import Workbook as _Workbook
+
+    workbook = _Workbook()
+    sheet = workbook.active
+    sheet.title = "Расписание"
+    sheet.append(
+        [
+            "Филиал",
+            "Дата",
+            "Мастер",
+            "Рабочие интервалы",
+            "Доступно, мин",
+            "Занято, мин",
+            "Загрузка",
+            "Свободные интервалы",
+        ]
+    )
+    default_rows = [
+        [
+            "183947",
+            "18.12.2026",
+            "Карина",
+            "10:00–22:00",
+            720,
+            60,
+            "8%",
+            "10:00–11:00 (60 мин), 11:30–15:00 (210 мин), "
+            "15:30–22:00 (390 мин)",
+        ],
+        [
+            "183947",
+            "18.12.2026",
+            "Анна",
+            "10:00–12:00",
+            120,
+            0,
+            "0%",
+            "10:00–12:00 (120 мин)",
+        ],
+    ]
+    for row in rows if rows is not None else default_rows:
+        sheet.append(list(row))
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+class ScheduleQuestionBotTests(unittest.TestCase):
+    """Пункт 5: вопрос о свободных окнах отвечает по расписанию, не генерацией."""
+
+    HEADER = "Свободные окна на 18.12 (пятница, Точка Красоты):"
+
+    def _data(self, rows=None):
+        from rag_assistant import schedule as schedule_module
+
+        return schedule_module.parse_schedule(_schedule_xlsx(rows))
+
+    def _schedule_env(self, data):
+        from rag_assistant import schedule as schedule_module
+
+        stack = ExitStack()
+        stack.enter_context(
+            patch.object(schedule_module, "SCHEDULE_SHEET_ID", "sheet-1")
+        )
+        stack.enter_context(
+            patch.object(schedule_module, "load_schedule", lambda **kwargs: data)
+        )
+        stack.enter_context(
+            patch.object(
+                schedule_module,
+                "branch_for_location",
+                lambda location_id, path=None: {"TK": "183947"}.get(
+                    str(location_id or "")
+                ),
+            )
+        )
+        return stack
+
+    def test_text_question_with_location_answers_from_schedule(self) -> None:
+        bot, generator = _visual_bot(visual_gate=False)
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:TK"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), _env(), self._schedule_env(
+            self._data()
+        ):
+            messages = bot.handle(_msg("Есть свободные окна на завтра?"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn(self.HEADER, texts)
+        self.assertIn("Карина: 10:00–11:00, 11:30–15:00, 15:30–22:00", texts)
+        self.assertIn("Анна: 10:00–12:00", texts)
+        self.assertNotIn("183947", texts)
+        self.assertEqual(generator.calls, [])
+
+    def test_voice_question_with_location_answers_from_schedule(self) -> None:
+        bot, generator = _voice_bot("Есть свободные окна на завтра?")
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:TK"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), _env(), self._schedule_env(
+            self._data()
+        ):
+            messages = bot.handle(_voice_message_update())
+
+        self.assertEqual(
+            messages[0].text,
+            f"{VOICE_RECOGNIZED_PREFIX}Есть свободные окна на завтра?",
+        )
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn(self.HEADER, texts)
+        self.assertIn("Карина:", texts)
+        self.assertEqual(generator.calls, [])
+
+    def test_question_without_location_asks_location(self) -> None:
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:quick"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), _env(), self._schedule_env(
+            self._data()
+        ):
+            ask = bot.handle(_msg("Есть свободные окна на завтра?"))
+            session = bot._sessions.get(CHAT_ID)
+            self.assertIn("Выберите локацию", ask[0].text)
+            self.assertIn("loc:TK", str(ask[0].reply_markup))
+            self.assertEqual(
+                session.deferred_request, "Есть свободные окна на завтра?"
+            )
+            picked = bot.handle(_cb("loc:TK"))
+
+        texts = "\n".join(message.text for message in picked)
+        self.assertIn(self.HEADER, texts)
+        self.assertEqual(generator.calls, [])
+
+    def test_question_with_location_name_keeps_session_location(self) -> None:
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:ZH_L"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), _env(), self._schedule_env(
+            self._data()
+        ):
+            messages = bot.handle(
+                _msg("Есть свободные окна в Точке Красоты на завтра?")
+            )
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn(self.HEADER, texts)
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(session.location_id, "ZH_L")
+        self.assertEqual(generator.calls, [])
+
+    def test_question_does_not_overwrite_open_deferred_request(self) -> None:
+        bot, _generator = _dialog_bot()
+        bot.handle(_cb("mode:post"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), _env(), self._schedule_env(
+            self._data()
+        ):
+            first = bot.handle(_msg("Сделай пост про раков на завтра"))
+            self.assertIn("Выберите локацию", first[0].text)
+            ask = bot.handle(_msg("Есть свободные окна на завтра?"))
+
+        session = bot._sessions.get(CHAT_ID)
+        self.assertEqual(
+            session.deferred_request, "Сделай пост про раков на завтра"
+        )
+        self.assertIn("Выберите локацию", ask[0].text)
+
+
+    def test_disabled_feature_reports_not_connected(self) -> None:
+        from rag_assistant import schedule as schedule_module
+
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:TK"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), patch.object(
+            schedule_module, "SCHEDULE_SHEET_ID", ""
+        ):
+            messages = bot.handle(_msg("Есть свободные окна на завтра?"))
+
+        self.assertIn("расписание не подключено", messages[0].text.lower())
+        self.assertEqual(generator.calls, [])
+
+    def test_location_without_branch_reports_not_connected(self) -> None:
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:ZH_L"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), self._schedule_env(self._data()):
+            messages = bot.handle(_msg("Есть свободные окна на завтра?"))
+
+        self.assertEqual(
+            messages[0].text, "Для этой локации расписание не подключено."
+        )
+        self.assertEqual(generator.calls, [])
+
+    def test_no_rows_on_date_reports_no_data(self) -> None:
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:TK"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), self._schedule_env(self._data()):
+            messages = bot.handle(_msg("Есть свободные окна на 25 декабря?"))
+
+        self.assertEqual(
+            messages[0].text, "На эту дату в расписании нет данных."
+        )
+        self.assertEqual(generator.calls, [])
+
+    def test_rows_without_windows_report_no_windows(self) -> None:
+        rows = [
+            ["183947", "18.12.2026", "Карина", "10:00–11:00", 0, 0, "0%", ""]
+        ]
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:TK"))
+
+        with _freeze_today(FROZEN_EVENING_MSK), self._schedule_env(
+            self._data(rows)
+        ):
+            messages = bot.handle(_msg("Есть свободные окна на завтра?"))
+
+        self.assertEqual(messages[0].text, "Свободных окон нет.")
+        self.assertEqual(generator.calls, [])
+
+    def test_network_error_uses_saved_copy_with_time(self) -> None:
+        import tempfile
+        from datetime import datetime as _datetime, timezone as _timezone
+        from pathlib import Path as _Path
+
+        from rag_assistant import schedule as schedule_module
+        from rag_assistant.drive.models import DownloadedFile
+        from rag_assistant.drive.public_provider import DriveUnavailable
+
+        class _Provider:
+            def __init__(self, data: bytes = b"", error: Exception | None = None):
+                self.data = data
+                self.error = error
+
+            def export_spreadsheet_xlsx(self, file_id: str) -> DownloadedFile:
+                if self.error is not None:
+                    raise self.error
+                return DownloadedFile(
+                    content=self.data, sha256="sha", content_type="xlsx"
+                )
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        cache_dir = _Path(directory.name)
+        first_now = _datetime(2026, 12, 17, 9, 0, tzinfo=_timezone.utc)
+        schedule_module.clear_schedule_cache()
+        self.addCleanup(schedule_module.clear_schedule_cache)
+        schedule_module.load_schedule(
+            sheet_id="sheet-1",
+            provider=_Provider(data=_schedule_xlsx()),
+            cache_dir=cache_dir,
+            now=first_now,
+        )
+        real_load = schedule_module.load_schedule
+
+        bot, generator = _dialog_bot()
+        bot.handle(_cb("mode:quick"))
+        bot.handle(_cb("loc:TK"))
+        with _freeze_today(FROZEN_EVENING_MSK), patch.object(
+            schedule_module, "SCHEDULE_SHEET_ID", "sheet-1"
+        ), patch.object(
+            schedule_module,
+            "branch_for_location",
+            lambda location_id, path=None: (
+                "183947" if location_id == "TK" else None
+            ),
+        ), patch.object(
+            schedule_module,
+            "load_schedule",
+            lambda **kwargs: real_load(
+                provider=_Provider(error=DriveUnavailable("нет сети")),
+                cache_dir=cache_dir,
+                force=True,
+            ),
+        ):
+            messages = bot.handle(_msg("Есть свободные окна на завтра?"))
+
+        texts = "\n".join(message.text for message in messages)
+        self.assertIn(self.HEADER, texts)
+        self.assertIn("Карина: 10:00–11:00, 11:30–15:00, 15:30–22:00", texts)
+        self.assertIn("сохранённой копии расписания от 17.12 12:00", texts)
+        self.assertEqual(generator.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

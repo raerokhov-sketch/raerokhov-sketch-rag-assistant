@@ -11,6 +11,7 @@ import re
 import time
 
 from ..knowledge.locations import LOCATION_NAMES, LOCATION_TK
+from .. import schedule as schedule_data
 from ..content.assistant import GENERIC_CONTENT_WORDS
 from ..content.facts import assess_request_coverage, collect_facts
 from ..content.drafts import (
@@ -1114,6 +1115,14 @@ class TelegramBot:
                     recognised,
                     *self._apply_deferred_location(chat_id, session, location_id),
                 ]
+        if (
+            not text.startswith("/")
+            and schedule_data.is_schedule_question(text)
+            and not self._schedule_legacy_request(session, text)
+        ):
+            # Вопрос о свободных окнах мастеров отвечает по расписанию и не
+            # меняет режим/локацию/отложенный запрос.
+            return [recognised, *self._route_text(chat_id, session, text)]
         if text.startswith("/") or visual_actions_registry.is_visual_request(text):
             # Команды и просьба о визуале не меняют режим и локацию:
             # «сделай визуал к готовому посту» — это визуал, а не «Готовый пост».
@@ -1215,6 +1224,12 @@ class TelegramBot:
             location_id = _location_only_request(text)
             if location_id is not None:
                 return self._apply_deferred_location(chat_id, session, location_id)
+        if schedule_data.is_schedule_question(text) and not self._schedule_legacy_request(
+            session, text
+        ):
+            # «Есть свободные окна на завтра?» — ответ по таблице расписания;
+            # в генерацию не идёт и текущий диалог не сбрасывает.
+            return self._handle_schedule_request(chat_id, session, text)
 
         lowered = " ".join(text.lower().replace("ё", "е").split())
         if lowered in SAVE_PLAN_COMMANDS:
@@ -1373,7 +1388,11 @@ class TelegramBot:
 
         if data.startswith("loc:"):
             location_id = data.split(":", 1)[1]
-            if session.mode is None:
+            pending_schedule = bool(
+                session.deferred_request
+                and schedule_data.is_schedule_question(session.deferred_request)
+            )
+            if session.mode is None and not pending_schedule:
                 return [OutgoingMessage(int(chat_id), MENU_TEXT, keyboards.main_menu())]
             if self._is_repeated_location_pick(int(chat_id), session, location_id):
                 # Двойное нажатие той же кнопки локации в том же состоянии:
@@ -1390,7 +1409,7 @@ class TelegramBot:
             deferred = session.deferred_request
             session.deferred_request = None
             if session.mode == "plan":
-                return [
+                plan_replies = [
                     *replies,
                     OutgoingMessage(
                         int(chat_id),
@@ -1399,6 +1418,12 @@ class TelegramBot:
                         keyboards.periods_menu(),
                     ),
                 ]
+                if deferred and schedule_data.is_schedule_question(deferred):
+                    # Вопрос о свободных окнах ждал выбора локации.
+                    plan_replies.extend(
+                        self._route_text(int(chat_id), session, deferred)
+                    )
+                return plan_replies
             if session.mode == "draft":
                 messages = self._start_draft_mode(int(chat_id), session, location_id)
                 if deferred:
@@ -1624,6 +1649,121 @@ class TelegramBot:
             return load_recent_publications(writer, location_id, days=30)
         except Exception:
             return []
+
+    def _schedule_legacy_request(self, session, text: str) -> bool:
+        """«Свободные окна на сегодня» в режимах поста/черновика — прежний формат поста.
+
+        Вопрос о свободных окнах мастеров («Есть свободные окна на завтра?»,
+        «окна у Карины», «окошки на 22 декабря») расписанием отвечает всегда;
+        здесь остаётся только старая фраза запроса формата «Свободные окошки».
+        """
+        if session.mode not in {"post", "draft"} or not _free_slots_requested(text):
+            return False
+        normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+        if "?" in str(text or "") or "врем" in normalized:
+            return False
+        words = set(re.findall(r"[а-яa-z]+", normalized))
+        question_words = {
+            "есть",
+            "ли",
+            "когда",
+            "какие",
+            "какой",
+            "сколько",
+            "покажи",
+            "покажите",
+            "найди",
+            "найдите",
+            "запись",
+            "у",
+        }
+        return not (words & question_words)
+
+    def _handle_schedule_request(
+        self, chat_id: int, session, text: str
+    ) -> list[OutgoingMessage]:
+        """«Есть свободные окна на завтра?» — ответ по таблице расписания.
+
+        Данные только из таблицы: филиал берётся по локации сессии (или из
+        текста запроса), окна короче 30 минут не показываются, в посты ничего
+        не попадает. Текущий диалог и deferred_request не сбрасываются.
+        """
+        if not schedule_data.is_configured():
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    schedule_data.SCHEDULE_NOT_CONNECTED_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        location_in_text, ambiguous = detect_location(text)
+        if ambiguous:
+            location_in_text = None
+        location_id = location_in_text or session.location_id
+        if not location_id:
+            # Локация не выбрана и не названа — спрашиваем тем же вопросом,
+            # что и при создании поста; открытый deferred_request не затираем.
+            if not session.deferred_request:
+                session.deferred_request = text
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    schedule_data.SCHEDULE_LOCATION_QUESTION,
+                    keyboards.locations_menu(),
+                )
+            ]
+        branch = schedule_data.branch_for_location(location_id)
+        if not branch:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    schedule_data.SCHEDULE_NO_BRANCH_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        day = request_date_from_text(text, today=self._today())
+        try:
+            data = schedule_data.load_schedule()
+        except schedule_data.ScheduleNotConfigured:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    schedule_data.SCHEDULE_NOT_CONNECTED_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        except schedule_data.ScheduleError as exc:
+            return [
+                OutgoingMessage(
+                    chat_id, str(exc), keyboards.after_reply_menu()
+                )
+            ]
+        masters_in_table = sorted({row.master for row in data.rows if row.master})
+        master = schedule_data.find_master(text, masters_in_table)
+        masters = schedule_data.get_free_windows(
+            day,
+            branch,
+            master=master,
+            min_minutes=schedule_data.MIN_VISIBLE_WINDOW_MINUTES,
+            data=data,
+        )
+        if not masters:
+            texts = [schedule_data.SCHEDULE_NO_DATA_TEXT]
+        else:
+            texts = schedule_data.format_schedule_messages(
+                day, _location_title(location_id), masters
+            )
+        if data.from_cache and data.fetched_at is not None:
+            note = (
+                "Данные из сохранённой копии расписания от "
+                f"{schedule_data.format_local_moment(data.fetched_at)}."
+            )
+            texts[-1] = f"{texts[-1]}\n{note}"
+        messages = [OutgoingMessage(chat_id, part) for part in texts]
+        messages[-1] = OutgoingMessage(
+            chat_id, messages[-1].text, keyboards.after_reply_menu()
+        )
+        return messages
 
     def _is_repeated_location_pick(
         self, chat_id: int, session, location_id: str

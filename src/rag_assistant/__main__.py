@@ -285,6 +285,34 @@ def _run_media_sync() -> None:
     print(format_media_sync(report))
 
 
+def _run_schedule_inspect() -> None:
+    """Показывает структуру таблицы расписания и словарь локация → филиал."""
+    from .schedule import (
+        ScheduleError,
+        format_schedule_inspection,
+        inspect_schedule,
+    )
+
+    try:
+        inspection = inspect_schedule()
+    except ScheduleError as exc:
+        print(str(exc))
+        return
+    print(format_schedule_inspection(inspection))
+
+
+def _run_schedule_sync() -> None:
+    """Скачивает таблицу расписания и сохраняет локальную копию."""
+    from .schedule import ScheduleError, format_schedule_sync, load_schedule
+
+    try:
+        data = load_schedule(force=True)
+    except ScheduleError as exc:
+        print(str(exc))
+        return
+    print(format_schedule_sync(data))
+
+
 def _run_chat() -> None:
     """Консольный контент-ассистент с шестью режимами."""
     from .content.chat import run_chat
@@ -352,6 +380,8 @@ def main() -> None:
             "registry-check",
             "media-inspect",
             "media-sync",
+            "schedule-inspect",
+            "schedule-sync",
             "chat",
             "bot",
             "generate-post",
@@ -430,6 +460,8 @@ def main() -> None:
         "registry-import": _run_registry_import,
         "media-inspect": _run_media_inspect,
         "media-sync": _run_media_sync,
+        "schedule-inspect": _run_schedule_inspect,
+        "schedule-sync": _run_schedule_sync,
         "chat": _run_chat,
         "bot": _run_bot,
         "all": _run_all,
