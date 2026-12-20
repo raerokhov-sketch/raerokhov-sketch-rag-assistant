@@ -68,6 +68,11 @@ DRIVE_CACHE_DIR = PROJECT_ROOT / os.getenv(
 # SCHEDULE_SHEET_NAME — имя листа в книге; пусто — первый лист.
 SCHEDULE_SHEET_ID = os.getenv("SCHEDULE_SHEET_ID", "").strip()
 SCHEDULE_SHEET_NAME = os.getenv("SCHEDULE_SHEET_NAME", "").strip()
+# Пост «Свободные окошки»: показывать имена мастеров (только имя, без
+# фамилии). false — общий список времён начала окон без имён.
+SLOTS_POST_SHOW_MASTERS = os.getenv(
+    "SLOTS_POST_SHOW_MASTERS", "true"
+).strip().lower() in {"1", "true", "yes"}
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
 GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()

@@ -27,6 +27,13 @@ from ..content.free_slots import (
     build_free_slots_draft,
     build_free_slots_plan_row,
     load_schedule_for_day,
+    select_free_windows,
+)
+from ..content.free_slots_schedule import (
+    build_schedule_slots_draft,
+    build_schedule_slots_plan_row,
+    build_schedule_slots_story,
+    collect_schedule_slots,
 )
 from ..content.media_bank import (
     MEDIA_CACHE_DIR,
@@ -174,6 +181,8 @@ FREE_SLOTS_SERVICE_WORDS = frozenset(
         "пост",
         "поста",
         "посты",
+        "сторис",
+        "сториз",
         "на",
         "мне",
         "нужен",
@@ -1871,15 +1880,7 @@ class TelegramBot:
         # Формат из фразы запроса: «сторис» → story, «пост и сторис» → both.
         session.post_format = detect_post_format(text)
         if _free_slots_requested(text):
-            session.post_format = STORY_FORMAT_POST
-            if self._visual_gate and not session.visual_mode:
-                return self._ask_visual_question(
-                    chat_id,
-                    session,
-                    action="post",
-                    location_id=location_id,
-                    text=text,
-                )
+            # Формат из фразы сохраняется: «сторис свободные окошки» — сторис.
             return self._start_free_slots_post(chat_id, session, location_id, text)
         request = detect_post_request(text, today=self._today())
         if request.kind == POST_SOURCE_UNSUPPORTED:
@@ -2675,76 +2676,156 @@ class TelegramBot:
                     chat_id, FREE_SLOTS_TK_ONLY_TEXT, keyboards.after_reply_menu()
                 )
             ]
-        if self._visual_gate and not session.visual_mode:
-            return self._ask_visual_question(
-                chat_id,
-                session,
-                action="free_slots",
-                location_id=location_id,
-                text=text,
-            )
         target = _free_slots_target_date(text, today=self._today())
-        loader = self._schedule_loader_factory or load_schedule_for_day
-        try:
-            today_report, tomorrow_report = loader(target)
-        except FileNotFoundError:
-            session.awaiting_text = True
-            return [
-                OutgoingMessage(
-                    chat_id, FREE_SLOTS_NO_REPORT_TEXT, keyboards.after_reply_menu()
-                )
-            ]
-        except OccupancyReportError as exc:
-            session.awaiting_text = True
-            return [
-                OutgoingMessage(
+        schedule_slots = None
+        if self._schedule_loader_factory is None:
+            # Явно заданный загрузчик отчёта (тесты, интеграции) — приоритетный
+            # источник: таблица расписания используется только по умолчанию.
+            try:
+                schedule_slots = collect_schedule_slots(location_id, target)
+            except schedule_data.ScheduleError as exc:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(chat_id, str(exc), keyboards.after_reply_menu())
+                ]
+        story_text = None
+        if schedule_slots is not None:
+            # Источник — таблица расписания (SCHEDULE_SHEET_ID и филиал
+            # локации заданы): строки и окна проверяются ДО вопроса о макетах.
+            if not schedule_slots.has_rows:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        schedule_data.SCHEDULE_NO_DATA_TEXT,
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            if not schedule_slots.has_windows:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        schedule_data.SCHEDULE_NO_WINDOWS_TEXT,
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            if self._visual_gate and not session.visual_mode:
+                return self._ask_visual_question(
                     chat_id,
-                    FREE_SLOTS_REPORT_ERROR_TEXT.format(error=exc),
-                    keyboards.after_reply_menu(),
+                    session,
+                    action="free_slots",
+                    location_id=location_id,
+                    text=text,
                 )
-            ]
-        except Exception as exc:  # чтение расписания не должно ронять бота
-            session.awaiting_text = True
-            return [
-                OutgoingMessage(
+            try:
+                facts_factory = self._facts_factory or collect_facts
+                facts = facts_factory(location_id, platform="Telegram")
+            except Exception as exc:
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        f"Не удалось получить факты локации: {exc}",
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            draft = build_schedule_slots_draft(
+                location_id,
+                today=target,
+                slots=schedule_slots,
+                facts=facts,
+            )
+            plan_row = build_schedule_slots_plan_row(
+                location_id, today=target, slots=schedule_slots
+            )
+            # Сторис получает поля из окон, без отдельной генерации текста.
+            story_text = build_schedule_slots_story(
+                schedule_slots, today=self._today(), caption=draft.text
+            )
+        else:
+            loader = self._schedule_loader_factory or load_schedule_for_day
+            try:
+                today_report, tomorrow_report = loader(target)
+            except FileNotFoundError:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        FREE_SLOTS_NO_REPORT_TEXT,
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            except OccupancyReportError as exc:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        FREE_SLOTS_REPORT_ERROR_TEXT.format(error=exc),
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            except Exception as exc:  # чтение расписания не должно ронять бота
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        FREE_SLOTS_REPORT_ERROR_TEXT.format(error=exc),
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            selection = select_free_windows(today_report, tomorrow_report)
+            if not selection.has_windows:
+                # Данные проверяются до вопроса о макетах: без окон его нет.
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id, FREE_SLOTS_EMPTY_TEXT, keyboards.after_reply_menu()
+                    )
+                ]
+            if self._visual_gate and not session.visual_mode:
+                return self._ask_visual_question(
                     chat_id,
-                    FREE_SLOTS_REPORT_ERROR_TEXT.format(error=exc),
-                    keyboards.after_reply_menu(),
+                    session,
+                    action="free_slots",
+                    location_id=location_id,
+                    text=text,
                 )
-            ]
-        try:
-            facts_factory = self._facts_factory or collect_facts
-            facts = facts_factory(location_id, platform="Telegram")
-        except Exception as exc:
-            return [
-                OutgoingMessage(
-                    chat_id,
-                    f"Не удалось получить факты локации: {exc}",
-                    keyboards.after_reply_menu(),
-                )
-            ]
-        draft = build_free_slots_draft(
-            location_id,
-            today=target,
-            today_report=today_report,
-            tomorrow_report=tomorrow_report,
-            facts=facts,
-        )
-        if draft is None:
-            session.awaiting_text = True
-            return [
-                OutgoingMessage(
-                    chat_id, FREE_SLOTS_EMPTY_TEXT, keyboards.after_reply_menu()
-                )
-            ]
-        plan_row = (
-            build_free_slots_plan_row(
+            try:
+                facts_factory = self._facts_factory or collect_facts
+                facts = facts_factory(location_id, platform="Telegram")
+            except Exception as exc:
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        f"Не удалось получить факты локации: {exc}",
+                        keyboards.after_reply_menu(),
+                    )
+                ]
+            draft = build_free_slots_draft(
                 location_id,
                 today=target,
                 today_report=today_report,
                 tomorrow_report=tomorrow_report,
+                facts=facts,
             )
-            or {}
+            if draft is None:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id, FREE_SLOTS_EMPTY_TEXT, keyboards.after_reply_menu()
+                    )
+                ]
+            plan_row = (
+                build_free_slots_plan_row(
+                    location_id,
+                    today=target,
+                    today_report=today_report,
+                    tomorrow_report=tomorrow_report,
+                )
+                or {}
+            )
+        draft = replace(
+            draft, post_format=normalize_post_format(session.post_format)
         )
         recent: list[dict] = []
         try:
@@ -2785,6 +2866,10 @@ class TelegramBot:
         session.pending_report_path = report_path
         session.pending_story = None
         session.pending_story_id = ""
+        if story_text is not None:
+            # Тексты сторис «Свободных окошек» готовы из окон расписания.
+            session.pending_story = story_text
+            session.pending_story_id = draft.publication_id
         session.pending_post_path = (
             POST_DRAFTS_DIR / f"{draft.publication_id}.json"
         )
@@ -2800,13 +2885,22 @@ class TelegramBot:
                 chat_id,
                 self._format_post_preview(draft, report, report_path),
                 keyboards.post_actions(
-                    allow_approve=getattr(report, "decision", "") == "approve"
+                    allow_approve=getattr(report, "decision", "") == "approve",
+                    post_format=session.post_format,
                 ),
                 photo_paths=outcome.photo_paths,
             )
         ]
         for text, markup in outcome.extra_messages:
             replies.append(OutgoingMessage(chat_id, text, markup))
+        if session.post_format == STORY_FORMAT_STORY:
+            # Для «Сторис» пост не отправляется — только сторис из окон.
+            return self._story_messages(chat_id, session, outcome=outcome)
+        if session.post_format == STORY_FORMAT_BOTH:
+            return [
+                *replies,
+                *self._story_messages(chat_id, session, outcome=outcome),
+            ]
         return replies
 
     def _start_plan_post(self, chat_id: int, session, location_id: str, request):
