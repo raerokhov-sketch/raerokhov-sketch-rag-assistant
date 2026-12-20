@@ -71,6 +71,7 @@ def _sync_publication_registry(
                 hashtags=record.get("hashtags", ""),
                 status=record.get("status", ""),
                 source="sheet",
+                post_format=record.get("post_format", "") or "post",
             )
         )
     except Exception:
@@ -102,6 +103,7 @@ def build_publication_record(
         "published_at": "",
         "content_hash": draft.content_hash,
         "notes": notes,
+        "post_format": getattr(draft, "post_format", "") or "post",
     }
 
 

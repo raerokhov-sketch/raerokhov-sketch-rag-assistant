@@ -249,11 +249,11 @@ def generate_image(
         target.write_bytes(content)
     except OSError as exc:
         raise VisualError(f"Не удалось сохранить изображение: {exc}") from exc
-    if crop_story and (draft.format or "").strip() in {
-        "Сторис-серия",
-        "Свободные окошки",
-        "Reels",
-    }:
+    if crop_story and (
+        (draft.format or "").strip()
+        in {"Сторис-серия", "Свободные окошки", "Reels"}
+        or getattr(draft, "post_format", "post") in {"story", "both"}
+    ):
         crop_to_story(target)
     return GeneratedImage(
         path=target,

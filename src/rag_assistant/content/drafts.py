@@ -155,6 +155,7 @@ class PostDraft:
     status: str = POST_STATUS_DRAFT
     visual_source: str = ""
     visual_paths: tuple[str, ...] = ()
+    post_format: str = "post"
 
     @property
     def content_hash(self) -> str:
@@ -198,6 +199,7 @@ class PostDraft:
             "notes": self.notes,
             "visual_source": self.visual_source,
             "visual_paths": list(self.visual_paths),
+            "post_format": self.post_format,
         }
 
     @classmethod
@@ -221,6 +223,7 @@ class PostDraft:
             visual_paths=tuple(
                 str(item) for item in (data.get("visual_paths") or ())
             ),
+            post_format=str(data.get("post_format", "") or "post"),
         )
 
 

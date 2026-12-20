@@ -1,0 +1,121 @@
+"""Канонические названия мест публикации и замена вариантов в тексте поста.
+
+Каноническое название — единственное, которое допускается в публикации:
+для «Точки Красоты» это «Точка Красоты, Менжинского 27», для обеих точек
+«Жидкого хлеба» — «Жидкий хлеб». Неканонические варианты названия *своей*
+локации заменяются на каноническое; названия чужих локаций не трогаем —
+их показывает Content Quality Gate (``foreign_location_mention``).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+
+from ..knowledge.locations import (
+    LOCATION_TK,
+    LOCATION_ZH_L,
+    LOCATION_ZH_S,
+    LOCATION_ZH_SHARED,
+)
+
+CANONICAL_LOCATION_NAMES = {
+    LOCATION_TK: "Точка Красоты, Менжинского 27",
+    LOCATION_ZH_L: "Жидкий хлеб",
+    LOCATION_ZH_S: "Жидкий хлеб",
+    LOCATION_ZH_SHARED: "Жидкий хлеб",
+}
+
+_TK_NAME = re.compile(r"точк[а-яё]+\s+красот[а-яё]*", re.IGNORECASE)
+_TK_ADDRESS_TAIL = re.compile(
+    r"^\s*,?\s*(?:ул\.?\s*)?Менжинского\s*,?\s*27", re.IGNORECASE
+)
+_ZH_NAME = re.compile(
+    r"(?<![а-яa-z])жидк[а-яё]*\s+хлеб[а-яё]*"
+    r"(?:\s*[—–-]\s*|\s+)(лукьянов[а-яё]*|скрипов[а-яё]*|общ[а-яё]*\s+ассортимент)",
+    re.IGNORECASE,
+)
+
+
+def canonical_location_name(location_id: str | None) -> str:
+    """Каноническое название локации или пустая строка для неизвестной."""
+    return CANONICAL_LOCATION_NAMES.get(str(location_id or "").strip(), "")
+
+
+def canonicalize_place_names(
+    text: str, location_id: str | None
+) -> tuple[str, tuple[str, ...]]:
+    """Заменяет неканонические варианты названия своей локации.
+
+    Возвращает (новый текст, список правок). Если в тексте нет упоминания
+    места, текст возвращается без изменений и ничего не добавляется.
+    """
+    value = str(text or "")
+    canonical = canonical_location_name(location_id)
+    code = str(location_id or "").strip()
+    if not value or not canonical:
+        return value, ()
+    fixes: list[str] = []
+
+    if code == LOCATION_TK:
+        canonical_base = "Точка Красоты"
+        pieces: list[str] = []
+        position = 0
+        for match in _TK_NAME.finditer(value):
+            pieces.append(value[position : match.start()])
+            tail = value[match.end() : match.end() + 64]
+            if _TK_ADDRESS_TAIL.match(tail):
+                replacement = canonical_base
+            else:
+                replacement = canonical
+            pieces.append(replacement)
+            if replacement != match.group(0):
+                fixes.append(
+                    f"«{match.group(0)}» заменено на «{replacement}»"
+                )
+            position = match.end()
+        pieces.append(value[position:])
+        return "".join(pieces), tuple(fixes)
+
+    if code in {LOCATION_ZH_L, LOCATION_ZH_S, LOCATION_ZH_SHARED}:
+        own_stems = {
+            LOCATION_ZH_L: ("лукьянов",),
+            LOCATION_ZH_S: ("скрипов",),
+            LOCATION_ZH_SHARED: ("лукьянов", "скрипов"),
+        }[code]
+
+        def replace_match(match: re.Match[str]) -> str:
+            tail = match.group(1).lower().replace("ё", "е")
+            is_shared = tail.startswith("общ")
+            if is_shared or any(tail.startswith(stem) for stem in own_stems):
+                fixes.append(
+                    f"«{match.group(0)}» заменено на «{canonical}»"
+                )
+                return canonical
+            return match.group(0)
+
+        updated = _ZH_NAME.sub(replace_match, value)
+        return updated, tuple(fixes)
+
+    if canonical:
+        # Неизвестный код, но каноническое имя есть — полную форму не трогаем.
+        return value, ()
+    return value, ()
+
+
+def canonicalize_draft_places(draft):
+    """Заменяет названия места в title/text/cta черновика (PostDraft)."""
+    title, title_fixes = canonicalize_place_names(
+        getattr(draft, "title", ""), getattr(draft, "location_id", "")
+    )
+    text, text_fixes = canonicalize_place_names(
+        getattr(draft, "text", ""), getattr(draft, "location_id", "")
+    )
+    cta, cta_fixes = canonicalize_place_names(
+        getattr(draft, "cta", ""), getattr(draft, "location_id", "")
+    )
+    fixes = (*title_fixes, *text_fixes, *cta_fixes)
+    if not fixes:
+        return draft, ()
+    updated = replace(draft, title=title, text=text, cta=cta)
+    return updated, fixes

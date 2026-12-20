@@ -32,9 +32,13 @@ class Session:
     previous_plan_key: tuple | None = None
     plan_regen_count: int = 0
     pending_post: object | None = None
+    pending_story: object | None = None
+    pending_story_id: str = ""
+    pending_report_path: object | None = None
     pending_post_plan: dict | None = None
     pending_post_report: object | None = None
     pending_post_path: object | None = None
+    post_format: str = "post"
     awaiting_post_confirmation: bool = False
     pending_post_idea: str | None = None
     awaiting_post_idea_confirmation: bool = False
@@ -82,9 +86,13 @@ class Session:
         self.previous_plan_key = None
         self.plan_regen_count = 0
         self.pending_post = None
+        self.pending_story = None
+        self.pending_story_id = ""
+        self.pending_report_path = None
         self.pending_post_plan = None
         self.pending_post_report = None
         self.pending_post_path = None
+        self.post_format = "post"
         self.awaiting_post_confirmation = False
         self.pending_post_idea = None
         self.awaiting_post_idea_confirmation = False

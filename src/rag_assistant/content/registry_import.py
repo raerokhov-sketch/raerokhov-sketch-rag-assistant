@@ -70,6 +70,7 @@ def import_publications(path: Path, registry: ContentRegistry) -> int:
             hashtags=row.get("hashtags", ""),
             status=row.get("status", "") or "Готов к проверке",
             source="sheet",
+            post_format=row.get("post_format", "") or "post",
         )
         if registry.add_publication(publication):
             imported += 1

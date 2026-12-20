@@ -30,6 +30,7 @@ class Publication:
     hashtags: str
     status: str = "Готов к проверке"
     source: str = "manual"
+    post_format: str = "post"
 
     def published_date(self) -> date | None:
         try:
@@ -67,6 +68,7 @@ class ContentRegistry:
                         hashtags TEXT NOT NULL DEFAULT '',
                         status TEXT NOT NULL DEFAULT 'Готов к проверке',
                         source TEXT NOT NULL DEFAULT 'manual',
+                        post_format TEXT NOT NULL DEFAULT 'post',
                         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                     )
                     """
@@ -81,6 +83,11 @@ class ContentRegistry:
                     connection.execute(
                         "ALTER TABLE publications ADD COLUMN "
                         "source TEXT NOT NULL DEFAULT 'manual'"
+                    )
+                if "post_format" not in columns:
+                    connection.execute(
+                        "ALTER TABLE publications ADD COLUMN "
+                        "post_format TEXT NOT NULL DEFAULT 'post'"
                     )
                 connection.execute(
                     """
@@ -120,8 +127,8 @@ class ContentRegistry:
                     """
                     INSERT OR IGNORE INTO publications (
                         post_id, published_at, location_id, platform, format,
-                        topic, title, cta, hashtags, status, source
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        topic, title, cta, hashtags, status, source, post_format
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         publication.post_id,
@@ -135,6 +142,7 @@ class ContentRegistry:
                         publication.hashtags,
                         publication.status,
                         publication.source,
+                        publication.post_format,
                     ),
                 )
         return cursor.rowcount > 0
@@ -144,7 +152,7 @@ class ContentRegistry:
             rows = connection.execute(
                 """
                 SELECT post_id, published_at, location_id, platform, format,
-                       topic, title, cta, hashtags, status, source
+                       topic, title, cta, hashtags, status, source, post_format
                 FROM publications
                 ORDER BY published_at DESC, id DESC
                 LIMIT ?
@@ -168,7 +176,7 @@ class ContentRegistry:
             rows = connection.execute(
                 """
                 SELECT post_id, published_at, location_id, platform, format,
-                       topic, title, cta, hashtags, status, source
+                       topic, title, cta, hashtags, status, source, post_format
                 FROM publications
                 WHERE COALESCE(date(published_at), date(created_at)) >= ?
                 ORDER BY published_at DESC, id DESC

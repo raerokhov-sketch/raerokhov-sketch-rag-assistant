@@ -21,6 +21,24 @@ VISUAL_RESTART_BUTTON: tuple[str, str] = ("🔄 Начать заново", "vis
 VISUAL_CHANGE_BUTTON: tuple[str, str] = ("Изменить", "visual:change")
 VISUAL_KEEP_BUTTON: tuple[str, str] = ("Оставить", "visual:keep")
 
+# Строка формата на карточке готового черновика (пункт 6.1).
+POST_FORMAT_BUTTONS: tuple[tuple[str, str], ...] = (
+    ("Пост", "fmt:post"),
+    ("Сторис", "fmt:story"),
+    ("Пост и сторис", "fmt:both"),
+)
+POST_FORMAT_ACTIONS = {
+    "fmt:post": "post",
+    "fmt:story": "story",
+    "fmt:both": "both",
+}
+POST_FORMAT_CALLBACK_DATA = frozenset(POST_FORMAT_ACTIONS)
+
+
+def post_format_action(data: str) -> str | None:
+    """Формат по callback_data кнопки fmt:… или None."""
+    return POST_FORMAT_ACTIONS.get(str(data or ""))
+
 VISUAL_CHOICE_ACTIONS = {
     "visual:own": "own",
     "visual:bank": "bank",

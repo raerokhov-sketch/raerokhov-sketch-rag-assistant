@@ -1,6 +1,7 @@
 """Клавиатуры Telegram-бота: режимы, локации, периоды."""
 
 from .actions import (
+    POST_FORMAT_BUTTONS,
     VISUAL_CHANGE_BUTTON,
     VISUAL_CHOICE_BUTTONS,
     VISUAL_DRAFT_BUTTONS,
@@ -105,12 +106,17 @@ def plan_retry_actions() -> dict:
     )
 
 
-def post_actions(*, allow_approve: bool = True) -> dict:
-    """Кнопки после показа черновика поста."""
+def post_actions(*, allow_approve: bool = True, post_format: str | None = None) -> dict:
+    """Кнопки после показа черновика поста.
+
+    Строка «Формат: Пост | Сторис | Пост и сторис» меняет формат черновика
+    (callback ``fmt:post``/``fmt:story``/``fmt:both``) без перегенерации.
+    """
     buttons: list[list[tuple[str, str]]] = []
     if allow_approve:
         buttons.append([("✅ Утвердить", "post:approve")])
     buttons.append([("🔄 Перегенерировать", "post:regen")])
+    buttons.append(list(POST_FORMAT_BUTTONS))
     buttons.append([("❌ Отмена", "post:cancel")])
     return _keyboard(buttons)
 

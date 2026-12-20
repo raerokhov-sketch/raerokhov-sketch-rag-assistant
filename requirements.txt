@@ -15,4 +15,5 @@ requests>=2.31.0,<3.0.0
 PyYAML>=6.0,<7.0
 google-api-python-client>=2.100,<3.0.0
 google-auth>=2.20,<3.0.0
+Pillow>=10,<12
 

@@ -83,6 +83,31 @@ def run_bot(
                     except TelegramError:
                         pass
                 for message in bot.handle(update):
+                    photos = [
+                        str(item)
+                        for item in (getattr(message, "photo_paths", ()) or ())
+                        if Path(str(item)).is_file()
+                    ]
+                    if getattr(message, "photo_caption", False) and len(photos) == 1:
+                        try:
+                            client.send_photo(
+                                message.chat_id,
+                                photos[0],
+                                caption=message.text,
+                            )
+                        except TelegramError as exc:
+                            print(f"Не удалось отправить изображение: {exc}")
+                            try:
+                                client.send_message(
+                                    message.chat_id,
+                                    message.text,
+                                    reply_markup=message.reply_markup,
+                                )
+                            except TelegramError as fallback_exc:
+                                print(
+                                    f"Не удалось отправить сообщение: {fallback_exc}"
+                                )
+                        continue
                     try:
                         client.send_message(
                             message.chat_id,

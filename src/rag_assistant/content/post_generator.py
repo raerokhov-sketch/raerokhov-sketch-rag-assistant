@@ -18,6 +18,7 @@ from .policies import (
     load_platform_rule,
     niche_for_location,
 )
+from .place_names import canonicalize_place_names
 from .post_pipeline import build_post_draft
 from .post_prompt import (
     PromptFacts,
@@ -249,6 +250,8 @@ def _process_fields(
     text = str(data.get("text", "")).strip()
     if not title or not text:
         raise PostGenerationError("LLM не вернула title или text.")
+    title, title_place_fixes = canonicalize_place_names(title, location_id)
+    warnings.extend(title_place_fixes)
     text = _normalize_prices(text, warnings)
     profile_phone = str(facts.profile.get("phone", "")).strip()
     text = _sanitize_phone(text, profile_phone, warnings)
@@ -283,6 +286,10 @@ def _process_fields(
     if location_id in ZH_LOCATIONS and "18+" not in disclaimers:
         disclaimers.append("18+")
     text = _ensure_disclaimers(text, tuple(disclaimers), warnings)
+    text, text_place_fixes = canonicalize_place_names(text, location_id)
+    warnings.extend(text_place_fixes)
+    cta, cta_place_fixes = canonicalize_place_names(cta, location_id)
+    warnings.extend(cta_place_fixes)
     hashtags = _normalize_hashtags(
         str(data.get("hashtags", "")), prompt_facts.hashtags, warnings
     )

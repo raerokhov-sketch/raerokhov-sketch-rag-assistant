@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from ..content.dates import normalize_date_text, resolve_date
+from ..content.story import detect_post_format
 from ..knowledge.locations import LOCATION_TK, LOCATION_ZH_L, LOCATION_ZH_S
 from .actions import is_visual_request
 
@@ -16,7 +17,7 @@ MODE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("draft", ("черновик", "чернови", "драфт", "набросок")),
     ("check", ("проверь", "проверка", "проверить")),
     ("ideas", ("идеи", "идею", "идей")),
-    ("post", ("готовый пост", "готовый", "по плану", "сделай пост", "пост на", "пост про", "пост")),
+    ("post", ("готовый пост", "готовый", "по плану", "сделай пост", "сторис", "сториз", "пост на", "пост про", "пост")),
     ("plan", ("контент-план", "контент план", "составь план", "план на", "план", "неделю", "месяц")),
     ("quick", ("быстрый запрос", "быстрый")),
 )
@@ -47,6 +48,7 @@ class VoiceIntent:
     location_ambiguous: bool = False
     date_value: date | None = None
     text: str = ""
+    post_format: str = "post"
 
 
 def _normalize(text: object) -> str:
@@ -137,6 +139,7 @@ def parse_voice_intent(text: str, *, today: date) -> VoiceIntent:
         location_ambiguous=ambiguous,
         date_value=date_value,
         text=" ".join(str(text or "").split()),
+        post_format=detect_post_format(text),
     )
 
 

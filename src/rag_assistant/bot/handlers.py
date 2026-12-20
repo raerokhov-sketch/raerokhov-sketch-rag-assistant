@@ -79,7 +79,20 @@ from ..content.post_source import (
     rows_for_date,
 )
 from ..content.post_style import load_post_style
+from ..content.place_names import canonicalize_draft_places
 from ..content.safety import FREE_SLOTS_FORMAT
+from ..content.story import (
+    FONT_MISSING_TEXT,
+    POST_FORMAT_TITLES,
+    STORY_FORMAT_BOTH,
+    STORY_FORMAT_POST,
+    STORY_FORMAT_STORY,
+    StoryFontMissingError,
+    detect_post_format,
+    generate_story_text,
+    normalize_post_format,
+    render_story_image,
+)
 from ..content.voice import (
     MIN_VOICE_DURATION_SECONDS,
     MIN_VOICE_WORDS,
@@ -520,6 +533,13 @@ POST_CONFIRM_HINT_TEXT = (
     "Черновик готов. Отправьте «утверждаю», чтобы записать его в лист 11, "
     "или воспользуйтесь кнопками «Перегенерировать»/«Отмена»."
 )
+# Сторис (пункт 6.5): бот не публикует — отдаёт картинку с подписью и поля.
+STORY_FIELDS_HEADER = "Сторис: поля для проверки"
+STORY_RU_LOAD_NOTE = (
+    "Бот не публикует сторис: картинка и подпись — для ручной загрузки."
+)
+STORY_PREPARE_ERROR_TEXT = "Не удалось подготовить сторис: {error}"
+STORY_NO_DRAFT_TEXT = "Нет черновика для смены формата."
 
 
 @dataclass(frozen=True)
@@ -530,6 +550,8 @@ class OutgoingMessage:
     text: str
     reply_markup: dict | None = None
     photo_paths: tuple[str, ...] = ()
+    # Текст — подпись (caption) к картинке, а не отдельное сообщение.
+    photo_caption: bool = False
 
 
 @dataclass(frozen=True)
@@ -797,6 +819,9 @@ class TelegramBot:
         visual_state_store: VisualStateStore | None = None,
         allowed_user_ids=(),
         sessions: SessionStore | None = None,
+        story_text_factory=None,
+        story_renderer=None,
+        story_images_dir=None,
     ) -> None:
         self._assistant = assistant
         self._assistant_factory = assistant_factory or _default_assistant
@@ -817,6 +842,11 @@ class TelegramBot:
         )
         self._allowed = set(allowed_user_ids)
         self._sessions = sessions if sessions is not None else SessionStore()
+        self._story_text_factory = story_text_factory or (
+            lambda draft: generate_story_text(draft)
+        )
+        self._story_renderer = story_renderer
+        self._story_images_dir = story_images_dir
         # Последнее нажатие кнопки локации: (location_id, момент) — защита от
         # двойного клика (пункт 21а).
         self._location_picks: dict[int, tuple[str, float]] = {}
@@ -1350,6 +1380,8 @@ class TelegramBot:
 
         if visual_actions_registry.is_visual_callback(data):
             return self._handle_visual_callback(int(chat_id), session, data)
+        if visual_actions_registry.post_format_action(data) is not None:
+            return self._handle_post_format_callback(int(chat_id), session, data)
         if data.startswith("clar:"):
             return self._handle_clarification_callback(int(chat_id), session, data)
         if data == "menu":
@@ -1377,6 +1409,9 @@ class TelegramBot:
             session.awaiting_text = False
             session.pending_clarification = None
             session.deferred_request = None
+            session.post_format = STORY_FORMAT_POST
+            session.pending_story = None
+            session.pending_story_id = ""
             return [
                 *replies,
                 OutgoingMessage(
@@ -1833,7 +1868,10 @@ class TelegramBot:
         return replies
 
     def _handle_post_request(self, chat_id: int, session, location_id: str, text: str):
+        # Формат из фразы запроса: «сторис» → story, «пост и сторис» → both.
+        session.post_format = detect_post_format(text)
         if _free_slots_requested(text):
+            session.post_format = STORY_FORMAT_POST
             if self._visual_gate and not session.visual_mode:
                 return self._ask_visual_question(
                     chat_id,
@@ -1896,9 +1934,13 @@ class TelegramBot:
                 publication_id=publication_id
             )
         session.pending_post = None
+        session.pending_story = None
+        session.pending_story_id = ""
+        session.pending_report_path = None
         session.pending_post_plan = None
         session.pending_post_report = None
         session.pending_post_path = None
+        session.post_format = STORY_FORMAT_POST
         session.awaiting_post_confirmation = False
         session.pending_post_idea = None
         session.awaiting_post_idea_confirmation = False
@@ -2095,6 +2137,8 @@ class TelegramBot:
             return self._start_free_slots_post(chat_id, session, location_id, text)
         if action == "draft":
             return self._dispatch(chat_id, "draft", location_id, text)
+        if action == "story":
+            return self._apply_story_visual(chat_id, session, choice)
         if action == VISUAL_ACTION_CURRENT:
             return self._apply_visual_to_current_draft(chat_id, session, choice)
         if action == VISUAL_ACTION_APPROVED:
@@ -2411,7 +2455,12 @@ class TelegramBot:
     def _find_visual_template(self, draft) -> MediaResolution:
         """Ищет шаблон в медиабанке по локации, теме и формату черновика."""
         formats: list[str | None] = [draft.format]
-        if str(draft.format or "").strip() == FREE_SLOTS_FORMAT:
+        needs_story_format = (
+            str(draft.format or "").strip() == FREE_SLOTS_FORMAT
+            or getattr(draft, "post_format", "post")
+            in {STORY_FORMAT_STORY, STORY_FORMAT_BOTH}
+        )
+        if needs_story_format and "Сторис-серия" not in formats:
             formats.append("Сторис-серия")
         if self._media_resolver_factory is not None:
             try:
@@ -2585,6 +2634,20 @@ class TelegramBot:
             session.pending_post = updated
         session.visual_generated = True
         self._remember_draft_visual_state(chat_id, updated, session)
+        if (
+            not approved
+            and normalize_post_format(session.post_format)
+            in {STORY_FORMAT_STORY, STORY_FORMAT_BOTH}
+            and self._story_background(updated) is not None
+        ):
+            story_messages = self._story_messages(chat_id, session)
+            if session.pending_visual_approve:
+                session.pending_visual_approve = False
+                return [
+                    *story_messages,
+                    *self._approve_pending_post(chat_id, session),
+                ]
+            return story_messages
         reply = OutgoingMessage(
             chat_id,
             VISUAL_GENERATED_TEXT.format(
@@ -2719,6 +2782,9 @@ class TelegramBot:
         session.pending_post = draft
         session.pending_post_plan = plan_row
         session.pending_post_report = report
+        session.pending_report_path = report_path
+        session.pending_story = None
+        session.pending_story_id = ""
         session.pending_post_path = (
             POST_DRAFTS_DIR / f"{draft.publication_id}.json"
         )
@@ -3032,6 +3098,19 @@ class TelegramBot:
             )
             if idea_source:
                 draft = replace(draft, source_mode=POST_SOURCE_MODE_IDEA)
+            draft = replace(
+                draft,
+                post_format=normalize_post_format(session.post_format),
+            )
+            draft, place_fixes = canonicalize_draft_places(draft)
+            if place_fixes:
+                extra_notes = "\n".join(
+                    f"! {fix}" for fix in place_fixes
+                )
+                notes = "\n".join(
+                    part for part in (draft.notes, extra_notes) if part
+                )
+                draft = replace(draft, notes=notes)
             report = validate_post_draft(
                 draft,
                 plan_row=plan_row,
@@ -3069,6 +3148,9 @@ class TelegramBot:
             ]
         session.pending_post_plan = plan_row
         session.pending_post_report = report
+        session.pending_report_path = report_path
+        session.pending_story = None
+        session.pending_story_id = ""
         session.pending_post_path = (
             POST_DRAFTS_DIR / f"{draft.publication_id}.json"
         )
@@ -3091,13 +3173,22 @@ class TelegramBot:
                 chat_id,
                 self._format_post_preview(draft, report, report_path),
                 keyboards.post_actions(
-                    allow_approve=getattr(report, "decision", "") == "approve"
+                    allow_approve=getattr(report, "decision", "") == "approve",
+                    post_format=session.post_format,
                 ),
                 photo_paths=outcome.photo_paths,
             )
         ]
         for text, markup in outcome.extra_messages:
             replies.append(OutgoingMessage(chat_id, text, markup))
+        if session.post_format == STORY_FORMAT_STORY:
+            # Для «Сторис» пост не отправляется — только сторис.
+            return self._story_messages(chat_id, session, outcome=outcome)
+        if session.post_format == STORY_FORMAT_BOTH:
+            story_replies = self._story_messages(
+                chat_id, session, outcome=outcome
+            )
+            return [*replies, *story_replies]
         return replies
 
     def _format_post_preview(self, draft, report, report_path):
@@ -3114,6 +3205,11 @@ class TelegramBot:
             "Черновик поста",
             f"Дата: {draft.date}",
             f"Заголовок: {draft.title}",
+            "Формат: "
+            + POST_FORMAT_TITLES.get(
+                normalize_post_format(getattr(draft, "post_format", "post")),
+                POST_FORMAT_TITLES[STORY_FORMAT_POST],
+            ),
             "",
             draft.text,
             "",
@@ -3153,6 +3249,289 @@ class TelegramBot:
             )
         lines.append(f"Отчёт: {report_path}")
         return "\n".join(lines)
+
+    # --- формат сторис (пункт 6) ------------------------------------------
+
+    def _story_background(self, draft) -> Path | None:
+        for item in getattr(draft, "visual_paths", ()) or ():
+            path = Path(str(item))
+            if path.is_file():
+                return path
+        return None
+
+    def _ensure_story(self, session, draft):
+        draft_id = str(getattr(draft, "publication_id", "") or "")
+        cached = getattr(session, "pending_story", None)
+        if (
+            cached is not None
+            and getattr(session, "pending_story_id", "") == draft_id
+        ):
+            return cached
+        story = self._story_text_factory(draft)
+        session.pending_story = story
+        session.pending_story_id = draft_id
+        return story
+
+    def _render_story(self, background, story, draft):
+        if self._story_renderer is not None:
+            return self._story_renderer(background, story)
+        return render_story_image(
+            background,
+            story,
+            output_dir=self._story_images_dir,
+            publication_id=str(getattr(draft, "publication_id", "") or ""),
+        )
+
+    def _story_fields_text(
+        self,
+        story,
+        report,
+        *,
+        include_caption: bool = False,
+        note: str = "",
+    ) -> str:
+        status = (
+            STATUS_READY
+            if getattr(report, "decision", "") == "approve"
+            else STATUS_FIX
+        )
+        lines: list[str] = []
+        if note:
+            lines.extend([note, ""])
+        lines.extend(
+            [
+                STORY_FIELDS_HEADER,
+                f"Формат: {POST_FORMAT_TITLES[STORY_FORMAT_STORY]}",
+                f"Заголовок: {story.title}",
+                f"Оффер: {story.offer or '—'}",
+                f"Призыв: {story.cta or '—'}",
+            ]
+        )
+        if include_caption:
+            lines.append(f"Подпись: {story.caption}")
+        lines.extend(
+            [
+                "",
+                STORY_RU_LOAD_NOTE,
+                f"Статус: {status}",
+                f"CQG: {getattr(report, 'decision', '')} · "
+                f"score {float(getattr(report, 'score', 0.0)):.1f}",
+            ]
+        )
+        return "\n".join(lines)
+
+    def _story_messages(
+        self, chat_id: int, session, *, outcome=None, report=None
+    ) -> list[OutgoingMessage]:
+        """Отдаёт сторис: картинку с подписью и поля title/offer/cta."""
+        draft = session.pending_post
+        if draft is None:
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_NO_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        report = report or session.pending_post_report
+        try:
+            story = self._ensure_story(session, draft)
+        except Exception as exc:  # noqa: BLE001
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    STORY_PREPARE_ERROR_TEXT.format(error=exc),
+                    keyboards.post_actions(
+                        allow_approve=False,
+                        post_format=session.post_format,
+                    ),
+                )
+            ]
+        background = self._story_background(draft)
+        if background is None:
+            needs_question = (not session.visual_mode) or (
+                session.visual_mode in {"own", "brief"}
+            )
+            if needs_question:
+                # Визуал не выбран — тот же вопрос о макетах, затем наложим текст.
+                return self._ask_visual_question(
+                    chat_id,
+                    session,
+                    action="story",
+                    location_id=str(
+                        getattr(draft, "location_id", "")
+                        or session.location_id
+                        or ""
+                    ),
+                    text=str(
+                        session.pending_visual_request
+                        or getattr(draft, "topic", "")
+                        or ""
+                    ),
+                )
+            extras = (
+                list(getattr(outcome, "extra_messages", ()) or ())
+                if outcome is not None
+                else []
+            )
+            if extras:
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        text,
+                        markup,
+                        photo_paths=outcome.photo_paths if index == 0 else (),
+                    )
+                    for index, (text, markup) in enumerate(extras)
+                ]
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_TEMPLATE_NONE_TEXT,
+                    keyboards.visual_actions(
+                        has_image=session.visual_generated
+                    ),
+                )
+            ]
+        markup = keyboards.post_actions(
+            allow_approve=getattr(report, "decision", "") == "approve",
+            post_format=session.post_format,
+        )
+        try:
+            image = self._render_story(background, story, draft)
+        except StoryFontMissingError:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    self._story_fields_text(
+                        story,
+                        report,
+                        include_caption=True,
+                        note=FONT_MISSING_TEXT,
+                    ),
+                    markup,
+                )
+            ]
+        except Exception as exc:  # noqa: BLE001
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    STORY_PREPARE_ERROR_TEXT.format(error=exc),
+                    keyboards.post_actions(
+                        allow_approve=False,
+                        post_format=session.post_format,
+                    ),
+                )
+            ]
+        image_message = OutgoingMessage(
+            chat_id,
+            story.caption,
+            None,
+            photo_paths=(str(image.path),),
+            photo_caption=True,
+        )
+        fields_message = OutgoingMessage(
+            chat_id,
+            self._story_fields_text(story, report),
+            markup,
+        )
+        return [image_message, fields_message]
+
+    def _handle_post_format_callback(
+        self, chat_id: int, session, data: str
+    ) -> list[OutgoingMessage]:
+        """Кнопки fmt:… меняют формат черновика без перегенерации поста."""
+        post_format = visual_actions_registry.post_format_action(data)
+        draft = session.pending_post
+        if (
+            post_format is None
+            or draft is None
+            or session.pending_post_report is None
+        ):
+            return [
+                OutgoingMessage(
+                    chat_id, STORY_NO_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        session.post_format = post_format
+        updated = replace(draft, post_format=post_format)
+        session.pending_post = updated
+        try:
+            save_post_draft(updated)
+        except Exception:
+            pass
+        report = session.pending_post_report
+        report_path = session.pending_report_path or session.pending_post_path or ""
+        if post_format == STORY_FORMAT_POST:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    self._format_post_preview(updated, report, report_path),
+                    keyboards.post_actions(
+                        allow_approve=getattr(report, "decision", "")
+                        == "approve",
+                        post_format=post_format,
+                    ),
+                )
+            ]
+        story_messages = self._story_messages(
+            chat_id, session, report=report
+        )
+        if post_format == STORY_FORMAT_BOTH:
+            post_card = OutgoingMessage(
+                chat_id,
+                self._format_post_preview(updated, report, report_path),
+                keyboards.post_actions(
+                    allow_approve=getattr(report, "decision", "") == "approve",
+                    post_format=post_format,
+                ),
+            )
+            return [post_card, *story_messages]
+        return story_messages
+
+    def _apply_story_visual(
+        self, chat_id: int, session, choice: str
+    ) -> list[OutgoingMessage]:
+        """Визуал для сторис выбран — применяем и накладываем текст."""
+        draft = session.pending_post
+        if draft is None:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_NEEDS_DRAFT_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        outcome = self._apply_visual(chat_id, draft, session)
+        updated = outcome.draft
+        try:
+            save_post_draft(updated)
+        except Exception:
+            pass
+        session.pending_post = updated
+        self._remember_draft_visual_state(chat_id, updated, session)
+        if self._story_background(updated) is None:
+            extras = list(getattr(outcome, "extra_messages", ()) or ())
+            if extras:
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        text,
+                        markup,
+                        photo_paths=outcome.photo_paths if index == 0 else (),
+                    )
+                    for index, (text, markup) in enumerate(extras)
+                ]
+            return self._ask_visual_question(
+                chat_id,
+                session,
+                action="story",
+                location_id=str(
+                    getattr(updated, "location_id", "")
+                    or session.location_id
+                    or ""
+                ),
+                text=str(session.pending_visual_request or ""),
+            )
+        return self._story_messages(chat_id, session, outcome=outcome)
 
     def _approve_pending_post(
         self, chat_id: int, session
