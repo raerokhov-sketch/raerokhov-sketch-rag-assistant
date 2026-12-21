@@ -23,6 +23,7 @@ from pathlib import Path
 import requests
 
 from ..config import IMAGE_MODEL, PROJECT_ROOT
+from . import alcohol
 from .drafts import PostDraft
 from .media_bank import (
     DEFAULT_LIMIT,
@@ -60,6 +61,11 @@ COMMON_CONSTRAINTS = (
 )
 DRINKS_CONSTRAINTS = (
     "без людей и без сцен распития алкоголя",
+)
+ALCOHOL_VISUAL_CONSTRAINTS = (
+    "без алкоголя",
+    "без пивных кранов",
+    "без бутылок и кружек с алкоголем",
 )
 MAX_ESSENCE_CHARS = 500
 SOURCE_DRIVE = "drive"
@@ -112,21 +118,30 @@ def niche_for_draft(draft: PostDraft) -> str:
 def build_image_prompt(draft: PostDraft, *, niche: str = "") -> str:
     """Промпт из заголовка, visual_description, сути текста и формата."""
     resolved_niche = niche or niche_for_draft(draft)
+    mode = alcohol.policy_mode()
     title = " ".join(str(draft.title or draft.topic or "").split())
+    topic = " ".join(str(draft.topic or "").split())
+    visual = " ".join(str(draft.visual_description or "").split())
+    essence = " ".join(str(draft.text or "").split())
+    if mode:
+        title = alcohol.clean_text(title, mode)[0] or "магазин напитков и закусок"
+        topic = alcohol.clean_text(topic, mode)[0]
+        visual = alcohol.clean_text(visual, mode)[0]
+        essence = alcohol.clean_text(essence, mode)[0]
     format_name = " ".join(str(draft.format or "Пост").split())
     size = size_for_format(format_name)
     constraints = list(COMMON_CONSTRAINTS)
     if resolved_niche == "drinks":
         constraints.extend(DRINKS_CONSTRAINTS)
+    if mode:
+        constraints.extend(ALCOHOL_VISUAL_CONSTRAINTS)
     lines = [
         f"Иллюстрация для публикации: {title}.",
-        f"Тема: {' '.join(str(draft.topic or '').split())}.",
+        f"Тема: {topic}." if topic else "Тема: магазин и товары.",
         f"Формат: {format_name} ({format_hint(format_name)}), размер {size}.",
     ]
-    visual = " ".join(str(draft.visual_description or "").split())
     if visual:
         lines.append(f"Кадр: {visual}")
-    essence = " ".join(str(draft.text or "").split())
     if essence:
         if len(essence) > MAX_ESSENCE_CHARS:
             essence = essence[:MAX_ESSENCE_CHARS].rsplit(" ", 1)[0] + "…"

@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from ..knowledge.locations import parse_locations
+from . import alcohol
 from .claims import collect_fact_references, extract_claims
 from .dates import project_today
 from .drafts import PostDraft
@@ -726,6 +727,97 @@ def check_policy_text(
     return issues
 
 
+def check_alcohol(
+    draft: PostDraft,
+    plan_row: dict[str, str] | None,
+    facts: Facts | None,
+    policy: ContentPolicy,
+) -> list[ValidationIssue]:
+    """Политика «реклама алкоголя»: тема, текст, CTA и хештеги.
+
+    Без ``ALCOHOL_POLICY`` проверка отключена (прежнее поведение).
+    """
+    mode = alcohol.policy_mode()
+    if not mode:
+        return []
+    severities = policy.fact_severities
+    known_names = (
+        alcohol.known_alcohol_names(facts.products) if facts is not None else ()
+    )
+    theme_text = " ".join(
+        str((plan_row or {}).get(key, "")) for key in ("topic", "idea")
+    ).strip()
+    theme_state = alcohol.classify(theme_text, known_names)
+
+    text = "\n".join([draft.title or "", draft.text or "", draft.cta or ""])
+    sentences = alcohol.alcohol_sentences(text, known_names)
+    non_alcohol = [
+        sentence for sentence, state in sentences if state == "non_alcoholic"
+    ]
+    alcohol_hits = [
+        sentence for sentence, state in sentences if state == "alcohol"
+    ]
+    combined = f"{text}\n{draft.hashtags or ''}"
+    hashtags = list(
+        dict.fromkeys(_HASHTAG.findall(f"{draft.hashtags or ''}\n{draft.text or ''}"))
+    )
+    alcohol_tags = [
+        tag for tag in hashtags if alcohol.is_alcohol_hashtag(tag)
+    ]
+    if alcohol_tags and not alcohol.non_alcoholic_strong(combined):
+        alcohol_hits.extend(alcohol_tags)
+
+    error_severity = (
+        "warning"
+        if mode == alcohol.MODE_WARN
+        else _severity(severities, "alcohol_advertising", "error")
+    )
+    issues: list[ValidationIssue] = []
+
+    def add(code: str, message: str, evidence: str, severity: str) -> None:
+        if any(
+            issue.code == code and issue.message == message for issue in issues
+        ):
+            return
+        issues.append(
+            ValidationIssue(
+                layer="policy",
+                severity=severity,
+                code=code,
+                message=message,
+                evidence=evidence or None,
+            )
+        )
+
+    if theme_state == "alcohol" or alcohol_hits:
+        evidence = theme_text if theme_state == "alcohol" else alcohol_hits[0]
+        add(
+            "alcohol_advertising",
+            alcohol.ALCOHOL_TOPIC_MESSAGE,
+            evidence,
+            error_severity,
+        )
+    if theme_state == "non_alcoholic" or non_alcohol:
+        evidence = (
+            theme_text if theme_state == "non_alcoholic" else non_alcohol[0]
+        )
+        if mode == alcohol.MODE_BLOCK:
+            add(
+                "alcohol_advertising",
+                alcohol.ALCOHOL_TOPIC_MESSAGE,
+                evidence,
+                error_severity,
+            )
+        else:
+            add(
+                "non_alcoholic_beer",
+                alcohol.NON_ALCOHOLIC_BEER_MESSAGE,
+                evidence,
+                "warning",
+            )
+    return issues
+
+
 # Медицинские обещания: отдельный класс утверждений. Допустимы только при
 # прямом наличии формулировки в подтверждённых фактах локации.
 MEDICAL_CLAIM_MARKERS: tuple[str, ...] = (
@@ -1283,6 +1375,7 @@ def validate_post_draft(
     issues.extend(check_entity_names(draft, facts, policy))
     issues.extend(check_location(draft, plan_row, facts, policy))
     issues.extend(check_policy_text(draft, policy))
+    issues.extend(check_alcohol(draft, plan_row, facts, policy))
     issues.extend(check_medical_claims(draft, facts, policy))
     issues.extend(check_supply_claims(draft, facts, policy))
     issues.extend(check_supply(draft, policy, require_supply_note))

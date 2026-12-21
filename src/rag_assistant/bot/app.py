@@ -12,6 +12,7 @@ from ..config import (
     TELEGRAM_POLL_TIMEOUT,
     VISUAL_GATE,
 )
+from ..content import alcohol
 from .client import TelegramClient, TelegramError
 from .handlers import (
     TelegramBot,
@@ -46,6 +47,9 @@ def run_bot(
     poll_timeout: int | None = None,
 ) -> None:
     """Запускает цикл получения обновлений и отправки ответов."""
+    warning = alcohol.startup_warning()
+    if warning:
+        print(warning)
     if client is None:
         if not TELEGRAM_BOT_TOKEN:
             raise SystemExit(

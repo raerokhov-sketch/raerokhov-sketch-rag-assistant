@@ -45,6 +45,10 @@ TRANSCRIBE_PROMPT = (
 )
 # Обязательный вопрос о визуале перед подготовкой поста/черновиков в боте.
 VISUAL_GATE = os.getenv("VISUAL_GATE", "true").strip().lower() in {"1", "true", "yes"}
+# Политика «реклама алкоголя в публичных текстах»: soft / block / warn.
+# Пусто — фильтрация отключена (прежнее поведение). Источник истины для
+# рантайма — content.alcohol.policy_mode(); константа нужна для наглядности.
+ALCOHOL_POLICY = os.getenv("ALCOHOL_POLICY", "").strip().lower()
 PROJECT_TIMEZONE = os.getenv("PROJECT_TIMEZONE", "Europe/Moscow").strip() or "Europe/Moscow"
 
 DRIVE_PROVIDER = os.getenv("DRIVE_PROVIDER", "public").strip() or "public"

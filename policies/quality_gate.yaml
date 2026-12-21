@@ -59,6 +59,8 @@ fact_severities:
   location_name_missing: error
   missing_disclaimer: error
   missing_age_marker: error
+  alcohol_advertising: error
+  non_alcoholic_beer: warning
   forbidden_claim: error
   forbidden_phrase: error
   forbidden_pattern: error

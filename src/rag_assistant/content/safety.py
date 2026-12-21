@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 
 from ..knowledge.locations import LOCATION_TK, ZH_LOCATIONS
+from . import alcohol
 
 DISCLAIMER = (
     "Предварительная консультация обязательна. Есть противопоказания; "
@@ -341,6 +342,8 @@ class SanitizeResult:
 def _remove_forbidden_sentences(
     text: str,
     location_id: str,
+    *,
+    alcohol_names=(),
 ) -> tuple[str, list[str]]:
     removed: list[str] = []
     markers = (
@@ -349,6 +352,8 @@ def _remove_forbidden_sentences(
         *PRESSURE_MARKERS,
         *VISUAL_FORBIDDEN_MARKERS,
     )
+    mode = alcohol.policy_mode()
+    alcohol_removed = False
     kept_lines: list[str] = []
     for line in str(text).strip().split("\n"):
         kept: list[str] = []
@@ -370,12 +375,28 @@ def _remove_forbidden_sentences(
                 (marker for marker in markers if marker in candidate.lower()),
                 "",
             )
+            alcohol_hit = False
+            if mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):
+                state = alcohol.classify(candidate, alcohol_names)
+                alcohol_hit = state == "alcohol" or (
+                    state == "non_alcoholic" and mode == alcohol.MODE_BLOCK
+                )
+            if alcohol_hit and not matched:
+                removed.append(
+                    f"удалено предложение «{candidate}» (алкоголь)"
+                )
+                alcohol_removed = True
+                continue
             if matched:
+                if alcohol_hit:
+                    alcohol_removed = True
                 removed.append(f"удалено предложение «{candidate}» ({matched})")
                 continue
             kept.append(candidate)
         if kept:
             kept_lines.append(" ".join(kept))
+    if alcohol_removed:
+        removed.append(alcohol.ALCOHOL_REMOVED_NOTE)
     return "\n".join(kept_lines).strip(), removed
 
 
@@ -383,9 +404,12 @@ def remove_forbidden_sentences(
     text: str,
     *,
     location_id: str,
+    alcohol_names=(),
 ) -> tuple[str, tuple[str, ...]]:
     """Удаляет предложения с запрещёнными формулировками (тот же фильтр)."""
-    cleaned, fixes = _remove_forbidden_sentences(text, location_id)
+    cleaned, fixes = _remove_forbidden_sentences(
+        text, location_id, alcohol_names=alcohol_names
+    )
     return cleaned, tuple(fixes)
 
 
@@ -462,7 +486,13 @@ def _neutralize_availability(text, markers):
     return "\n".join(result_lines).strip(), changed
 
 
-def sanitize_text(text: str, *, location_id: str, policy_dir=None) -> SanitizeResult:
+def sanitize_text(
+    text: str,
+    *,
+    location_id: str,
+    policy_dir=None,
+    alcohol_names=(),
+) -> SanitizeResult:
     """Автоматически исправляет текст и объясняет каждую правку.
 
     Удаляются предложения с запрещёнными формулировками, при необходимости
@@ -470,7 +500,9 @@ def sanitize_text(text: str, *, location_id: str, policy_dir=None) -> SanitizeRe
     Неустранимые нарушения возвращаются как критические проблемы.
     """
     disclaimer_needed = requires_disclaimer(text)
-    cleaned, fixes = _remove_forbidden_sentences(text, location_id)
+    cleaned, fixes = _remove_forbidden_sentences(
+        text, location_id, alcohol_names=alcohol_names
+    )
     issues: list[Issue] = []
     had_visual_risk = any(
         marker in text.lower() for marker in VISUAL_FORBIDDEN_MARKERS

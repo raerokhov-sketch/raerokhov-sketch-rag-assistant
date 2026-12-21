@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from ..knowledge.locations import LOCATION_TK, ZH_LOCATIONS, hashtag_allowed_for
+from . import alcohol
 from .entities import contains_name, normalize_name, words_match
 from .facts import Facts, has_promotion_intent, is_promotional_hashtag
 from .policies import DEFAULT_POLICY_DIR, content_generic_words_for_location
@@ -53,6 +54,10 @@ PROMO_NO_PRODUCTS_RULE = (
 DISCLAIMER_LAYOUT_RULE = (
     "Пометку «18+» и обязательный дисклеймер выводи отдельной строкой в конце "
     "текста, один раз. CTA — один раз, отдельной строкой, не дублируй его в тексте."
+)
+ALCOHOL_RULE = (
+    "Не упоминай алкоголь, марки алкогольных напитков, цены и скидки на них; "
+    "пиши о безалкогольных товарах и магазине в целом."
 )
 TOPICS_LIMIT = 10
 PRODUCTS_LIMIT = 12
@@ -379,14 +384,36 @@ def collect_prompt_facts(
         " ".join(str(plan_row.get(key, "")) for key in ("topic", "idea", "notes"))
     )
     services = _active_services(facts) if location_id == LOCATION_TK else ()
+    alcohol_mode = alcohol.policy_mode()
+    source_products = tuple(facts.products)
+    if alcohol_mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):
+        kept_source = tuple(
+            row for row in source_products if not alcohol.product_is_alcohol(row)
+        )
+        if len(kept_source) < len(source_products):
+            warnings.append(
+                "Исключены алкогольные товары: "
+                f"{len(source_products) - len(kept_source)}."
+            )
+        source_products = kept_source
     products = (
         select_products(
-            plan_row, tuple(facts.products), only_matches=promo_intent
+            plan_row, source_products, only_matches=promo_intent
         )
         if location_id in ZH_LOCATIONS
         else ()
     )
     promotions = _actual_promotions(facts, post_date, warnings)
+    if alcohol_mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):
+        kept_promotions = tuple(
+            row for row in promotions if not alcohol.promotion_is_alcohol(row)
+        )
+        if len(kept_promotions) < len(promotions):
+            warnings.append(
+                "Исключены акции про алкоголь: "
+                f"{len(promotions) - len(kept_promotions)}."
+            )
+        promotions = kept_promotions
     promo_post = promo_intent and bool(promotions)
     if not services and not products and not promo_post:
         warnings.append(
@@ -432,6 +459,16 @@ def collect_prompt_facts(
         for key in ("address", "hours", "phone", "telegram", "booking_url")
         if str(facts.profile.get(key, "")).strip()
     }
+    topics = tuple(facts.topics[:TOPICS_LIMIT])
+    if alcohol_mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):
+        kept_topics = tuple(
+            row for row in topics if not alcohol.topic_is_alcohol(row)
+        )
+        if len(kept_topics) < len(topics):
+            warnings.append(
+                f"Исключены темы про алкоголь: {len(topics) - len(kept_topics)}."
+            )
+        topics = kept_topics
     return PromptFacts(
         profile=profile,
         services=services,
@@ -441,7 +478,7 @@ def collect_prompt_facts(
         cta=tuple(facts.all_cta()),
         hashtags=hashtags,
         season_note=facts.season_note,
-        topics=tuple(facts.topics[:TOPICS_LIMIT]),
+        topics=topics,
         templates=templates,
         warnings=tuple(dict.fromkeys(warnings)),
     )
@@ -552,6 +589,7 @@ def build_post_prompt(
         catalog_miss=catalog_miss,
         require_supply_note=require_supply_note,
     )
+    alcohol_mode = alcohol.policy_mode()
     supply_rule_text = SUPPLY_CONFIRMATION_RULE
     if supply_markers:
         supply_rule_text += " Маркеры наличия: " + ", ".join(
@@ -578,6 +616,7 @@ def build_post_prompt(
         "Все цены указаны в рублях. Пиши цену в формате '700 ₽'. "
         "Не переводи и не пересчитывай, не округляй, не придумывай "
         "цены, скидки и комплекты.\n"
+        + (ALCOHOL_RULE + "\n" if alcohol_mode else "")
         + (
             PROMO_VERBATIM_RULE + "\n" + PROMO_NO_PRODUCTS_RULE + "\n"
             if promo_post
@@ -693,6 +732,7 @@ def build_post_prompt(
             PUBLICATION_TIME_RULE,
             *([CATALOG_MISS_RULE] if catalog_rule_active else []),
             *([supply_rule_text] if require_supply_note else []),
+            *([ALCOHOL_RULE] if alcohol_mode else []),
             VISUAL_RULE,
         ]
     )

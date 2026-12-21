@@ -26,6 +26,7 @@ from .post_prompt import (
     collect_prompt_facts,
     supply_note_required,
 )
+from . import alcohol
 from .safety import remove_forbidden_sentences
 
 LLMCallable = Callable[[str, str, float], str]
@@ -47,6 +48,7 @@ _ADDRESS_TAG = re.compile(
 )
 MAX_HASHTAGS = 4
 MIN_HASHTAGS = 3
+NEUTRAL_ALCOHOL_TITLE = "Магазин напитков и закусок"
 
 
 class PostGenerationError(RuntimeError):
@@ -174,10 +176,17 @@ def _normalize_tag(value: str) -> str:
     return value.strip().lower().replace("ё", "е")
 
 
+def _append_alcohol_note(warnings: list[str]) -> None:
+    if alcohol.ALCOHOL_REMOVED_NOTE not in warnings:
+        warnings.append(alcohol.ALCOHOL_REMOVED_NOTE)
+
+
 def _normalize_hashtags(
     raw: str,
     allowed: tuple[str, ...],
     warnings: list[str],
+    *,
+    text: str = "",
 ) -> str:
     allowed_map = {
         _normalize_tag(tag): tag.strip()
@@ -187,6 +196,8 @@ def _normalize_hashtags(
     result: list[str] = []
     dropped: list[str] = []
     address_dropped: list[str] = []
+    alcohol_dropped: list[str] = []
+    mode = alcohol.policy_mode()
     for tag in _HASHTAG.findall(raw or ""):
         key = _normalize_tag(tag)
         if _ADDRESS_TAG.search(key):
@@ -196,12 +207,20 @@ def _normalize_hashtags(
         if canonical is None:
             dropped.append(tag)
             continue
+        if not alcohol.hashtag_allowed(canonical, text, mode):
+            alcohol_dropped.append(tag)
+            continue
         if canonical not in result:
             result.append(canonical)
     if address_dropped:
         warnings.append(
             "Удалены адресные хештеги: " + ", ".join(address_dropped)
         )
+    if alcohol_dropped:
+        warnings.append(
+            "Удалены алкогольные хештеги: " + ", ".join(alcohol_dropped)
+        )
+        _append_alcohol_note(warnings)
     if dropped:
         warnings.append(
             "Удалены хештеги вне разрешённого списка: " + ", ".join(dropped)
@@ -250,6 +269,19 @@ def _process_fields(
     text = str(data.get("text", "")).strip()
     if not title or not text:
         raise PostGenerationError("LLM не вернула title или text.")
+    mode = alcohol.policy_mode()
+    known_names = (
+        alcohol.known_alcohol_names(facts.products)
+        if mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK)
+        else ()
+    )
+    if mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):
+        cleaned_title, title_alcohol_removed = alcohol.clean_text(
+            title, mode, known_names
+        )
+        if title_alcohol_removed:
+            _append_alcohol_note(warnings)
+        title = cleaned_title or NEUTRAL_ALCOHOL_TITLE
     title, title_place_fixes = canonicalize_place_names(title, location_id)
     warnings.extend(title_place_fixes)
     text = _normalize_prices(text, warnings)
@@ -257,13 +289,13 @@ def _process_fields(
     text = _sanitize_phone(text, profile_phone, warnings)
     text = _sanitize_site(text, warnings)
     cleaned_text, forbidden_fixes = remove_forbidden_sentences(
-        text, location_id=location_id
+        text, location_id=location_id, alcohol_names=known_names
     )
     if forbidden_fixes:
         text = cleaned_text
         warnings.extend(forbidden_fixes)
         recheck_text, recheck_fixes = remove_forbidden_sentences(
-            text, location_id=location_id
+            text, location_id=location_id, alcohol_names=known_names
         )
         if recheck_fixes:
             raise PostGenerationError(
@@ -282,6 +314,13 @@ def _process_fields(
         str(facts.profile.get("booking_url", "")).strip(),
         warnings,
     )
+    if mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):
+        cleaned_cta, cta_alcohol_removed = alcohol.clean_text(
+            cta, mode, known_names
+        )
+        if cta_alcohol_removed:
+            _append_alcohol_note(warnings)
+        cta = cleaned_cta or facts.neutral_cta
     disclaimers = list(required_disclaimers)
     if location_id in ZH_LOCATIONS and "18+" not in disclaimers:
         disclaimers.append("18+")
@@ -291,9 +330,19 @@ def _process_fields(
     cta, cta_place_fixes = canonicalize_place_names(cta, location_id)
     warnings.extend(cta_place_fixes)
     hashtags = _normalize_hashtags(
-        str(data.get("hashtags", "")), prompt_facts.hashtags, warnings
+        str(data.get("hashtags", "")),
+        prompt_facts.hashtags,
+        warnings,
+        text=text,
     )
     visual = str(data.get("visual_description", "")).strip()
+    if mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):
+        cleaned_visual, visual_alcohol_removed = alcohol.clean_text(
+            visual, mode, known_names
+        )
+        if visual_alcohol_removed:
+            _append_alcohol_note(warnings)
+        visual = cleaned_visual
     notes = _notes(data.get("notes", ""), prompt_facts, warnings)
     return title, text, hashtags, cta, visual, notes
 
