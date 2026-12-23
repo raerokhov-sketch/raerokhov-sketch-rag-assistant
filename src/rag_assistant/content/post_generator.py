@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 
 from ..knowledge.locations import (
     ZH_LOCATIONS,
+    same_location,
 )
 from .dates import project_today
 from .drafts import POST_SOURCE_MODE_PLAN, PostDraft, save_post_draft
@@ -391,7 +392,7 @@ def load_recent_publications(
     cutoff = (today or project_today()) - timedelta(days=max(0, days))
     recent: list[dict[str, str]] = []
     for row in writer.read_publications():
-        if str(row.get("location_id", "")).strip() != str(location_id).strip():
+        if not same_location(row.get("location_id"), location_id):
             continue
         publication_date = _parse_publication_date(
             row.get("published_at") or row.get("date")

@@ -6,11 +6,13 @@ from datetime import date
 from pathlib import Path
 
 from ..knowledge.locations import (
-    LOCATION_TK,
+    LOCATION_TK_SHARED,
     ZH_LOCATIONS,
-    expand_location_filter,
     hashtag_allowed_for,
+    is_salon_location,
     location_label,
+    profile_locations,
+    salon_branch,
 )
 from ..knowledge.normalize import format_display_date, parse_valid_until
 from ..knowledge.search import KnowledgeHit, find_by_metadata, search_knowledge
@@ -201,7 +203,7 @@ class Facts:
     @property
     def neutral_cta(self) -> str:
         """Безопасный CTA, если в листе 05 нет подходящего."""
-        if self.location_id == LOCATION_TK:
+        if is_salon_location(self.location_id):
             return "Свободные окна уточняйте у администратора."
         return "Наличие уточняйте перед поездкой."
 
@@ -433,7 +435,8 @@ def assess_request_coverage(
     """
     if has_promotion_intent(request):
         return _promotion_coverage(location_id, collection)
-    sheet_key = "price" if location_id == LOCATION_TK else "products"
+    salon = is_salon_location(location_id) or location_id == LOCATION_TK_SHARED
+    sheet_key = "price" if salon else "products"
     hits = search_knowledge(
         request,
         top_k=1,
@@ -478,6 +481,27 @@ def _promotion_coverage(location_id: str, collection) -> Coverage:
 
 
 
+def _select_profile(hits: list[KnowledgeHit], location_id: str) -> dict:
+    """Выбирает профиль нужной точки из выдачи по набору кодов.
+
+    У салона два кода на один филиал (``TK`` и ``TK_BB``), поэтому профиль
+    ищется по обоим; при равенстве кодов приоритет у точного совпадения.
+    """
+    if not hits:
+        return {}
+    target = str(location_id or "").strip()
+    for hit in hits:
+        if str(hit.metadata.get("location_id", "")).strip() == target:
+            return dict(hit.metadata)
+    branch = salon_branch(target)
+    if branch:
+        for hit in hits:
+            code = str(hit.metadata.get("location_id", "")).strip()
+            if salon_branch(code) == branch:
+                return dict(hit.metadata)
+    return dict(hits[0].metadata)
+
+
 def collect_facts(
     location_id: str,
     *,
@@ -489,23 +513,28 @@ def collect_facts(
 ) -> Facts:
     """Собирает факты локации из коллекции ``knowledge`` без выдумывания."""
     warnings: list[str] = []
-    expand_location_filter(location_id)
     resolved_policy_dir = policy_dir or DEFAULT_POLICY_DIR
     hashtag_niche = hashtag_niche_for_location(
         location_id, policy_dir=resolved_policy_dir
     )
 
-    profile_hits = find_by_metadata(
-        sheet_key="profile",
-        location_id=location_id,
-        chunk_kind="row",
-        collection=collection,
-        top_k=limit,
-    )
-    profile = profile_hits[0].metadata if profile_hits else {}
+    profile_codes = profile_locations(location_id) or [location_id]
+    profile_hits: list[KnowledgeHit] = []
+    for code in profile_codes:
+        for hit in find_by_metadata(
+            sheet_key="profile",
+            location_id=code,
+            chunk_kind="row",
+            collection=collection,
+            top_k=limit,
+        ):
+            if hit not in profile_hits:
+                profile_hits.append(hit)
+    profile = _select_profile(profile_hits, location_id)
     if not profile:
         warnings.append("Профиль локации не найден в базе знаний")
 
+    salon = is_salon_location(location_id) or location_id == LOCATION_TK_SHARED
     service_hits = (
         find_by_metadata(
             sheet_key="price",
@@ -514,7 +543,7 @@ def collect_facts(
             collection=collection,
             top_k=limit,
         )
-        if location_id == LOCATION_TK
+        if salon
         else []
     )
     product_hits = (

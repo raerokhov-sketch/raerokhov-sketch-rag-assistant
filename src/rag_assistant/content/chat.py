@@ -2,17 +2,12 @@
 
 from datetime import date
 
-from ..knowledge.locations import (
-    LOCATION_TK,
-    LOCATION_ZH_L,
-    LOCATION_ZH_S,
-)
+from ..knowledge.locations import location_label, selectable_locations
 from .assistant import ContentAssistant, Reply
 
 LOCATION_CHOICES = {
-    "1": LOCATION_TK,
-    "2": LOCATION_ZH_L,
-    "3": LOCATION_ZH_S,
+    str(index): location_id
+    for index, location_id in enumerate(selectable_locations(), start=1)
 }
 PERIOD_CHOICES = {
     "1": 7,
@@ -28,7 +23,11 @@ HELP = (
 
 
 def ask_location(input_fn=input, output=print) -> str | None:
-    output("Локация: 1. Точка Красоты  2. Жидкий хлеб — Лукьяново  3. Жидкий хлеб — Скрипово")
+    options = "  ".join(
+        f"{index}. {location_label(location_id)}"
+        for index, location_id in LOCATION_CHOICES.items()
+    )
+    output(f"Локация: {options}")
     choice = input_fn("Выберите локацию: ").strip()
     return LOCATION_CHOICES.get(choice)
 

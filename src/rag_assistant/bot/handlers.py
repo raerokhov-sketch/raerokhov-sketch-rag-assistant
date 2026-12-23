@@ -10,7 +10,12 @@ import json
 import re
 import time
 
-from ..knowledge.locations import LOCATION_NAMES, LOCATION_TK
+from ..knowledge.locations import (
+    FREE_SLOTS_LOCATIONS,
+    LOCATION_NAMES,
+    LOCATION_TK,
+    same_location,
+)
 from .. import schedule as schedule_data
 from ..content.assistant import GENERIC_CONTENT_WORDS
 from ..content.facts import assess_request_coverage, collect_facts
@@ -194,7 +199,8 @@ FREE_SLOTS_SERVICE_WORDS = frozenset(
     }
 )
 FREE_SLOTS_TK_ONLY_TEXT = (
-    "Формат «Свободные окошки» доступен только для локации «Точка Красоты»."
+    "Формат «Свободные окошки» доступен только для локации "
+    "«Точка Красоты Бабушкинская»: расписание подключено только к ней."
 )
 FREE_SLOTS_NO_REPORT_TEXT = (
     "Нет отчёта по занятости на эту дату: файл data/free_slots/schedule.json "
@@ -316,6 +322,13 @@ LOCATION_ONLY_FILLER = frozenset(
         "скрипова",
         "скрипове",
         "скрипов",
+        "беляево",
+        "бабушкинская",
+        "бабушкинской",
+        "миклухо",
+        "маклая",
+        "юзао",
+        "свао",
         "тк",
         "tk",
         "деревня",
@@ -2012,7 +2025,7 @@ class TelegramBot:
                 if str(row.get("status", "")).strip().lower() != POST_STATUS_APPROVED:
                     continue
                 row_location = str(row.get("location_id", "")).strip()
-                if location_id and row_location != location_id:
+                if location_id and not same_location(row_location, location_id):
                     continue
                 publication_id = str(row.get("publication_id", "")).strip()
                 if publication_id:
@@ -2035,7 +2048,9 @@ class TelegramBot:
                 continue
             if (
                 location_id
-                and str(payload.get("location_id", "")).strip() != location_id
+                and not same_location(
+                    str(payload.get("location_id", "")).strip(), location_id
+                )
             ):
                 continue
             approved_at = _parse_utc_datetime(
@@ -2668,8 +2683,8 @@ class TelegramBot:
     def _start_free_slots_post(
         self, chat_id: int, session, location_id: str, text: str
     ) -> list[OutgoingMessage]:
-        """Действие «Свободные окна на сегодня/дату»: только для локации TK."""
-        if location_id != LOCATION_TK:
+        """Действие «Свободные окна на сегодня/дату»: только для Бабушкинской."""
+        if location_id not in FREE_SLOTS_LOCATIONS:
             session.awaiting_text = True
             return [
                 OutgoingMessage(
@@ -4214,7 +4229,7 @@ class TelegramBot:
             return False
         try:
             return any(
-                plan.get("location_id") == location_id
+                same_location(plan.get("location_id"), location_id)
                 for plan in registry.plans(limit=50)
             )
         except Exception:

@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 
-from ..knowledge.locations import LOCATION_TK, ZH_LOCATIONS, hashtag_allowed_for
+from ..knowledge.locations import ZH_LOCATIONS, hashtag_allowed_for, is_salon_location
 from . import alcohol
 from .entities import contains_name, normalize_name, words_match
 from .facts import Facts, has_promotion_intent, is_promotional_hashtag
@@ -383,7 +383,7 @@ def collect_prompt_facts(
     promo_intent = has_promotion_intent(
         " ".join(str(plan_row.get(key, "")) for key in ("topic", "idea", "notes"))
     )
-    services = _active_services(facts) if location_id == LOCATION_TK else ()
+    services = _active_services(facts) if is_salon_location(location_id) else ()
     alcohol_mode = alcohol.policy_mode()
     source_products = tuple(facts.products)
     if alcohol_mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):

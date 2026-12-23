@@ -7,11 +7,17 @@ from datetime import date, timedelta
 from difflib import SequenceMatcher
 
 from ..knowledge.locations import (
+    FREE_SLOTS_LOCATIONS,
     LOCATION_NAMES,
-    LOCATION_TK,
+    LOCATION_TK_BB,
+    LOCATION_TK_BL,
     LOCATION_ZH_L,
     LOCATION_ZH_S,
+    SALON_LOCATIONS,
     hashtag_allowed_for,
+    is_salon_location,
+    salon_branch,
+    same_location,
 )
 from .entities import is_phrase_not_name, names_match, normalize_name
 from .safety import (
@@ -62,8 +68,9 @@ KIND_STORIES = "stories"
 KIND_FREE_SLOTS = "free_slots"
 
 # Раскладка публикаций по дням недели (0 — понедельник).
+# Ключ группы: «SALON» — обе точки салона, «ZH» — оба магазина.
 SCHEDULE_TEMPLATES = {
-    LOCATION_TK: {
+    "SALON": {
         0: KIND_POST,
         1: KIND_STORIES,
         2: KIND_POST,
@@ -81,7 +88,7 @@ SCHEDULE_TEMPLATES = {
     },
 }
 WEEKLY_TARGETS = {
-    LOCATION_TK: {KIND_POST: 4, KIND_STORIES: 3},
+    "SALON": {KIND_POST: 4, KIND_STORIES: 3},
     "ZH": {KIND_POST: 3, KIND_STORIES: 2},
 }
 OTHER_VILLAGE = {
@@ -115,12 +122,17 @@ class PlanSlot:
     topic: str = ""
 
 
+def _schedule_group(location_id: str) -> str:
+    """Группа частоты публикаций: обе точки салона или оба магазина."""
+    return "SALON" if is_salon_location(location_id) else "ZH"
+
+
 def schedule_template(location_id: str) -> dict[int, str]:
-    return SCHEDULE_TEMPLATES[LOCATION_TK if location_id == LOCATION_TK else "ZH"]
+    return SCHEDULE_TEMPLATES[_schedule_group(location_id)]
 
 
 def weekly_target(location_id: str) -> dict[str, int]:
-    return WEEKLY_TARGETS[LOCATION_TK if location_id == LOCATION_TK else "ZH"]
+    return WEEKLY_TARGETS[_schedule_group(location_id)]
 
 
 def weeks_in_period(days: int) -> int:
@@ -196,7 +208,7 @@ def validate_plan(
 
     end = start + timedelta(days=days - 1)
     for slot in slots:
-        if slot.location_id != location_id:
+        if not same_location(slot.location_id, location_id):
             issues.append(
                 Issue(
                     code="plan_location_mix",
@@ -263,12 +275,9 @@ def validate_plan_ideas(
 def validate_locations(text: str, location_id: str) -> list[Issue]:
     """Не разрешает упоминать другую локацию в том же посте."""
     lowered = text.lower()
-    if location_id == LOCATION_TK:
-        if (
-            "жидкий хлеб" in lowered
-            or "лукьяново" in lowered
-            or "скрипово" in lowered
-        ):
+    if is_salon_location(location_id):
+        shop_markers = ("жидкий хлеб", "лукьяново", "скрипово")
+        if any(marker in lowered for marker in shop_markers):
             return [
                 Issue(
                     code="location_mix",
@@ -276,9 +285,29 @@ def validate_locations(text: str, location_id: str) -> list[Issue]:
                     message="В посте для салона упомянут магазин напитков",
                 )
             ]
-        return []
+        own_branch = salon_branch(location_id)
+        other_markers = {
+            # Беляево нельзя упоминать в посте Бабушкинской и наоборот.
+            LOCATION_TK_BB: ("беляево", "миклухо", "юзао"),
+            LOCATION_TK_BL: ("менжинск", "бабушкинск", "свао"),
+        }.get(own_branch, ())
+        issues: list[Issue] = []
+        for marker in other_markers:
+            if marker in lowered:
+                issues.append(
+                    Issue(
+                        code="location_mix",
+                        severity="critical",
+                        message=(
+                            "В посте для одной точки салона упомянута другая: "
+                            f"«{marker}»"
+                        ),
+                        fragment=marker,
+                    )
+                )
+        return issues
 
-    issues: list[Issue] = []
+    issues = []
     for marker in OTHER_VILLAGE.get(location_id, ()):
         if marker in lowered:
             issues.append(
@@ -404,9 +433,9 @@ def validate_alcohol_platform(platform: str, text: str) -> list[Issue]:
 def ensure_single_location(location_ids: set[str]) -> list[Issue]:
     """В одном посте допустима только одна локация."""
     concrete = {
-        location
+        salon_branch(location) or location
         for location in location_ids
-        if location in (LOCATION_TK, LOCATION_ZH_L, LOCATION_ZH_S)
+        if location in SALON_LOCATIONS or location in (LOCATION_ZH_L, LOCATION_ZH_S)
     }
     if len(concrete) > 1:
         return [
@@ -870,7 +899,7 @@ def build_free_slots(
     Не заменяет обычные публикации: строки добавляются к плану отдельно
     и не входят в недельную частоту 7 публикаций.
     """
-    if location_id != LOCATION_TK:
+    if location_id not in FREE_SLOTS_LOCATIONS:
         return []
     if days < 1:
         raise ValueError("Период должен быть положительным.")
@@ -892,7 +921,7 @@ def build_free_slots(
 
 def validate_free_slots_plan(slots: list[PlanSlot], location_id: str, days: int) -> list[Issue]:
     """Свободные окошки обязательны каждый день и только для салона."""
-    if location_id != LOCATION_TK:
+    if location_id not in FREE_SLOTS_LOCATIONS:
         return []
     free_slots = [slot for slot in slots if slot.kind == KIND_FREE_SLOTS]
     if len(free_slots) != days:

@@ -46,7 +46,16 @@ def build_where(**filters: object) -> dict | None:
         if value is None or value == "" or value == []:
             continue
         if key == "location_id":
-            expanded = expand_location_filter(str(value))
+            raw_values = (
+                list(value)
+                if isinstance(value, (list, tuple, set, frozenset))
+                else [value]
+            )
+            expanded: list[str] = []
+            for item in raw_values:
+                for code in expand_location_filter(str(item)) or []:
+                    if code not in expanded:
+                        expanded.append(code)
             if not expanded:
                 continue
             if len(expanded) == 1:

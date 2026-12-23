@@ -2,6 +2,9 @@ import unittest
 
 from rag_assistant.knowledge.locations import (
     LOCATION_TK,
+    LOCATION_TK_BB,
+    LOCATION_TK_BL,
+    LOCATION_TK_SHARED,
     LOCATION_ZH_L,
     LOCATION_ZH_REGION,
     LOCATION_ZH_S,
@@ -9,6 +12,7 @@ from rag_assistant.knowledge.locations import (
     expand_location_filter,
     hashtag_allowed_for,
     hashtag_geo_hint,
+    location_matches,
     parse_locations,
 )
 from rag_assistant.knowledge.sheet_specs import (
@@ -132,7 +136,12 @@ class ParseLocationsTests(unittest.TestCase):
         self.assertEqual(parse_locations(" zh_s "), [LOCATION_ZH_S])
 
     def test_parses_names_from_knowledge_base(self) -> None:
-        self.assertEqual(parse_locations("Точка Красоты"), [LOCATION_TK])
+        self.assertEqual(parse_locations("Точка Красоты"), [LOCATION_TK_SHARED])
+        self.assertEqual(
+            parse_locations("Точка Красоты Бабушкинская"), [LOCATION_TK_BB]
+        )
+        self.assertEqual(parse_locations("Точка Красоты Беляево"), [LOCATION_TK_BL])
+        self.assertEqual(parse_locations("Беляево"), [LOCATION_TK_BL])
         self.assertEqual(
             parse_locations("Жидкий хлеб — Лукьяново"), [LOCATION_ZH_L]
         )
@@ -141,6 +150,14 @@ class ParseLocationsTests(unittest.TestCase):
             parse_locations("Обе точки; публикация отдельно для каждой"),
             [LOCATION_ZH_SHARED],
         )
+
+    def test_shared_materials_are_visible_to_both_salons(self) -> None:
+        self.assertTrue(location_matches("Точка Красоты", LOCATION_TK_BB))
+        self.assertTrue(location_matches("Точка Красоты", LOCATION_TK_BL))
+        self.assertTrue(location_matches("TK", LOCATION_TK_BL))
+        self.assertTrue(location_matches("TK_BB", LOCATION_TK))
+        self.assertFalse(location_matches("TK_BL", LOCATION_TK_BB))
+        self.assertFalse(location_matches("Точка Красоты", LOCATION_ZH_L))
 
     def test_returns_empty_list_for_unknown_value(self) -> None:
         self.assertEqual(parse_locations(""), [])
@@ -151,7 +168,10 @@ class HashtagGeoTests(unittest.TestCase):
     def test_detects_village_and_city_tags(self) -> None:
         self.assertEqual(hashtag_geo_hint("#РазливноеЛукьяново"), LOCATION_ZH_L)
         self.assertEqual(hashtag_geo_hint("#СкриповоРядом"), LOCATION_ZH_S)
-        self.assertEqual(hashtag_geo_hint("#БьютиБабушкинская"), LOCATION_TK)
+        self.assertEqual(hashtag_geo_hint("#БьютиБабушкинская"), LOCATION_TK_BB)
+        self.assertEqual(hashtag_geo_hint("#БьютиБеляево"), LOCATION_TK_BL)
+        self.assertEqual(hashtag_geo_hint("#МиклухоМаклая"), LOCATION_TK_BL)
+        self.assertEqual(hashtag_geo_hint("#Москва"), LOCATION_TK_SHARED)
         self.assertEqual(hashtag_geo_hint("#рядомссерпуховом"), LOCATION_ZH_REGION)
         self.assertEqual(hashtag_geo_hint("#крафт"), "")
 
@@ -162,15 +182,37 @@ class HashtagGeoTests(unittest.TestCase):
         self.assertTrue(hashtag_allowed_for(LOCATION_ZH_REGION, LOCATION_ZH_S))
         self.assertTrue(hashtag_allowed_for(LOCATION_ZH_REGION, LOCATION_ZH_L))
         self.assertFalse(hashtag_allowed_for(LOCATION_ZH_REGION, LOCATION_TK))
-        self.assertFalse(hashtag_allowed_for(LOCATION_TK, LOCATION_ZH_L))
+        self.assertFalse(hashtag_allowed_for(LOCATION_TK_BB, LOCATION_ZH_L))
         self.assertTrue(hashtag_allowed_for("", LOCATION_TK))
+
+    def test_salon_branch_tags_do_not_leak(self) -> None:
+        self.assertTrue(hashtag_allowed_for(LOCATION_TK_BB, LOCATION_TK_BB))
+        self.assertTrue(hashtag_allowed_for(LOCATION_TK_BL, LOCATION_TK_BL))
+        # TK — исторический код того же филиала, что и TK_BB.
+        self.assertTrue(hashtag_allowed_for(LOCATION_TK_BB, LOCATION_TK))
+        self.assertFalse(hashtag_allowed_for(LOCATION_TK_BB, LOCATION_TK_BL))
+        self.assertFalse(hashtag_allowed_for(LOCATION_TK_BL, LOCATION_TK_BB))
+        # Тег уровня города общий для обеих точек салона.
+        self.assertTrue(hashtag_allowed_for(LOCATION_TK_SHARED, LOCATION_TK_BB))
+        self.assertTrue(hashtag_allowed_for(LOCATION_TK_SHARED, LOCATION_TK_BL))
 
     def test_general_assortment_is_visible_to_both_stores(self) -> None:
         self.assertEqual(
             expand_location_filter(LOCATION_ZH_L),
             [LOCATION_ZH_L, LOCATION_ZH_SHARED],
         )
-        self.assertEqual(expand_location_filter(LOCATION_TK), [LOCATION_TK])
+        self.assertEqual(
+            expand_location_filter(LOCATION_TK_BB),
+            [LOCATION_TK_BB, LOCATION_TK_SHARED, LOCATION_TK],
+        )
+        self.assertEqual(
+            expand_location_filter(LOCATION_TK_BL),
+            [LOCATION_TK_BL, LOCATION_TK_SHARED, LOCATION_TK],
+        )
+        self.assertEqual(
+            expand_location_filter(LOCATION_TK),
+            [LOCATION_TK, LOCATION_TK_SHARED],
+        )
         self.assertIsNone(expand_location_filter(None))
 
 

@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from ..knowledge.locations import LOCATION_TK, ZH_LOCATIONS
+from ..knowledge.locations import ZH_LOCATIONS, is_salon_location
 from . import alcohol
 
 DISCLAIMER = (
@@ -203,7 +203,7 @@ def replace_serpukhov_place(text: str) -> tuple[str, list[str]]:
 
 
 def _stop_words(location_id: str) -> tuple[str, ...]:
-    return SALON_STOP_WORDS if location_id == LOCATION_TK else SHOP_STOP_WORDS
+    return SALON_STOP_WORDS if is_salon_location(location_id) else SHOP_STOP_WORDS
 
 
 def _find_word(text: str, word: str) -> str:

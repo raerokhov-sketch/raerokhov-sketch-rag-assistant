@@ -1,5 +1,6 @@
 """Клавиатуры Telegram-бота: режимы, локации, периоды."""
 
+from ..knowledge.locations import location_label, selectable_locations
 from .actions import (
     POST_FORMAT_BUTTONS,
     VISUAL_CHANGE_BUTTON,
@@ -9,6 +10,14 @@ from .actions import (
     VISUAL_RESTART_BUTTON,
 )
 from .client import TelegramClient  # noqa: F401  (единая точка импорта для бота)
+
+LOCATION_EMOJI = {
+    "TK": "💅",
+    "TK_BB": "💅",
+    "TK_BL": "💅",
+    "ZH_L": "🍺",
+    "ZH_S": "🍺",
+}
 
 
 def _keyboard(rows: list[list[tuple[str, str]]]) -> dict:
@@ -32,14 +41,19 @@ def main_menu() -> dict:
 
 
 def locations_menu() -> dict:
-    return _keyboard(
+    """Кнопки выбора локации: оба салона и два магазина."""
+    rows = [
         [
-            [("💅 Точка Красоты", "loc:TK")],
-            [("🍺 Жидкий хлеб — Лукьяново", "loc:ZH_L")],
-            [("🍺 Жидкий хлеб — Скрипово", "loc:ZH_S")],
-            [("⬅️ Назад", "menu")],
+            (
+                f"{LOCATION_EMOJI.get(location_id, '📍')} "
+                f"{location_label(location_id)}",
+                f"loc:{location_id}",
+            )
         ]
-    )
+        for location_id in selectable_locations()
+    ]
+    rows.append([("⬅️ Назад", "menu")])
+    return _keyboard(rows)
 
 
 def periods_menu() -> dict:

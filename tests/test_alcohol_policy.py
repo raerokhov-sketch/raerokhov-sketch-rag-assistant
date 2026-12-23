@@ -388,3 +388,14 @@ def test_monkeypatch_resets_policy_between_tests(monkeypatch):
 
     monkeypatch.delenv("ALCOHOL_POLICY", raising=False)
     assert alcohol.policy_mode() == alcohol.MODE_OFF
+
+
+def test_salon_wording_is_not_alcohol():
+    """«Мастером» не должно считаться ромом, иначе посты салона блокируются."""
+    sentence = "Подберём форму и длину вместе с мастером."
+
+    assert alcohol.find_markers(sentence) == ()
+    assert alcohol.classify(sentence) == "none"
+    assert alcohol.alcohol_sentences(sentence) == ()
+    # Настоящий ром по-прежнему распознаётся.
+    assert alcohol.classify("Ром и кола") == "alcohol"

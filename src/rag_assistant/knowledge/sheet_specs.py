@@ -3,10 +3,19 @@
 from dataclasses import dataclass
 
 LOCATION_TK = "TK"
+LOCATION_TK_BB = "TK_BB"
+LOCATION_TK_BL = "TK_BL"
+LOCATION_TK_SHARED = "TK_SHARED"
 LOCATION_ZH_L = "ZH_L"
 LOCATION_ZH_S = "ZH_S"
 LOCATION_ZH_SHARED = "ZH_SHARED"
-ALL_LOCATIONS = (LOCATION_TK, LOCATION_ZH_L, LOCATION_ZH_S)
+ALL_LOCATIONS = (
+    LOCATION_TK,
+    LOCATION_TK_BB,
+    LOCATION_TK_BL,
+    LOCATION_ZH_L,
+    LOCATION_ZH_S,
+)
 
 LOCATION_MODES = {"from_column", "fixed", "none"}
 INACTIVE_STATUSES = frozenset({"архив", "отклонено", "не использовать", "удалено"})
@@ -108,7 +117,8 @@ SHEET_SPECS: tuple[SheetSpec, ...] = (
         required_columns=("Название группы/услуги", "Мастер"),
         name_column="Название группы/услуги",
         location_mode="fixed",
-        fixed_location=LOCATION_TK,
+        # Прайс салона единый для Бабушкинской и Беляево.
+        fixed_location=LOCATION_TK_SHARED,
         status_column="Статус",
         category_column="Зал",
         subcategory_column="Группа услуг",

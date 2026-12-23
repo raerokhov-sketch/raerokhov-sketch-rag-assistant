@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-from ..knowledge.locations import parse_locations
+from ..knowledge.locations import location_matches
 from ..sheets.client import SheetsClient
 
 STYLE_SHEETS = ("06_Шаблоны постов", "08_Примеры постов")
@@ -34,7 +34,7 @@ def _row_value(row: list[str], index: int | None) -> str:
 def _location_matches(value: str, location_id: str) -> bool:
     if not value:
         return True
-    return location_id in parse_locations(value)
+    return location_matches(value, location_id)
 
 
 def _clean_example(text: str, allowed_cta: tuple[str, ...]) -> str:

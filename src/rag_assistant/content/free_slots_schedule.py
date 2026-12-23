@@ -24,7 +24,11 @@ from zoneinfo import ZoneInfo
 
 from .. import schedule
 from ..config import PROJECT_TIMEZONE, SLOTS_POST_SHOW_MASTERS
-from ..knowledge.locations import LOCATION_TK, hashtag_allowed_for
+from ..knowledge.locations import (
+    FREE_SLOTS_LOCATIONS,
+    LOCATION_TK_BB,
+    hashtag_allowed_for,
+)
 from .drafts import POST_SOURCE_MODE_PLAN, PostDraft
 from .facts import Facts
 from .free_slots import PADDING_SENTENCES
@@ -228,7 +232,7 @@ def _profile_lines(facts: Facts | None) -> list[str]:
 def build_schedule_slots_text(
     slots: ScheduleSlots,
     *,
-    location_id: str = LOCATION_TK,
+    location_id: str = LOCATION_TK_BB,
     facts: Facts | None = None,
     min_chars: int = MIN_TEXT_CHARS,
 ) -> str:
@@ -275,8 +279,10 @@ def build_schedule_slots_draft(
     min_chars: int = MIN_TEXT_CHARS,
 ) -> PostDraft:
     """Черновик «Свободные окошки» из окон расписания."""
-    if location_id != LOCATION_TK:
-        raise ValueError("Свободные окошки формируются только для локации TK.")
+    if location_id not in FREE_SLOTS_LOCATIONS:
+        raise ValueError(
+            "Свободные окошки формируются только для локации Бабушкинской."
+        )
     text = build_schedule_slots_text(
         slots,
         location_id=location_id,

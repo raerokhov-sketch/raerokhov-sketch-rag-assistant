@@ -1,10 +1,17 @@
 schema_version: 1
 
 locations:
+  # TK_BB / TK_BL — конкретные точки салона, TK_SHARED — общие материалы
+  # (прайс, темы, CTA без привязки к филиалу). TK — исторический код:
+  # в нём размечены общие материалы салона, поэтому он тоже описан.
+  TK_BB: {niche: beauty, hashtag_niche: "Салон красоты", names: ["Точка Красоты Бабушкинская", "Бабушкинская", "Менжинского"]}
+  TK_BL: {niche: beauty, hashtag_niche: "Салон красоты", names: ["Точка Красоты Беляево", "Беляево", "Миклухо-Маклая"]}
+  TK_SHARED: {niche: beauty, hashtag_niche: "Салон красоты", names: ["Точка Красоты", "сеть салонов"]}
   TK: {niche: beauty, hashtag_niche: "Салон красоты", names: ["Точка Красоты", "салон"]}
   ZH_L: {niche: drinks, hashtag_niche: "Магазин разливных напитков", names: ["Жидкий хлеб — Лукьяново", "Лукьяново"]}
   ZH_S: {niche: drinks, hashtag_niche: "Магазин разливных напитков", names: ["Жидкий хлеб — Скрипово", "Скрипово"]}
   ZH_SHARED: {niche: drinks, hashtag_niche: "Магазин разливных напитков", names: ["Жидкий хлеб"]}
+
 allow_multi_location: false
 
 default_platform: telegram

@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from rag_assistant.knowledge.chunk_builder import SheetTable, build_sheet_chunks
+from rag_assistant.knowledge.locations import LOCATION_TK_BB, LOCATION_TK_SHARED
 from rag_assistant.knowledge.sheet_specs import find_spec
 
 SOURCE = "03_База_знаний.xlsx"
@@ -73,7 +74,8 @@ class PriceChunksTests(unittest.TestCase):
         self.assertIn("Цена: мастер — 950 ₽; старший мастер — 1050 ₽", chunk.text)
         self.assertEqual(chunk.metadata["price_value"], 950)
         self.assertEqual(chunk.metadata["price_senior"], 1050)
-        self.assertEqual(chunk.metadata["location_id"], "TK")
+        # Прайс салона общий для Бабушкинской и Беляево.
+        self.assertEqual(chunk.metadata["location_id"], LOCATION_TK_SHARED)
         self.assertEqual(chunk.metadata["hall"], "Парикмахерский")
         self.assertEqual(chunk.metadata["service_group"], "Стрижки и укладки")
         self.assertTrue(chunk.metadata["is_active"])
@@ -107,7 +109,7 @@ class PriceChunksTests(unittest.TestCase):
         self.assertTrue(aggregates)
         for chunk in aggregates:
             self.assertLessEqual(chunk.metadata["item_count"], 12)
-            self.assertEqual(chunk.metadata["location_id"], "TK")
+            self.assertEqual(chunk.metadata["location_id"], LOCATION_TK_SHARED)
             self.assertIn("Сводка", chunk.text)
 
 
@@ -488,7 +490,7 @@ class HashtagsChunksTests(unittest.TestCase):
             self.assertNotIn("location_id", chunk.metadata)
             self.assertEqual(chunk.metadata["platform"], "Telegram")
         hints = sorted(str(chunk.metadata["geo_hint"]) for chunk in rows)
-        self.assertEqual(hints, ["TK", "ZH_L"])
+        self.assertEqual(hints, [LOCATION_TK_BB, "ZH_L"])
         self.assertEqual(build.aggregate_chunks, 2)
 
 

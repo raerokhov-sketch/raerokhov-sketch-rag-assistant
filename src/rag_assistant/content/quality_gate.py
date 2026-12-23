@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from ..knowledge.locations import parse_locations
+from ..knowledge.locations import parse_locations, salon_branch, same_location
 from . import alcohol
 from .claims import collect_fact_references, extract_claims
 from .dates import project_today
@@ -433,6 +433,16 @@ def check_facts(
     return issues
 
 
+def _canonical_ids(codes: list[str]) -> list[str]:
+    """Приводит коды к точкам: TK и TK_BB — один филиал."""
+    result: list[str] = []
+    for code in codes:
+        value = salon_branch(code) or code
+        if value not in result:
+            result.append(value)
+    return result
+
+
 def _allowed_location_codes(policy, draft_ids):
     """Коды драфта плюс общий бренд той же группы (``*_SHARED``)."""
     allowed = set(draft_ids)
@@ -457,8 +467,8 @@ def check_location(
     issues: list[ValidationIssue] = []
     planned = str((plan_row or {}).get("location_id", "")).strip()
     draft_location = str(draft.location_id or "").strip()
-    planned_ids = parse_locations(planned) if planned else []
-    draft_ids = parse_locations(draft_location) if draft_location else []
+    planned_ids = _canonical_ids(parse_locations(planned)) if planned else []
+    draft_ids = _canonical_ids(parse_locations(draft_location)) if draft_location else []
 
     if draft.plan_id and plan_row is None:
         issues.append(
@@ -512,7 +522,7 @@ def check_location(
                 default="error",
             )
         )
-    elif draft_ids and facts_location != draft_ids[0]:
+    elif draft_ids and not same_location(facts_location, draft_ids[0]):
         issues.append(
             _issue(
                 severities,

@@ -170,7 +170,7 @@ def run_generate_free_slots_post(
     from .content.post_source import project_today
     from .content.quality_gate import validate_post_draft
     from .content.quality_reports import save_validation_report
-    from .knowledge.locations import LOCATION_TK
+    from .knowledge.locations import LOCATION_TK_BB
 
     if date_value:
         try:
@@ -189,9 +189,9 @@ def run_generate_free_slots_post(
         print(f"Не удалось прочитать отчёт по занятости: {exc}")
         return None
 
-    facts = collect_facts(LOCATION_TK, platform=platform)
+    facts = collect_facts(LOCATION_TK_BB, platform=platform)
     draft = build_free_slots_draft(
-        LOCATION_TK,
+        LOCATION_TK_BB,
         today=target,
         today_report=today_report,
         tomorrow_report=tomorrow_report,
@@ -202,7 +202,7 @@ def run_generate_free_slots_post(
         print("Свободных окон нет ни сегодня, ни завтра утром — публикация не создаётся.")
         return None
     plan_row = build_free_slots_plan_row(
-        LOCATION_TK,
+        LOCATION_TK_BB,
         today=target,
         today_report=today_report,
         tomorrow_report=tomorrow_report,

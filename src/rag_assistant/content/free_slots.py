@@ -22,7 +22,7 @@ from datetime import date, time, timedelta
 from pathlib import Path
 
 from ..config import PROJECT_ROOT
-from ..knowledge.locations import LOCATION_TK, hashtag_allowed_for
+from ..knowledge.locations import FREE_SLOTS_LOCATIONS, hashtag_allowed_for
 from .drafts import POST_SOURCE_MODE_PLAN, PostDraft
 from .entities import normalize_name
 from .facts import Facts
@@ -475,8 +475,10 @@ def build_free_slots_draft(
     min_chars: int = MIN_TEXT_CHARS,
 ) -> PostDraft | None:
     """Собирает черновик «Свободные окошки»; без окон возвращает ``None``."""
-    if location_id != LOCATION_TK:
-        raise ValueError("Свободные окошки формируются только для локации TK.")
+    if location_id not in FREE_SLOTS_LOCATIONS:
+        raise ValueError(
+            "Свободные окошки формируются только для локации Бабушкинской."
+        )
     selection = select_free_windows(today_report, tomorrow_report)
     if not selection.has_windows:
         return None

@@ -26,7 +26,7 @@ from ..drive.models import DriveItem
 from ..drive.public_provider import DriveError
 from ..drive.sync import STATUS_DOWNLOADED, STATUS_UNCHANGED, store_downloaded
 from ..knowledge.excel_reader import clean_text
-from ..knowledge.locations import parse_locations
+from ..knowledge.locations import location_matches, parse_locations
 from ..knowledge.sheet_specs import normalize_title
 from .entities import normalize_name, words_match
 
@@ -280,7 +280,11 @@ class MediaIndex:
         scored: list[tuple[int, int, str, MediaEntry]] = []
         for entry in self.entries:
             if location_id and (
-                not entry.location_ids or location_id not in entry.location_ids
+                not entry.location_ids
+                or not any(
+                    location_matches(code, location_id)
+                    for code in entry.location_ids
+                )
             ):
                 continue
             score = 0

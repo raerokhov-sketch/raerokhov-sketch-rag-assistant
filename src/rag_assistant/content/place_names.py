@@ -14,22 +14,48 @@ from dataclasses import replace
 
 from ..knowledge.locations import (
     LOCATION_TK,
+    LOCATION_TK_BB,
+    LOCATION_TK_BL,
+    LOCATION_TK_SHARED,
     LOCATION_ZH_L,
     LOCATION_ZH_S,
     LOCATION_ZH_SHARED,
+    is_salon_location,
 )
 
 CANONICAL_LOCATION_NAMES = {
     LOCATION_TK: "Точка Красоты, Менжинского 27",
+    LOCATION_TK_BB: "Точка Красоты, Менжинского 27",
+    LOCATION_TK_BL: "Точка Красоты, Миклухо-Маклая 18к3",
+    LOCATION_TK_SHARED: "Точка Красоты",
     LOCATION_ZH_L: "Жидкий хлеб",
     LOCATION_ZH_S: "Жидкий хлеб",
     LOCATION_ZH_SHARED: "Жидкий хлеб",
 }
 
-_TK_NAME = re.compile(r"точк[а-яё]+\s+красот[а-яё]*", re.IGNORECASE)
-_TK_ADDRESS_TAIL = re.compile(
-    r"^\s*,?\s*(?:ул\.?\s*)?Менжинского\s*,?\s*27", re.IGNORECASE
+SALON_BASE_NAME = "Точка Красоты"
+# «Точка Красоты» с необязательным уточнением филиала или адресом.
+_TK_NAME = re.compile(
+    r"точк[а-яё]+\s+красот[а-яё]*"
+    r"(?:\s*[—–-]?\s*,?\s*(?:"
+    r"бабушкинск[а-яё]*"
+    r"|беляево"
+    r"|(?:ул\.?\s*)?менжинского\s*,?\s*27"
+    r"|(?:ул\.?\s*)?миклухо[-\s]?маклая\s*,?\s*18(?:\s*,?\s*к\.?\s*3)?"
+    r"))?",
+    re.IGNORECASE,
 )
+_SALON_ADDRESS_TAILS = {
+    LOCATION_TK: re.compile(
+        r"^\s*,?\s*(?:ул\.?\s*)?Менжинского\s*,?\s*27", re.IGNORECASE
+    ),
+    LOCATION_TK_BB: re.compile(
+        r"^\s*,?\s*(?:ул\.?\s*)?Менжинского\s*,?\s*27", re.IGNORECASE
+    ),
+    LOCATION_TK_BL: re.compile(
+        r"^\s*,?\s*(?:ул\.?\s*)?Миклухо[-\s]?Маклая\s*,?\s*18", re.IGNORECASE
+    ),
+}
 _ZH_NAME = re.compile(
     r"(?<![а-яa-z])жидк[а-яё]*\s+хлеб[а-яё]*"
     r"(?:\s*[—–-]\s*|\s+)(лукьянов[а-яё]*|скрипов[а-яё]*|общ[а-яё]*\s+ассортимент)",
@@ -57,22 +83,21 @@ def canonicalize_place_names(
         return value, ()
     fixes: list[str] = []
 
-    if code == LOCATION_TK:
-        canonical_base = "Точка Красоты"
+    if is_salon_location(code) or code == LOCATION_TK_SHARED:
+        own_tail = _SALON_ADDRESS_TAILS.get(code)
         pieces: list[str] = []
         position = 0
         for match in _TK_NAME.finditer(value):
             pieces.append(value[position : match.start()])
             tail = value[match.end() : match.end() + 64]
-            if _TK_ADDRESS_TAIL.match(tail):
-                replacement = canonical_base
+            if own_tail is None or own_tail.match(tail):
+                # Брендовый код или адрес своей точки уже в тексте.
+                replacement = SALON_BASE_NAME
             else:
                 replacement = canonical
             pieces.append(replacement)
             if replacement != match.group(0):
-                fixes.append(
-                    f"«{match.group(0)}» заменено на «{replacement}»"
-                )
+                fixes.append(f"«{match.group(0)}» заменено на «{replacement}»")
             position = match.end()
         pieces.append(value[position:])
         return "".join(pieces), tuple(fixes)

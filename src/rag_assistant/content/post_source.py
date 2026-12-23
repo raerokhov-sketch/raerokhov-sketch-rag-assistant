@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ..config import PROJECT_TIMEZONE
-from ..knowledge.locations import parse_locations
+from ..knowledge.locations import plan_location_matches
 from .dates import (
     DAY_AFTER_TOMORROW_PHRASES,
     MONTHS_GENITIVE,
@@ -258,9 +258,7 @@ def _row_location_matches(row: dict, location_id: str) -> bool:
     value = str(row.get("location_id", "")).strip()
     if not value:
         return False
-    if value == location_id:
-        return True
-    return location_id in parse_locations(value)
+    return plan_location_matches(value, location_id)
 
 
 def rows_for_date(rows, location_id: str, target: date):

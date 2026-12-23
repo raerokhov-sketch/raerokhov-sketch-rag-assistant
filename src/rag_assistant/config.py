@@ -36,7 +36,8 @@ IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2").strip() or "gpt-image-2"
 TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "whisper-1").strip() or "whisper-1"
 # Подсказка для Whisper: словарь названий и частых фраз локаций.
 DEFAULT_TRANSCRIBE_PROMPT = (
-    "Жидкий хлеб, Лукьяново, Скрипово, Точка Красоты, свободные окошки, "
+    "Точка Красоты, Бабушкинская, Беляево, Миклухо-Маклая, Менжинского, "
+    "Жидкий хлеб, Лукьяново, Скрипово, свободные окошки, "
     "раки, разливное пиво, маникюр, пост на завтра, утверждаю"
 )
 TRANSCRIBE_PROMPT = (

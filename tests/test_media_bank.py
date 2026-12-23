@@ -18,6 +18,7 @@ from rag_assistant.content.media_bank import (
 )
 from rag_assistant.drive.models import DownloadedFile, DriveItem
 from rag_assistant.drive.public_provider import DriveAccessDenied, DriveNotFound
+from rag_assistant.knowledge.locations import LOCATION_TK_SHARED
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"fake-png-body"
 
@@ -219,7 +220,7 @@ class LoadMediaIndexTests(unittest.TestCase):
 
         self.assertEqual(len(index.entries), 3)
         by_id = {entry.entry_id: entry for entry in index.entries}
-        self.assertEqual(by_id["M-01"].location_ids, ("TK",))
+        self.assertEqual(by_id["M-01"].location_ids, (LOCATION_TK_SHARED,))
         self.assertEqual(by_id["M-01"].links[0].kind, "folder")
         self.assertEqual(by_id["M-01"].priority, 5)
         self.assertEqual(by_id["M-01"].caption, "Шаблон окошек")
