@@ -56,6 +56,25 @@ def locations_menu() -> dict:
     return _keyboard(rows)
 
 
+def salon_locations_menu(location_ids: tuple[str, ...] | list[str] = ()) -> dict:
+    """Один вопрос с кнопками выбора точек бренда (без магазинов)."""
+    codes = tuple(location_ids) or tuple(
+        code for code in selectable_locations() if code.startswith("TK")
+    )
+    rows = [
+        [
+            (
+                f"{LOCATION_EMOJI.get(location_id, '📍')} "
+                f"{location_label(location_id)}",
+                f"loc:{location_id}",
+            )
+        ]
+        for location_id in codes
+    ]
+    rows.append([("⬅️ Назад", "menu")])
+    return _keyboard(rows)
+
+
 def periods_menu() -> dict:
     return _keyboard(
         [
@@ -147,9 +166,18 @@ def clarification_actions(matches: list[str] | tuple[str, ...] = ()) -> dict:
     return _keyboard(buttons)
 
 
-def visual_choice() -> dict:
-    """Ответ на обязательный вопрос о визуале (кнопки из реестра actions.py)."""
-    return _keyboard([[item] for item in VISUAL_CHOICE_BUTTONS])
+def visual_choice(*, fallback: bool = False) -> dict:
+    """Ответ на обязательный вопрос о визуале (кнопки из реестра actions.py).
+
+    ``fallback=True`` добавляет «Карточку без фото» — вариант доступен всегда
+    для «Свободных окошек», в том числе когда генерация картинок недоступна.
+    """
+    from .actions import VISUAL_FALLBACK_BUTTONS
+
+    buttons = [[item] for item in VISUAL_CHOICE_BUTTONS]
+    if fallback:
+        buttons.append([VISUAL_FALLBACK_BUTTONS[0]])
+    return _keyboard(buttons)
 
 
 def visual_actions(*, has_image: bool = False) -> dict:
@@ -159,6 +187,13 @@ def visual_actions(*, has_image: bool = False) -> dict:
         buttons.append([VISUAL_DRAFT_BUTTONS[1]])
     buttons.append([VISUAL_RESTART_BUTTON])
     return _keyboard(buttons)
+
+
+def visual_fallback() -> dict:
+    """Три понятных варианта, когда генерация картинок недоступна."""
+    from .actions import VISUAL_FALLBACK_BUTTONS
+
+    return _keyboard([[item] for item in VISUAL_FALLBACK_BUTTONS])
 
 
 def visual_restart() -> dict:

@@ -78,6 +78,18 @@ SCHEDULE_SHEET_NAME = os.getenv("SCHEDULE_SHEET_NAME", "").strip()
 SLOTS_POST_SHOW_MASTERS = os.getenv(
     "SLOTS_POST_SHOW_MASTERS", "true"
 ).strip().lower() in {"1", "true", "yes"}
+# Показ свободных окон временами НАЧАЛА записи: шаг вариантов внутри
+# свободного интервала, минимальная длительность услуги (последнее начало =
+# конец интервала минус эта величина) и лимиты вариантов в группе должности и
+# во всём посте. Значения по умолчанию — 180/60/4/8.
+SLOTS_STEP_MINUTES = int(os.getenv("SLOTS_STEP_MINUTES", "180") or "180")
+SLOTS_MIN_SERVICE_MINUTES = int(
+    os.getenv("SLOTS_MIN_SERVICE_MINUTES", "60") or "60"
+)
+SLOTS_MAX_WINDOWS = int(os.getenv("SLOTS_MAX_WINDOWS", "4") or "4")
+SLOTS_MAX_WINDOWS_TOTAL = int(
+    os.getenv("SLOTS_MAX_WINDOWS_TOTAL", "8") or "8"
+)
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
 GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()

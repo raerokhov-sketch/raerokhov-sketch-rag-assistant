@@ -13,6 +13,7 @@ from ..config import (
     VISUAL_GATE,
 )
 from ..content import alcohol
+from ..content.contacts import prepare_for_send
 from .client import TelegramClient, TelegramError
 from .handlers import (
     TelegramBot,
@@ -93,31 +94,40 @@ def run_bot(
                         if Path(str(item)).is_file()
                     ]
                     if getattr(message, "photo_caption", False) and len(photos) == 1:
+                        # «Запишись: <url>» → «Запишись» + сущность text_link.
+                        caption, caption_entities = prepare_for_send(message.text)
+                        photo_kwargs: dict = {}
+                        if caption_entities:
+                            photo_kwargs["caption_entities"] = caption_entities
                         try:
                             client.send_photo(
                                 message.chat_id,
                                 photos[0],
-                                caption=message.text,
+                                caption=caption,
+                                **photo_kwargs,
                             )
                         except TelegramError as exc:
                             print(f"Не удалось отправить изображение: {exc}")
+                            fallback_kwargs: dict = {
+                                "reply_markup": message.reply_markup
+                            }
+                            if caption_entities:
+                                fallback_kwargs["entities"] = caption_entities
                             try:
                                 client.send_message(
-                                    message.chat_id,
-                                    message.text,
-                                    reply_markup=message.reply_markup,
+                                    message.chat_id, caption, **fallback_kwargs
                                 )
                             except TelegramError as fallback_exc:
                                 print(
                                     f"Не удалось отправить сообщение: {fallback_exc}"
                                 )
                         continue
+                    text, entities = prepare_for_send(message.text)
                     try:
-                        client.send_message(
-                            message.chat_id,
-                            message.text,
-                            reply_markup=message.reply_markup,
-                        )
+                        text_kwargs: dict = {"reply_markup": message.reply_markup}
+                        if entities:
+                            text_kwargs["entities"] = entities
+                        client.send_message(message.chat_id, text, **text_kwargs)
                     except TelegramError as exc:
                         print(f"Не удалось отправить сообщение: {exc}")
                         continue

@@ -19,7 +19,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from typing import Sequence
 from zoneinfo import ZoneInfo
 
 from .. import schedule
@@ -29,11 +30,18 @@ from ..knowledge.locations import (
     LOCATION_TK_BB,
     hashtag_allowed_for,
 )
+from . import free_slots_display as display
+from .contacts import Contacts, profile_lines
 from .drafts import POST_SOURCE_MODE_PLAN, PostDraft
 from .facts import Facts
 from .free_slots import PADDING_SENTENCES
 from .place_names import canonicalize_place_names
-from .post_source import FREE_SLOTS_TOPIC, build_free_slots_row
+from .post_source import (
+    FREE_SLOTS_TOPIC,
+    MONTHS_GENITIVE,
+    build_free_slots_row,
+    project_today,
+)
 from .safety import FREE_SLOTS_FORMAT, FREE_SLOTS_SAFE_PHRASE, sanitize_text
 from .story import (
     STORY_CAPTION_LIMIT,
@@ -41,18 +49,19 @@ from .story import (
     STORY_OFFER_LIMIT,
     STORY_TITLE_LIMIT,
     StoryText,
+    attach_story_contacts,
     shorten_to_limit,
 )
 
 MIN_TEXT_CHARS = 200
 MAX_HASHTAGS = 4
-MAX_WINDOWS_PER_MASTER = 5
+# Общий список времён без имён (SLOTS_POST_SHOW_MASTERS=false): не больше 10.
 MAX_START_TIMES = 10
-MORE_WINDOWS_LABEL = "и другие"
 SLOTS_POST_TITLE = "Свободные окошки"
 SLOTS_STORY_CTA = "Запись у администратора"
 DATA_NOTE_TEMPLATE = "По данным на {time}."
 START_TIMES_PREFIX = "Свободные окна: "
+HOUSE_HOURS_PREFIX = "Часы работы: "
 SLOTS_POST_VISUAL = (
     "Карточка со свободными окнами на выбранную дату: крупный заголовок и "
     "список времени, без фото клиентов и мастеров, без «до/после»."
@@ -96,9 +105,10 @@ def collect_schedule_slots(
     """Окна филиала локации на дату; ``None`` — таблица или филиал не заданы.
 
     ``None`` возвращается, когда ``SCHEDULE_SHEET_ID`` не задан или у локации
-    нет филиала (``branch_for_location``): тогда бот использует прежний отчёт
-    ``data/free_slots/schedule.json``. Ошибки получения расписания не
-    скрываются: обработчик показывает их как ответ о расписании.
+    нет филиала (``branch_for_location``): для Бабушкинской (TK/TK_BB) бот
+    тогда использует прежний отчёт ``data/free_slots/schedule.json``, а для
+    Беляево окон нет. Ошибки получения расписания не скрываются: обработчик
+    показывает их как ответ о расписании.
     """
     if not schedule.is_configured():
         return None
@@ -141,17 +151,8 @@ def _first_name(master: str) -> str:
     return parts[0] if parts else ""
 
 
-def _window_labels(
-    windows: tuple[schedule.FreeWindow, ...],
-) -> tuple[list[str], bool]:
-    """Метки окон мастера (не больше 5) и флаг «остальные: и другие»."""
-    ordered = sorted(windows, key=lambda item: (item.start_minute, item.end_minute))
-    labels = [window.label() for window in ordered[:MAX_WINDOWS_PER_MASTER]]
-    return labels, len(ordered) > MAX_WINDOWS_PER_MASTER
-
-
 def _unique_starts(slots: ScheduleSlots) -> list[str]:
-    """Времена начала окон без имён мастеров (по возрастанию, без повторов)."""
+    """Времена начала окон (по возрастанию, без повторов)."""
     starts: list[str] = []
     for item in _ordered_visible(slots):
         for window in sorted(item.windows, key=lambda value: value.start_minute):
@@ -160,29 +161,194 @@ def _unique_starts(slots: ScheduleSlots) -> list[str]:
     return starts
 
 
-def windows_block(slots: ScheduleSlots) -> str:
-    """Блок окон: «Карина: 10:00–11:00, 12:00–22:00» или общий список времён."""
-    visible = _ordered_visible(slots)
-    if not visible:
-        return ""
+def _group_title(item: schedule.MasterWindows) -> str:
+    """Заголовок группы: должность из таблицы, иначе пусто.
+
+    Должность из столбца «Должность» подписывает группу. Если столбца нет, имя
+    мастера становится заголовком строки (см. :func:`_master_name`).
+    """
+    return display.position_title(getattr(item, "position", ""))
+
+
+def _master_name(item: schedule.MasterWindows) -> str:
+    """Имя мастера для строки: только имя без фамилии при ``SLOTS_POST_SHOW_MASTERS``."""
     if not SLOTS_POST_SHOW_MASTERS:
-        starts = _unique_starts(slots)
-        if not starts:
-            return ""
-        line = START_TIMES_PREFIX + ", ".join(starts[:MAX_START_TIMES])
-        if len(starts) > MAX_START_TIMES:
-            line += f", {MORE_WINDOWS_LABEL}"
-        return line
+        return ""
+    return _first_name(item.master)
+
+
+def _master_rows(
+    slots: ScheduleSlots,
+) -> list[tuple[str, str, list[tuple[int, int]]]]:
+    """Строки видимых мастеров: ``(должность, имя, окна)`` в порядке таблицы.
+
+    Порядок групп — по первому появлению должности строки, мастера внутри
+    группы — в порядке таблицы (``schedule.get_free_windows`` сохраняет его).
+    """
+    rows: list[tuple[str, str, list[tuple[int, int]]]] = []
+    for item in slots.visible:
+        windows = [
+            (window.start_minute, window.end_minute)
+            for window in sorted(item.windows, key=lambda value: value.start_minute)
+        ]
+        if windows:
+            rows.append((_group_title(item), _master_name(item), windows))
+    return rows
+
+
+def _morning_rows(
+    tomorrow_slots: ScheduleSlots | None,
+) -> list[tuple[str, str, list[tuple[int, int]]]]:
+    """Завтрашние окна до 12:00 в том же виде ``(должность, имя, окна)``."""
+    if tomorrow_slots is None:
+        return []
+    rows: list[tuple[str, str, list[tuple[int, int]]]] = []
+    for item in tomorrow_slots.visible:
+        windows: list[tuple[int, int]] = []
+        for window in sorted(item.windows, key=lambda value: value.start_minute):
+            clipped = display.clip_morning((window.start_minute, window.end_minute))
+            if clipped is not None:
+                windows.append(clipped)
+        if windows:
+            rows.append((_group_title(item), _master_name(item), windows))
+    return rows
+
+
+def _is_today_post(
+    slots: ScheduleSlots,
+    tomorrow_slots: ScheduleSlots | None,
+    today: date | None,
+) -> bool:
+    """Завтрашнее утро добавляется только к посту на сегодняшнюю дату."""
+    if today is None or tomorrow_slots is None or slots.day != today:
+        return False
+    return tomorrow_slots.day == slots.day + timedelta(days=1)
+
+
+def slots_sections(
+    slots: ScheduleSlots,
+    *,
+    tomorrow_slots: ScheduleSlots | None = None,
+    today: date | None = None,
+    limit_windows: int | None = None,
+    limit_total: int | None = None,
+) -> tuple[display.SlotsSection, ...]:
+    """Секции публикации: «Сегодня» и (для поста на сегодня) «Завтра утром».
+
+    Окна завтрашнего утра обрезаются по 12:00: последнее допустимое начало —
+    11:00 при минимальной услуге 60 минут, само 12:00 не выводится.
+    ``limit_windows``/``limit_total`` переопределяют лимиты вариантов (для
+    общего списка без имён они выше).
+    """
+    sections: list[display.SlotsSection] = []
+    current = display.build_section(
+        display.SECTION_TODAY,
+        slots.day,
+        _master_rows(slots),
+        limit_windows=limit_windows,
+        limit_total=limit_total,
+    )
+    if current.has_windows:
+        sections.append(current)
+    if _is_today_post(slots, tomorrow_slots, today):
+        morning = display.build_section(
+            display.SECTION_TOMORROW,
+            tomorrow_slots.day,
+            _morning_rows(tomorrow_slots),
+            limit_windows=limit_windows,
+            limit_total=limit_total,
+        )
+        if morning.has_windows:
+            sections.append(morning)
+    return tuple(sections)
+
+
+def windows_block(
+    slots: ScheduleSlots,
+    *,
+    tomorrow_slots: ScheduleSlots | None = None,
+    today: date | None = None,
+) -> str:
+    """Блок окон публикации: только времена НАЧАЛА записи.
+
+    Группы — по должности из таблицы, внутри группы строки мастеров
+    («Мастер маникюра и педикюра», затем «Карина: 10:00, 11:30»); если столбца
+    «Должность» нет или он пуст — сразу строки мастеров («Карина: 10:00»).
+    Интервалы, длительности и конец рабочего дня не выводятся никогда. Без имён
+    (``SLOTS_POST_SHOW_MASTERS=false``) — общий список времён с префиксом
+    «Свободные окна: ».
+    """
+    sections = slots_sections(slots, tomorrow_slots=tomorrow_slots, today=today)
+    if not sections:
+        return ""
+    if any(group.has_title for section in sections for group in section.groups) or (
+        display.has_master_names(sections)
+    ):
+        return display.format_sections(sections)
+    # Общий список времён без имён: лимит группы не применяется (иначе часть
+    # времён теряется), но список ограничен MAX_START_TIMES.
+    untitled = slots_sections(
+        slots,
+        tomorrow_slots=tomorrow_slots,
+        today=today,
+        limit_windows=MAX_START_TIMES,
+        limit_total=MAX_START_TIMES,
+    )
     lines: list[str] = []
-    for item in visible:
-        labels, more = _window_labels(item.windows)
-        if not labels:
-            continue
-        line = f"{_first_name(item.master)}: " + ", ".join(labels)
-        if more:
-            line += f", {MORE_WINDOWS_LABEL}"
-        lines.append(line)
+    for section in untitled:
+        lines.append(section.header())
+        lines.append(
+            START_TIMES_PREFIX
+            + ", ".join(display.clock_text(value) for value in section.starts)
+        )
     return "\n".join(lines)
+
+
+def start_times_answer(
+    day: date,
+    location_title: str,
+    masters: Sequence[schedule.MasterWindows],
+) -> list[str]:
+    """Справочный ответ бота временами начала, с должностями и мастерами.
+
+    Используется, когда локация названа прямо в вопросе: интервалы не
+    выводятся, показываются только времена начала и имена мастеров.
+    """
+    visible = tuple(item for item in masters if item.windows)
+    if not visible:
+        return [schedule.SCHEDULE_NO_WINDOWS_TEXT]
+    rows = [
+        (
+            _group_title(item),
+            _master_name(item),
+            [
+                (window.start_minute, window.end_minute)
+                for window in sorted(item.windows, key=lambda value: value.start_minute)
+            ],
+        )
+        for item in visible
+    ]
+    section = display.build_section(display.SECTION_TODAY, day, rows)
+    if not section.has_windows:
+        return [schedule.SCHEDULE_NO_WINDOWS_TEXT]
+    lines = [f"{SLOTS_POST_TITLE} на {day:%d.%m} ({location_title}):"]
+    for group in section.groups:
+        lines.extend(group.lines())
+    return ["\n".join(lines)]
+
+
+def has_display_windows(
+    slots: ScheduleSlots | None,
+    *,
+    tomorrow_slots: ScheduleSlots | None = None,
+    today: date | None = None,
+) -> bool:
+    """True, если в публикации есть что показать (сегодня или завтра утром)."""
+    if slots is None:
+        return False
+    return bool(
+        windows_block(slots, tomorrow_slots=tomorrow_slots, today=today)
+    )
 
 
 def _data_note(slots: ScheduleSlots) -> str:
@@ -206,27 +372,18 @@ def cta_for(facts: Facts | None) -> str:
 
 
 def _profile_lines(facts: Facts | None) -> list[str]:
-    """Адрес и способы записи из подтверждённого профиля локации."""
+    """Адрес и способы записи из профиля (общий код в ``content.contacts``)."""
+    return profile_lines(facts)
+
+
+def _hours_line(facts: Facts | None) -> str:
+    """«Часы работы: 10:00–22:00.» — подтверждённый факт профиля (не слоты)."""
     if facts is None:
-        return []
-    profile = facts.profile or {}
-    lines: list[str] = []
-    address = str(profile.get("address", "")).strip()
-    if address:
-        lines.append(f"Адрес: {address}.")
-    parts: list[str] = []
-    phone = str(profile.get("phone", "")).strip()
-    if phone:
-        parts.append(f"по телефону {phone}")
-    telegram = str(profile.get("telegram", "")).strip()
-    if telegram:
-        parts.append(f"в Telegram {telegram}")
-    booking = str(profile.get("booking_url", "")).strip()
-    if booking:
-        parts.append(f"через онлайн-запись {booking}")
-    if parts:
-        lines.append("Записаться можно " + ", ".join(parts) + ".")
-    return lines
+        return ""
+    hours = " ".join(
+        str(getattr(facts, "profile", {}).get("hours", "") or "").split()
+    )
+    return f"{HOUSE_HOURS_PREFIX}{hours}." if hours else ""
 
 
 def build_schedule_slots_text(
@@ -235,14 +392,21 @@ def build_schedule_slots_text(
     location_id: str = LOCATION_TK_BB,
     facts: Facts | None = None,
     min_chars: int = MIN_TEXT_CHARS,
+    tomorrow_slots: ScheduleSlots | None = None,
+    today: date | None = None,
 ) -> str:
     """Текст публикации из окон расписания: без гарантий и служебных данных."""
     header = f"{SLOTS_POST_TITLE} на {slots.day:%d.%m}"
     blocks = [f"{header}."]
-    block = windows_block(slots)
+    block = windows_block(slots, tomorrow_slots=tomorrow_slots, today=today)
     if block:
         blocks.append(block)
-    tail = [*_profile_lines(facts), _data_note(slots), cta_for(facts)]
+    tail = [
+        *_profile_lines(facts),
+        _hours_line(facts),
+        _data_note(slots),
+        cta_for(facts),
+    ]
     blocks.append("\n".join(part for part in tail if part))
     text = "\n\n".join(blocks)
     for sentence in PADDING_SENTENCES:
@@ -277,17 +441,24 @@ def build_schedule_slots_draft(
     facts: Facts | None = None,
     platform: str = "Telegram",
     min_chars: int = MIN_TEXT_CHARS,
+    tomorrow_slots: ScheduleSlots | None = None,
 ) -> PostDraft:
-    """Черновик «Свободные окошки» из окон расписания."""
+    """Черновик «Свободные окошки» из окон расписания.
+
+    ``tomorrow_slots`` передаётся только для поста на сегодняшнюю дату: тогда в
+    публикацию попадает и завтрашнее утро до 12:00.
+    """
     if location_id not in FREE_SLOTS_LOCATIONS:
         raise ValueError(
-            "Свободные окошки формируются только для локации Бабушкинской."
+            "Свободные окошки формируются только для локаций «Точка Красоты»."
         )
     text = build_schedule_slots_text(
         slots,
         location_id=location_id,
         facts=facts,
         min_chars=min_chars,
+        tomorrow_slots=tomorrow_slots,
+        today=today,
     )
     return PostDraft(
         plan_id="",
@@ -311,12 +482,15 @@ def build_schedule_slots_plan_row(
     *,
     today: date,
     slots: ScheduleSlots,
+    tomorrow_slots: ScheduleSlots | None = None,
 ) -> dict:
     """Строка-основание для CQG: окна из таблицы расписания."""
     return build_free_slots_row(
         location_id,
         date_value=today,
-        free_slots_text=windows_block(slots),
+        free_slots_text=windows_block(
+            slots, tomorrow_slots=tomorrow_slots, today=today
+        ),
     )
 
 
@@ -325,11 +499,13 @@ def build_schedule_slots_story(
     *,
     today: date | None = None,
     caption: str = "",
+    contacts: Contacts | None = None,
 ) -> StoryText:
     """Поля сторис из окон: заголовок, оффер с ближайшими окнами и CTA.
 
     Лимиты берутся из ``story.STORY_LIMITS`` (40/60/25), текст сокращается
-    общим ``shorten_to_limit`` — отдельной логики лимитов нет.
+    общим ``shorten_to_limit`` — отдельной логики лимитов нет. Контакты
+    добавляются в подпись (на картинку они не попадают).
     """
     starts = _unique_starts(slots)[:3]
     day_prefix = ""
@@ -350,10 +526,11 @@ def build_schedule_slots_story(
             f"{day_prefix}: ближайшие окна" if day_prefix else "Ближайшие окна"
         )
     caption_value = caption or f"{SLOTS_POST_TITLE} на {slots.day:%d.%m}"
-    return StoryText(
+    story = StoryText(
         title=shorten_to_limit(SLOTS_POST_TITLE, STORY_TITLE_LIMIT),
         offer=shorten_to_limit(offer_text, STORY_OFFER_LIMIT),
         cta=shorten_to_limit(SLOTS_STORY_CTA, STORY_CTA_LIMIT),
         caption=shorten_to_limit(caption_value, STORY_CAPTION_LIMIT),
     )
+    return attach_story_contacts(story, contacts, context=caption_value)
 

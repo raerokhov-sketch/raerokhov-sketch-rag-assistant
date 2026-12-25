@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..config import PROJECT_ROOT
+from .contacts import Contacts, caption_contact_pieces, visible_length
 from .json_utils import loads_lenient
 from .place_names import canonicalize_place_names
 from .safety import (
@@ -47,6 +48,7 @@ STORY_LIMITS = {
 
 # Короткий дисклеймер для подписи под сторис (на картинку не выносится).
 SHORT_DISCLAIMER = "Есть противопоказания. Консультация обязательна."
+MIN_CAPTION_BODY = 20
 
 STORY_FORBIDDEN_MARKERS = (
     "идеальный цвет",
@@ -71,6 +73,21 @@ STORY_SIZE = (STORY_WIDTH, STORY_HEIGHT)
 SAFE_MARGIN_TOP = 250
 SAFE_MARGIN_BOTTOM = 250
 SIDE_MARGIN = 80
+# Зоны раскладки (пункт 5а): центр остаётся чистым, бренд — в верхней зоне.
+STORY_BRAND_TOP = SAFE_MARGIN_TOP
+STORY_BRAND_BOTTOM = 400
+STORY_TITLE_TOP = 420
+STORY_TITLE_BOTTOM = 700
+STORY_CENTER_TOP = 700
+STORY_CENTER_BOTTOM = 1230
+STORY_BOTTOM_TOP = 1250
+STORY_BOTTOM_BOTTOM = STORY_HEIGHT - SAFE_MARGIN_BOTTOM
+STORY_MIN_FONT_SIZE = 36
+OFFER_GAP = 48
+SCRIM_MIN_ALPHA = 100
+SCRIM_MAX_ALPHA = 178  # ~70% — предел скрима на светлом и пёстром фоне
+LIGHT_BACKGROUND = 205
+LIGHT_BACKGROUND_SPREAD = 28
 STORY_OUTPUT_DIR = PROJECT_ROOT / "output" / "post_images"
 
 # Шрифты лежат в репозитории; путь от корня проекта, не от текущей папки.
@@ -326,16 +343,139 @@ def _apply_disclaimer(
     return shorten_to_limit(caption, STORY_CAPTION_LIMIT), True
 
 
+def _caption_context(draft, values: dict[str, str]) -> str:
+    return "\n".join(
+        [
+            str(getattr(draft, "topic", "") or ""),
+            str(getattr(draft, "title", "") or ""),
+            str(getattr(draft, "text", "") or ""),
+            str(values.get("title", "")),
+            str(values.get("offer", "")),
+            str(values.get("cta", "")),
+        ]
+    )
+
+
+def _shorten_to_sentences(text: str, limit: int) -> str:
+    """Сокращает текст по границам предложений, не оставляя полуфразу.
+
+    Если ни одно целое предложение не помещается — возвращает пустую строку:
+    вызывающая сторона подставит короткий вариант (заголовок/оффер).
+    """
+    value = " ".join(str(text or "").split())
+    if limit <= 0 or not value:
+        return ""
+    if len(value) <= limit:
+        return value
+    sentences = [part for part in re.split(r"(?<=[.!?…])\s+", value) if part]
+    kept = ""
+    for sentence in sentences:
+        candidate = f"{kept} {sentence}".strip()
+        if len(candidate) > limit:
+            break
+        kept = candidate
+    if not kept and sentences and len(sentences[0]) <= limit:
+        kept = sentences[0]
+    return kept
+
+
+def _build_caption(
+    caption: str,
+    *,
+    draft,
+    values: dict[str, str],
+    pieces: tuple[str, ...],
+    context: str = "",
+) -> tuple[str, bool]:
+    """Подпись с приоритетом: дисклеймер → телефон → Telegram → запись.
+
+    Не поместившееся отбрасывается целиком: длина считается по видимому
+    тексту, потому что ссылка записи уходит в сущность ``text_link``.
+    """
+    context_text = (
+        _caption_context(draft, values) + "\n" + str(caption or "") + "\n" + context
+    )
+    needs_disclaimer = (
+        requires_disclaimer(context_text) and SHORT_DISCLAIMER not in caption
+    )
+    selected: list[str] = []
+    for piece in pieces:
+        trial = [
+            *([SHORT_DISCLAIMER] if needs_disclaimer else []),
+            *selected,
+            piece,
+        ]
+        if (
+            STORY_CAPTION_LIMIT - visible_length("\n".join(trial)) - 1
+            < MIN_CAPTION_BODY
+        ):
+            break
+        selected.append(piece)
+    tail = ([SHORT_DISCLAIMER] if needs_disclaimer else []) + selected
+    if not tail:
+        return shorten_to_limit(caption, STORY_CAPTION_LIMIT), False
+    room = STORY_CAPTION_LIMIT - visible_length("\n".join(tail)) - 1
+    body = _shorten_to_sentences(caption, max(0, room)) if room > 0 else ""
+    if not body:
+        # Ни одно целое предложение не помещается: берём короткий вариант
+        # (оффер/заголовок) вместо обрыва на полуфразе.
+        for candidate in (
+            str(values.get("offer", "") or ""),
+            str(values.get("title", "") or ""),
+        ):
+            body = _shorten_to_sentences(candidate, max(0, room))
+            if body:
+                break
+    text = "\n".join(part for part in [body, *tail] if part)
+    # Остаток места отдаём основному тексту, контакты не режем по живому.
+    while body and visible_length(text) > STORY_CAPTION_LIMIT:
+        words = body.split()
+        body = " ".join(words[:-1]).rstrip(" ,;:—–-") if len(words) > 1 else ""
+        text = "\n".join(part for part in [body, *tail] if part)
+    return text, needs_disclaimer
+
+
+def attach_story_contacts(
+    story: StoryText,
+    contacts: Contacts | None,
+    *,
+    context: str = "",
+) -> StoryText:
+    """Возвращает сторис с контактами в подписи (приоритет: телефон и т.д.).
+
+    Нужно для готовых текстов сторис (например, «Свободные окошки»), которые
+    собираются до генерации: на картинку контакты не попадают.
+    """
+    pieces = caption_contact_pieces(contacts)
+    if not pieces:
+        return story
+    values = {"title": story.title, "offer": story.offer, "cta": story.cta}
+    caption, disclaimer_added = _build_caption(
+        story.caption,
+        draft=None,
+        values=values,
+        pieces=pieces,
+        context=context,
+    )
+    return replace(
+        story,
+        caption=caption,
+        disclaimer_added=story.disclaimer_added or disclaimer_added,
+    )
+
+
 def generate_story_text(
     draft,
     *,
     llm: StoryLLM | None = None,
     location_id: str | None = None,
+    contacts: Contacts | None = None,
 ) -> StoryText:
-    """Генерирует тексты сторис: JSON модели, лимиты, дисклеймер.
+    """Генерирует тексты сторис: JSON модели, лимиты, дисклеймер, контакты.
 
     При превышении лимитов один раз просит модель сократить; затем жёстко
-    сокращает по границе слова. Дисклеймер добавляется только в caption.
+    сокращает по границе слова. Дисклеймер и контакты добавляются только в
+    caption (на картинку не выносятся).
     """
     code = location_id or str(getattr(draft, "location_id", "") or "")
     system = STORY_SYSTEM_PROMPT
@@ -371,9 +511,15 @@ def generate_story_text(
         key: shorten_to_limit(values.get(key, ""), limit)
         for key, limit in STORY_LIMITS.items()
     }
-    caption, disclaimer_added = _apply_disclaimer(
-        truncated["caption"], draft=draft, values=truncated
-    )
+    pieces = caption_contact_pieces(contacts)
+    if pieces:
+        caption, disclaimer_added = _build_caption(
+            truncated["caption"], draft=draft, values=truncated, pieces=pieces
+        )
+    else:
+        caption, disclaimer_added = _apply_disclaimer(
+            truncated["caption"], draft=draft, values=truncated
+        )
     return StoryText(
         title=truncated["title"],
         offer=truncated["offer"],
@@ -415,6 +561,7 @@ class StoryLayout:
     safe_bottom: int
     blocks: tuple[StoryTextBlock, ...]
     text_bbox: tuple[int, int, int, int]
+    warnings: tuple[str, ...] = ()
 
     @property
     def overlay_text(self) -> str:
@@ -504,13 +651,167 @@ def _fit_block(
     return min_size, lines
 
 
+def _lines_bounds(
+    draw, lines: list[str], font, line_step: int
+) -> tuple[int, int]:
+    """Верх и низ блока по реальным bbox строк (с выносными элементами)."""
+    tops: list[int] = []
+    bottoms: list[int] = []
+    for index, line in enumerate(lines):
+        bbox = draw.textbbox((0, index * line_step), line, font=font)
+        tops.append(bbox[1])
+        bottoms.append(bbox[3])
+    if not tops:
+        return 0, 0
+    return min(tops), max(bottoms)
+
+
+def _shorten_for_zone(
+    draw,
+    value: str,
+    font_path: Path,
+    *,
+    size: int,
+    max_width: int,
+    max_lines: int,
+    max_height: int,
+) -> tuple[str, int, object, list[str], int]:
+    """Сокращает текст по границе слова, чтобы он влез в зону при кегле ``size``."""
+    words = value.split()
+    while words:
+        words.pop()
+        candidate = (" ".join(words).rstrip(" ,;:—–-") + "…") if words else "…"
+        font = _load_font(font_path, size)
+        lines = _wrap_lines(draw, candidate, font, max_width)
+        ascent, descent = font.getmetrics()
+        top, bottom = _lines_bounds(draw, lines, font, ascent + descent)
+        if len(lines) <= max_lines and bottom - top <= max_height:
+            return candidate, size, font, lines, bottom - top
+    # Даже «…» не влезает целиком: оставляем одну строку, обрезанную по ширине.
+    font = _load_font(font_path, size)
+    kept = ""
+    for char in value:
+        probe = f"{kept}{char}…"
+        if kept and draw.textlength(probe, font=font) > max_width:
+            break
+        kept += char
+    candidate = f"{kept.rstrip(' ,;:—–-')}…" if kept else "…"
+    lines = _wrap_lines(draw, candidate, font, max_width)[:1]
+    ascent, descent = font.getmetrics()
+    top, bottom = _lines_bounds(draw, lines, font, ascent + descent)
+    return candidate, size, font, lines, bottom - top
+
+
+def _fit_zone_block(
+    draw,
+    role: str,
+    text: str,
+    font_path: Path,
+    *,
+    width: int,
+    start_size: int,
+    min_size: int,
+    max_lines: int,
+    step: int,
+    max_height: int,
+    warnings: list[str] | None = None,
+) -> dict | None:
+    """Подбирает кегль и переносы под зону: не ниже минимума и по высоте.
+
+    Если текст не помещается при минимальном кегле, он сокращается по границе
+    слова, а причина попадает в ``warnings`` — текст не теряется молча.
+    """
+    value = " ".join(str(text or "").split())
+    if not value:
+        return None
+    max_width = width - 2 * SIDE_MARGIN
+
+    def measure(
+        candidate: str, size: int
+    ) -> tuple[object, list[str], int]:
+        font = _load_font(font_path, size)
+        lines = _wrap_lines(draw, candidate, font, max_width)
+        ascent, descent = font.getmetrics()
+        top, bottom = _lines_bounds(draw, lines, font, ascent + descent)
+        return font, lines, bottom - top
+
+    size = max(min_size, start_size)
+    font, lines, height = measure(value, size)
+    while (len(lines) > max_lines or height > max_height) and size > min_size:
+        size = max(min_size, size - step)
+        font, lines, height = measure(value, size)
+    if len(lines) > max_lines or height > max_height:
+        value, size, font, lines, height = _shorten_for_zone(
+            draw,
+            value,
+            font_path,
+            size=size,
+            max_width=max_width,
+            max_lines=max_lines,
+            max_height=max_height,
+        )
+        if warnings is not None:
+            warnings.append(
+                f"Блок «{role}» сокращён: текст не помещается в зону "
+                f"при кегле {size}."
+            )
+    if not lines:
+        return None
+    ascent, descent = font.getmetrics()
+    line_step = ascent + descent
+    rel_lines = []
+    rel_boxes = []
+    for index, line in enumerate(lines):
+        y = index * line_step
+        line_width = draw.textlength(line, font=font)
+        x = max(SIDE_MARGIN, int((width - line_width) / 2))
+        bbox = draw.textbbox((x, y), line, font=font)
+        rel_lines.append((line, x, y, font, bbox))
+        rel_boxes.append(bbox)
+    rel_top = min(box[1] for box in rel_boxes)
+    rel_bottom = max(box[3] for box in rel_boxes)
+    return {
+        "role": role,
+        "font_path": font_path,
+        "font_size": size,
+        "lines": rel_lines,
+        "rel_top": rel_top,
+        "height": rel_bottom - rel_top,
+    }
+
+
+def _place_staged(item: dict, top: int, width: int) -> StoryTextBlock:
+    """Ставит подготовленный блок так, чтобы его верх был на ``top``."""
+    shift = top - item["rel_top"]
+    story_lines: list[StoryLine] = []
+    for line_text, x, y, font, bbox in item["lines"]:
+        final_y = y + shift
+        final_bbox = (bbox[0], bbox[1] + shift, bbox[2], bbox[3] + shift)
+        story_lines.append(
+            StoryLine(text=line_text, x=x, y=final_y, bbox=final_bbox)
+        )
+    block_bbox = (
+        min(line.bbox[0] for line in story_lines),
+        min(line.bbox[1] for line in story_lines),
+        max(line.bbox[2] for line in story_lines),
+        max(line.bbox[3] for line in story_lines),
+    )
+    return StoryTextBlock(
+        role=item["role"],
+        font_path=item["font_path"],
+        font_size=item["font_size"],
+        lines=tuple(story_lines),
+        bbox=block_bbox,
+    )
+
+
 def compute_story_layout(
     story: StoryText,
     *,
     width: int = STORY_WIDTH,
     height: int = STORY_HEIGHT,
 ) -> StoryLayout:
-    """Раскладывает title/offer/cta: заголовок максимум в 2 строки."""
+    """Раскладывает title/offer/cta по зонам: центр 700–1230 остаётся чистым."""
     _require_fonts()
     from PIL import Image, ImageDraw
 
@@ -520,96 +821,76 @@ def compute_story_layout(
     content_width = width - 2 * SIDE_MARGIN
     safe_top = SAFE_MARGIN_TOP
     safe_bottom = height - SAFE_MARGIN_BOTTOM
+    warnings: list[str] = []
 
-    specs = (
-        ("title", story.title, bold_path, 120, 24, 2, 4),
-        ("offer", story.offer, regular_path, 64, 24, 4, 4),
-        ("cta", story.cta, regular_path, 52, 24, 2, 2),
+    title_stage = _fit_zone_block(
+        draw,
+        "title",
+        story.title,
+        bold_path,
+        width=width,
+        start_size=120,
+        min_size=STORY_MIN_FONT_SIZE,
+        max_lines=2,
+        step=4,
+        max_height=STORY_TITLE_BOTTOM - STORY_TITLE_TOP,
+        warnings=warnings,
     )
-
-    staged = []
-    for role, text, font_path, start, minimum, max_lines, step in specs:
-        if not str(text or "").strip():
-            continue
-        size, lines = _fit_block(
-            draw,
-            text,
-            font_path=font_path,
-            max_width=content_width,
-            start_size=start,
-            min_size=minimum,
-            max_lines=max_lines,
-            step=step,
-        )
-        if not lines:
-            continue
-        font = _load_font(font_path, size)
-        ascent, descent = font.getmetrics()
-        line_step = ascent + descent
-        rel_lines = []
-        rel_boxes = []
-        for index, line in enumerate(lines):
-            y = index * line_step
-            line_width = draw.textlength(line, font=font)
-            x = max(SIDE_MARGIN, int((width - line_width) / 2))
-            bbox = draw.textbbox((x, y), line, font=font)
-            rel_lines.append((line, x, y, font, bbox))
-            rel_boxes.append(bbox)
-        rel_top = min(box[1] for box in rel_boxes)
-        rel_bottom = max(box[3] for box in rel_boxes)
-        staged.append(
-            {
-                "role": role,
-                "font_path": font_path,
-                "font_size": size,
-                "lines": rel_lines,
-                "rel_top": rel_top,
-                "height": rel_bottom - rel_top,
-            }
-        )
-
-    gaps = {"title": 0, "offer": 48, "cta": 56}
-    total_height = 0
-    for index, item in enumerate(staged):
-        if index:
-            total_height += gaps.get(item["role"], 48)
-        total_height += item["height"]
-    available = max(1, safe_bottom - safe_top)
-    cursor = safe_top + max(0, (available - total_height) // 2)
+    bottom_available = STORY_BOTTOM_BOTTOM - STORY_BOTTOM_TOP
+    offer_stage = _fit_zone_block(
+        draw,
+        "offer",
+        story.offer,
+        regular_path,
+        width=width,
+        start_size=64,
+        min_size=STORY_MIN_FONT_SIZE,
+        max_lines=4,
+        step=4,
+        max_height=max(1, bottom_available - OFFER_GAP - 2 * STORY_MIN_FONT_SIZE),
+        warnings=warnings,
+    )
+    cta_stage = _fit_zone_block(
+        draw,
+        "cta",
+        story.cta,
+        regular_path,
+        width=width,
+        start_size=52,
+        min_size=STORY_MIN_FONT_SIZE,
+        max_lines=2,
+        step=2,
+        max_height=max(
+            1,
+            bottom_available
+            - OFFER_GAP
+            - (offer_stage["height"] if offer_stage else 0),
+        ),
+        warnings=warnings,
+    )
+    staged = [item for item in (title_stage, offer_stage, cta_stage) if item]
 
     blocks: list[StoryTextBlock] = []
-    for index, item in enumerate(staged):
-        if index:
-            cursor += gaps.get(item["role"], 48)
-        shift = cursor - item["rel_top"]
-        story_lines: list[StoryLine] = []
-        for line_text, x, y, font, bbox in item["lines"]:
-            final_y = y + shift
-            final_bbox = (
-                bbox[0],
-                bbox[1] + shift,
-                bbox[2],
-                bbox[3] + shift,
-            )
-            story_lines.append(
-                StoryLine(text=line_text, x=x, y=final_y, bbox=final_bbox)
-            )
-        block_bbox = (
-            min(line.bbox[0] for line in story_lines),
-            min(line.bbox[1] for line in story_lines),
-            max(line.bbox[2] for line in story_lines),
-            max(line.bbox[3] for line in story_lines),
+    if title_stage is not None:
+        blocks.append(_place_staged(title_stage, STORY_TITLE_TOP, width))
+    bottom_items = [item for item in (offer_stage, cta_stage) if item]
+    if bottom_items:
+        total = sum(item["height"] for item in bottom_items) + OFFER_GAP * (
+            len(bottom_items) - 1
         )
-        blocks.append(
-            StoryTextBlock(
-                role=item["role"],
-                font_path=item["font_path"],
-                font_size=item["font_size"],
-                lines=tuple(story_lines),
-                bbox=block_bbox,
+        cursor = STORY_BOTTOM_BOTTOM - total
+        if cursor < STORY_BOTTOM_TOP:
+            # Нижняя зона не резиновая: выше 1250 текст не поднимаем.
+            warnings.append(
+                "Нижняя зона переполнена: оффер и призыв не помещаются "
+                "между 1250 и 1670."
             )
-        )
-        cursor = block_bbox[3]
+            cursor = STORY_BOTTOM_TOP
+        for index, item in enumerate(bottom_items):
+            if index:
+                cursor += OFFER_GAP
+            blocks.append(_place_staged(item, cursor, width))
+            cursor += item["height"]
 
     if not blocks:
         empty = (SIDE_MARGIN, safe_top, SIDE_MARGIN, safe_top)
@@ -620,6 +901,7 @@ def compute_story_layout(
             safe_bottom=safe_bottom,
             blocks=(),
             text_bbox=empty,
+            warnings=tuple(warnings),
         )
     text_bbox = (
         min(block.bbox[0] for block in blocks),
@@ -634,6 +916,7 @@ def compute_story_layout(
         safe_bottom=safe_bottom,
         blocks=tuple(blocks),
         text_bbox=text_bbox,
+        warnings=tuple(warnings),
     )
 
 
@@ -646,10 +929,15 @@ class StoryImage:
     height: int
     background: Path
     layout: StoryLayout
+    brand_applied: str = ""
 
     @property
     def overlay_text(self) -> str:
         return self.layout.overlay_text
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        return self.layout.warnings
 
 
 def next_story_path(
@@ -691,59 +979,170 @@ def _fit_background(
         return image.copy()
 
 
+def _luminance_stats(image, box) -> tuple[float, float]:
+    """Средняя яркость и дисперсия фона под текстовым блоком."""
+    from PIL import ImageStat
+
+    left = max(0, int(box[0]))
+    top = max(0, int(box[1]))
+    right = min(image.width, int(box[2]))
+    bottom = min(image.height, int(box[3]))
+    if right <= left or bottom <= top:
+        return 128.0, 0.0
+    crop = image.crop((left, top, right, bottom)).convert("L")
+    stats = ImageStat.Stat(crop)
+    return float(stats.mean[0]), float(stats.stddev[0])
+
+
+def scrim_alpha_for(mean: float, spread: float) -> int:
+    """Сила скрима: светлый и пёстрый фон — сильнее, но не больше 70%."""
+    alpha = SCRIM_MIN_ALPHA
+    if mean > 120:
+        alpha += int(
+            (mean - 120) / (255 - 120) * (SCRIM_MAX_ALPHA - SCRIM_MIN_ALPHA)
+        )
+    if spread > 35:
+        alpha += min(24, int((spread - 35) / 2))
+    return int(max(SCRIM_MIN_ALPHA, min(SCRIM_MAX_ALPHA, alpha)))
+
+
+def text_style_for(mean: float, spread: float) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int] | None]:
+    """Белый текст с тенью; тёмный — только на очень светлом ровном фоне."""
+    if mean >= LIGHT_BACKGROUND and spread <= LIGHT_BACKGROUND_SPREAD:
+        return (35, 35, 35, 255), None
+    return (255, 255, 255, 255), (0, 0, 0, 200)
+
+
+def _draw_gradient(draw, *, width: int, top: int, bottom: int, alpha_top: int, alpha_bottom: int) -> None:
+    """Вертикальный градиент скрима от alpha_top к alpha_bottom."""
+    height = max(0, bottom - top)
+    if not height:
+        return
+    for offset in range(height):
+        ratio = offset / height
+        alpha = int(alpha_top + (alpha_bottom - alpha_top) * ratio)
+        draw.line(
+            [(0, top + offset), (width, top + offset)], fill=(0, 0, 0, alpha)
+        )
+
+
+def _draw_scrim(image, layout: StoryLayout, overlay) -> None:
+    """Скрим под верхним и нижним блоками; центр (700–1230) не трогаем."""
+    from PIL import ImageDraw
+
+    draw = ImageDraw.Draw(overlay)
+    top_blocks = [block for block in layout.blocks if block.role == "title"]
+    bottom_blocks = [block for block in layout.blocks if block.role != "title"]
+    if top_blocks:
+        bbox = top_blocks[0].bbox
+        mean, spread = _luminance_stats(image, bbox)
+        alpha = scrim_alpha_for(mean, spread)
+        solid_bottom = min(STORY_TITLE_BOTTOM, bbox[3] + 32)
+        # Плавный вход сверху: резкая кромка полосы на y=250 не нужна.
+        ramp = max(24, int((solid_bottom - layout.safe_top) * 0.25))
+        ramp_top = max(0, layout.safe_top - ramp)
+        _draw_gradient(
+            draw,
+            width=layout.width,
+            top=ramp_top,
+            bottom=layout.safe_top + ramp,
+            alpha_top=0,
+            alpha_bottom=alpha,
+        )
+        draw.rectangle(
+            [0, layout.safe_top + ramp, layout.width, solid_bottom],
+            fill=(0, 0, 0, alpha),
+        )
+        _draw_gradient(
+            draw,
+            width=layout.width,
+            top=solid_bottom,
+            bottom=STORY_TITLE_BOTTOM,
+            alpha_top=alpha,
+            alpha_bottom=0,
+        )
+    if bottom_blocks:
+        bbox = (
+            min(block.bbox[0] for block in bottom_blocks),
+            min(block.bbox[1] for block in bottom_blocks),
+            max(block.bbox[2] for block in bottom_blocks),
+            max(block.bbox[3] for block in bottom_blocks),
+        )
+        mean, spread = _luminance_stats(image, bbox)
+        alpha = scrim_alpha_for(mean, spread)
+        _draw_gradient(
+            draw,
+            width=layout.width,
+            top=STORY_CENTER_BOTTOM,
+            bottom=min(STORY_BOTTOM_TOP, max(STORY_CENTER_BOTTOM + 1, bbox[1] - 32)),
+            alpha_top=0,
+            alpha_bottom=alpha,
+        )
+        # Плавный выход снизу: резкая кромка полосы на y=1670 не нужна.
+        bottom_ramp = max(24, int((layout.safe_bottom - STORY_BOTTOM_TOP) * 0.2))
+        solid_end = max(STORY_BOTTOM_TOP + 1, layout.safe_bottom - bottom_ramp)
+        draw.rectangle(
+            [0, STORY_BOTTOM_TOP, layout.width, solid_end],
+            fill=(0, 0, 0, alpha),
+        )
+        _draw_gradient(
+            draw,
+            width=layout.width,
+            top=solid_end,
+            bottom=layout.safe_bottom,
+            alpha_top=alpha,
+            alpha_bottom=0,
+        )
+
+
 def render_story_image(
     background: Path | str,
     story: StoryText,
     *,
     output_dir: Path | str | None = None,
     publication_id: str = "",
+    location_id: str = "",
+    brand: bool = True,
 ) -> StoryImage:
-    """Накладывает текст на фон (1080×1920) и сохраняет картинку сторис."""
+    """Накладывает текст на фон (1080×1920) и сохраняет картинку сторис.
+
+    ``brand=False`` — макет из медиабанка уже брендирован, второй логотип
+    не накладывается.
+    """
     _require_fonts()
     layout = compute_story_layout(story)
     from PIL import Image, ImageDraw
 
     canvas = _fit_background(background, width=layout.width, height=layout.height)
     overlay = Image.new("RGBA", (layout.width, layout.height), (0, 0, 0, 0))
+    _draw_scrim(canvas, layout, overlay)
     draw = ImageDraw.Draw(overlay)
-
-    # Полупрозрачная подложка под весь текст в пределах безопасных полей.
-    padding = 32
-    x0 = max(SIDE_MARGIN // 2, layout.text_bbox[0] - padding)
-    y0 = max(layout.safe_top, layout.text_bbox[1] - padding)
-    x1 = min(layout.width - SIDE_MARGIN // 2, layout.text_bbox[2] + padding)
-    y1 = min(layout.safe_bottom, layout.text_bbox[3] + padding)
-    draw.rounded_rectangle(
-        [x0, y0, x1, y1], radius=40, fill=(0, 0, 0, 135)
-    )
-
-    # CTA — на плашке.
-    for block in layout.blocks:
-        if block.role != "cta":
-            continue
-        plate_pad = 22
-        draw.rounded_rectangle(
-            [
-                max(0, block.bbox[0] - plate_pad),
-                max(layout.safe_top, block.bbox[1] - plate_pad),
-                min(layout.width, block.bbox[2] + plate_pad),
-                min(layout.safe_bottom, block.bbox[3] + plate_pad),
-            ],
-            radius=26,
-            fill=(255, 255, 255, 235),
-        )
 
     for block in layout.blocks:
         font = _load_font(Path(block.font_path), block.font_size)
-        color = (
-            (35, 35, 35, 255)
-            if block.role == "cta"
-            else (255, 255, 255, 255)
-        )
+        mean, spread = _luminance_stats(canvas, block.bbox)
+        color, shadow = text_style_for(mean, spread)
+        stroke = 2 if color[0] > 200 else 0
         for line in block.lines:
-            draw.text((line.x, line.y), line.text, font=font, fill=color)
+            if shadow:
+                draw.text(
+                    (line.x + 3, line.y + 3), line.text, font=font, fill=shadow
+                )
+            draw.text(
+                (line.x, line.y),
+                line.text,
+                font=font,
+                fill=color,
+                stroke_width=stroke,
+                stroke_fill=(0, 0, 0, 120) if stroke else None,
+            )
 
     result = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+    brand_applied = ""
+    if location_id and brand:
+        from .branding import paste_brand
+
+        result, brand_applied = paste_brand(result, location_id, kind="story")
     target = next_story_path(
         publication_id or "story", images_dir=output_dir
     )
@@ -755,6 +1154,7 @@ def render_story_image(
         height=layout.height,
         background=Path(background),
         layout=layout,
+        brand_applied=brand_applied,
     )
 
 

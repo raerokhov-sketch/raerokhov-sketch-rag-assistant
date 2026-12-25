@@ -1,5 +1,6 @@
 """Вторая точка салона: профиль, прайс, частота, меню и тексты."""
 
+from dataclasses import replace
 from datetime import date
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from rag_assistant.knowledge.locations import (
     LOCATION_TK_BB,
     LOCATION_TK_BL,
     LOCATION_TK_SHARED,
+    LOCATION_ZH_L,
 )
 from rag_assistant.knowledge.search import KnowledgeHit
 
@@ -107,10 +109,17 @@ def test_both_salon_branches_use_salon_cadence():
     assert len(build_schedule(LOCATION_TK_BL, monday, 7)) == 7
 
 
-def test_free_slots_only_for_babushkinskaya():
+def test_free_slots_for_babushkinskaya_and_belyaevo():
     monday = date(2026, 12, 21)
-    assert len(build_free_slots(LOCATION_TK_BB, monday, 3)) == 3
-    assert build_free_slots(LOCATION_TK_BL, monday, 3) == []
+    babushkinskaya = build_free_slots(LOCATION_TK_BB, monday, 3)
+    belyaevo = build_free_slots(LOCATION_TK_BL, monday, 3)
+    assert len(babushkinskaya) == 3
+    assert belyaevo == [
+        replace(slot, location_id=LOCATION_TK_BL) for slot in babushkinskaya
+    ]
+    # Формат недоступен Жидкому хлебу и другим локациям.
+    assert build_free_slots(LOCATION_ZH_L, monday, 3) == []
+    assert build_free_slots("UNKNOWN", monday, 3) == []
 
 
 def test_branches_do_not_mix_in_one_post():

@@ -897,7 +897,8 @@ def build_free_slots(
     """Ежедневный формат «Свободные окошки» — только для салона.
 
     Не заменяет обычные публикации: строки добавляются к плану отдельно
-    и не входят в недельную частоту 7 публикаций.
+    и не входят в недельную частоту 7 публикаций. Список локаций для строк
+    плана единый — ``FREE_SLOTS_LOCATIONS`` (Бабушкинская и Беляево).
     """
     if location_id not in FREE_SLOTS_LOCATIONS:
         return []
@@ -920,7 +921,7 @@ def build_free_slots(
 
 
 def validate_free_slots_plan(slots: list[PlanSlot], location_id: str, days: int) -> list[Issue]:
-    """Свободные окошки обязательны каждый день и только для салона."""
+    """Свободные окошки обязательны каждый день для локаций формата."""
     if location_id not in FREE_SLOTS_LOCATIONS:
         return []
     free_slots = [slot for slot in slots if slot.kind == KIND_FREE_SLOTS]

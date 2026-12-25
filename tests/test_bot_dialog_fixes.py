@@ -3266,9 +3266,11 @@ class ScheduleQuestionBotTests(unittest.TestCase):
             patch.object(
                 schedule_module,
                 "branch_for_location",
-                lambda location_id, path=None: {"TK": "183947"}.get(
-                    str(location_id or "")
-                ),
+                lambda location_id, path=None: {
+                    "TK": "183947",
+                    "TK_BB": "183947",
+                    "TK_BL": "99817",
+                }.get(str(location_id or "")),
             )
         )
         return stack
@@ -3337,14 +3339,22 @@ class ScheduleQuestionBotTests(unittest.TestCase):
         with _freeze_today(FROZEN_EVENING_MSK), _env(), self._schedule_env(
             self._data()
         ):
-            messages = bot.handle(
+            ask = bot.handle(
                 _msg("Есть свободные окна в Точке Красоты на завтра?")
             )
+            session = bot._sessions.get(CHAT_ID)
+            # Сессия не переключается молча на общий код TK: у «Точки Красоты»
+            # две локации, поэтому бренд без филиала уточняется одной кнопкой.
+            self.assertEqual(session.location_id, "ZH_L")
+            self.assertIn("Уточните", ask[0].text)
+            self.assertIn("loc:TK_BB", str(ask[0].reply_markup))
+            self.assertIn("loc:TK_BL", str(ask[0].reply_markup))
+            messages = bot.handle(_cb("loc:TK_BB"))
 
         texts = "\n".join(message.text for message in messages)
-        self.assertIn(self.HEADER, texts)
-        session = bot._sessions.get(CHAT_ID)
-        self.assertEqual(session.location_id, "ZH_L")
+        # Ответ по расписанию — временами начала, без интервалов.
+        self.assertIn("Карина: 10:00", texts)
+        self.assertNotIn("10:00–11:00", texts)
         self.assertEqual(generator.calls, [])
 
     def test_question_does_not_overwrite_open_deferred_request(self) -> None:

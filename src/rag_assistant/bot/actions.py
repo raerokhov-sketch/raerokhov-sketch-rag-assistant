@@ -20,6 +20,12 @@ VISUAL_DRAFT_BUTTONS: tuple[tuple[str, str], ...] = (
 VISUAL_RESTART_BUTTON: tuple[str, str] = ("🔄 Начать заново", "visual:restart")
 VISUAL_CHANGE_BUTTON: tuple[str, str] = ("Изменить", "visual:change")
 VISUAL_KEEP_BUTTON: tuple[str, str] = ("Оставить", "visual:keep")
+# Генерация картинки недоступна (402, сеть, таймаут): три понятных варианта.
+VISUAL_FALLBACK_BUTTONS: tuple[tuple[str, str], ...] = (
+    ("🖼 Карточка без фото", "visual:plain"),
+    ("🗂 Из медиабанка", "visual:bank_only"),
+    ("🚫 Без картинки", "visual:none"),
+)
 
 # Строка формата на карточке готового черновика (пункт 6.1).
 POST_FORMAT_BUTTONS: tuple[tuple[str, str], ...] = (
@@ -48,12 +54,18 @@ VISUAL_DRAFT_ACTIONS = {
     "visual:generate": "generate",
     "visual:another": "another",
 }
+VISUAL_FALLBACK_ACTIONS = {
+    "visual:plain": "plain",
+    "visual:bank_only": "bank_only",
+    "visual:none": "none",
+}
 VISUAL_RESTART_ACTION = "restart"
 VISUAL_CHANGE_ACTION = "change"
 VISUAL_KEEP_ACTION = "keep"
 VISUAL_ACTIONS = {
     **VISUAL_CHOICE_ACTIONS,
     **VISUAL_DRAFT_ACTIONS,
+    **VISUAL_FALLBACK_ACTIONS,
     VISUAL_RESTART_BUTTON[1]: VISUAL_RESTART_ACTION,
     VISUAL_CHANGE_BUTTON[1]: VISUAL_CHANGE_ACTION,
     VISUAL_KEEP_BUTTON[1]: VISUAL_KEEP_ACTION,

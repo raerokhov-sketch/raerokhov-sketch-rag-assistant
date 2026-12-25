@@ -22,7 +22,11 @@ from datetime import date, time, timedelta
 from pathlib import Path
 
 from ..config import PROJECT_ROOT
-from ..knowledge.locations import FREE_SLOTS_LOCATIONS, hashtag_allowed_for
+from ..knowledge.locations import (
+    FREE_SLOTS_LOCATIONS,
+    hashtag_allowed_for,
+)
+from .contacts import profile_lines
 from .drafts import POST_SOURCE_MODE_PLAN, PostDraft
 from .entities import normalize_name
 from .facts import Facts
@@ -407,26 +411,8 @@ def windows_block(selection: FreeSlotsSelection) -> str:
 
 
 def _profile_lines(facts: Facts | None) -> list[str]:
-    if facts is None:
-        return []
-    profile = facts.profile or {}
-    lines: list[str] = []
-    address = str(profile.get("address", "")).strip()
-    if address:
-        lines.append(f"Адрес: {address}.")
-    parts: list[str] = []
-    phone = str(profile.get("phone", "")).strip()
-    if phone:
-        parts.append(f"по телефону {phone}")
-    telegram = str(profile.get("telegram", "")).strip()
-    if telegram:
-        parts.append(f"в Telegram {telegram}")
-    booking = str(profile.get("booking_url", "")).strip()
-    if booking:
-        parts.append(f"через онлайн-запись {booking}")
-    if parts:
-        lines.append("Записаться можно " + ", ".join(parts) + ".")
-    return lines
+    """Адрес и способы записи из профиля (общий код в ``content.contacts``)."""
+    return profile_lines(facts)
 
 
 def build_free_slots_text(
@@ -474,10 +460,16 @@ def build_free_slots_draft(
     platform: str = "Telegram",
     min_chars: int = MIN_TEXT_CHARS,
 ) -> PostDraft | None:
-    """Собирает черновик «Свободные окошки»; без окон возвращает ``None``."""
+    """Собирает черновик «Свободные окошки»; без окон возвращает ``None``.
+
+    Отчёт по занятости (``data/free_slots/schedule.json``) ведётся только по
+    Бабушкинской (TK/TK_BB); Беляево строит пост из таблицы расписания
+    (``free_slots_schedule``). Список локаций формата единый —
+    ``FREE_SLOTS_LOCATIONS``.
+    """
     if location_id not in FREE_SLOTS_LOCATIONS:
         raise ValueError(
-            "Свободные окошки формируются только для локации Бабушкинской."
+            "Свободные окошки формируются только для локаций «Точка Красоты»."
         )
     selection = select_free_windows(today_report, tomorrow_report)
     if not selection.has_windows:

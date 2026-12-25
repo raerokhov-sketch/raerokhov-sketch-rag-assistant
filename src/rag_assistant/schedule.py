@@ -108,6 +108,7 @@ class MasterDay:
     workload: float | None = None
     free_windows: tuple[FreeWindow, ...] = ()
     source_row: int = 0
+    position: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,7 @@ class MasterWindows:
 
     master: str
     windows: tuple[FreeWindow, ...] = ()
+    position: str = ""
 
 
 @dataclass(frozen=True)
@@ -289,6 +291,7 @@ _COLUMN_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("branch", ("филиал",)),
     ("date", ("дата",)),
     ("master", ("мастер",)),
+    ("position", ("должность",)),
     ("work_intervals", ("рабочие интервалы", "рабочий интервал")),
     ("available", ("доступно",)),
     ("busy", ("занято",)),
@@ -386,6 +389,7 @@ def parse_schedule_rows(
                 workload=workload,
                 free_windows=windows,
                 source_row=number,
+                position=" ".join(str(cell("position") or "").split()),
             )
         )
     return tuple(records), tuple(warnings)
@@ -836,7 +840,13 @@ def get_free_windows(
             if min_minutes is not None and clipped.minutes < min_minutes:
                 continue
             windows.append(clipped)
-        result.append(MasterWindows(master=record.master, windows=tuple(windows)))
+        result.append(
+            MasterWindows(
+                master=record.master,
+                windows=tuple(windows),
+                position=record.position,
+            )
+        )
     return tuple(result)
 
 

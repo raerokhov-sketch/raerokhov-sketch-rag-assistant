@@ -12,6 +12,7 @@ from ..config import CHAT_MODEL, create_openai_client
 from ..knowledge.locations import ZH_LOCATIONS
 from ..knowledge.manifest import load_manifest
 from .calendar import sanitize_season
+from .contacts import append_contact_block, contacts_from_profile
 from .dates import project_today
 from .drafts import PostDraft
 from .duplicates import (
@@ -1023,6 +1024,15 @@ class ContentAssistant:
         )
         status = STATUS_FIX if requires_fix else STATUS_READY
         text = fixed_text
+        if mode in {"post", "quick", "draft"}:
+            # Контакты — только из таблицы профиля, модель их не придумывает.
+            text, contacts_added = append_contact_block(
+                text, contacts_from_profile(location_id, facts.profile)
+            )
+            if contacts_added:
+                extra_fixes.append(
+                    "добавлен контактный блок из профиля локации"
+                )
         if mode == "post" and status == STATUS_READY and "Готов к проверке" not in text:
             text = f"{text}\n\nСтатус: {STATUS_READY}"
         return Reply(

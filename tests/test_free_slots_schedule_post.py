@@ -269,8 +269,8 @@ def test_text_request_builds_post_from_schedule(bot_env, monkeypatch):
 
     assert "Черновик поста" in texts
     assert "Свободные окошки на 18.12" in texts
-    assert "Карина: 10:00–11:00, 12:00–22:00" in texts
-    assert "Ляля: 10:00–18:00" in texts
+    assert "Карина: 10:00, 12:00, 18:00, 21:00" in texts
+    assert "Ляля: 10:00, 13:00, 16:00" in texts
     assert "Ахметханова" not in texts
     assert "Вера" not in texts
     assert "Чужая" not in texts
@@ -454,7 +454,11 @@ def test_past_and_short_windows_are_hidden(monkeypatch):
     text = slots_post.build_schedule_slots_text(slots, facts=facts_tk())
     assert "10:00–11:00" not in text
     assert "11:45" not in text
-    assert "13:20–22:00" in text
+    # Показываются времена начала записи, а не интервалы до 22:00.
+    assert "13:20" in text
+    assert "16:20" in text
+    assert "19:20" in text
+    assert "22:00" not in text.split("Часы работы")[0]
     assert "По данным на 12:00" in text
     assert len(text) >= 200
 
@@ -552,7 +556,7 @@ def test_schedule_post_passes_quality_gate(monkeypatch):
 
 def test_no_more_than_five_windows_per_master():
     windows = tuple(
-        schedule_module.FreeWindow(600 + index * 60, 630 + index * 60)
+        schedule_module.FreeWindow(600 + index * 60, 660 + index * 60)
         for index in range(6)
     )
     masters = (
@@ -563,9 +567,14 @@ def test_no_more_than_five_windows_per_master():
     )
 
     block = slots_post.windows_block(slots)
+    lines = block.splitlines()
 
-    assert block.startswith("Карина: ")
+    assert lines[0] == "Сегодня, 18 декабря:"
+    assert lines[1].startswith("Карина: ")
     assert "Петрова" not in block
-    assert block.count("–") == 5
-    assert block.endswith("и другие")
+    # Интервалов и «и другие» в новом формате нет; вариантов не больше лимита.
+    assert "–" not in block and "и другие" not in block
+    starts = lines[1].split(": ", 1)[1].split(", ")
+    assert len(starts) == slots_post.display.MAX_WINDOWS
+    assert all(len(value) == 5 and value[2] == ":" for value in starts)
 

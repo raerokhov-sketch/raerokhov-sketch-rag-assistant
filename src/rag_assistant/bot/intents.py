@@ -14,6 +14,7 @@ from ..knowledge.locations import (
     LOCATION_TK_BL,
     LOCATION_ZH_L,
     LOCATION_ZH_S,
+    place_mentions,
 )
 from .actions import is_visual_request
 
@@ -88,18 +89,16 @@ def _first_index(normalized: str, markers: tuple[str, ...]) -> int | None:
 def _location_mentions(normalized: str) -> list[tuple[int, str | None, bool]]:
     """Все упоминания локаций во фразе: (позиция, id локации, неоднозначность)."""
     mentions: list[tuple[int, str | None, bool]] = []
-    l_position = _first_index(normalized, ("лукьянов",))
-    if l_position is not None:
-        mentions.append((l_position, LOCATION_ZH_L, False))
-    s_position = _first_index(normalized, ("скрипов",))
-    if s_position is not None:
-        mentions.append((s_position, LOCATION_ZH_S, False))
-    bl_position = _first_index(normalized, TK_BL_LOCATION_MARKERS)
-    if bl_position is not None:
-        mentions.append((bl_position, LOCATION_TK_BL, False))
-    bb_position = _first_index(normalized, TK_BB_LOCATION_MARKERS)
-    if bb_position is not None:
-        mentions.append((bb_position, LOCATION_TK_BB, False))
+    # Названия точек в любом падеже («для Беляева», «Бабушкинской»,
+    # «Менжинского», «Миклухо-Маклая») — по основам из knowledge.locations.
+    for position, code in place_mentions(normalized):
+        mentions.append((position, code, False))
+    yzao_position = _first_index(normalized, ("юзао",))
+    if yzao_position is not None:
+        mentions.append((yzao_position, LOCATION_TK_BL, False))
+    svao_position = _first_index(normalized, ("свао",))
+    if svao_position is not None:
+        mentions.append((svao_position, LOCATION_TK_BB, False))
     ambiguous_position = _first_index(normalized, ZH_AMBIGUITY_MARKERS)
     if ambiguous_position is not None:
         mentions.append((ambiguous_position, None, True))

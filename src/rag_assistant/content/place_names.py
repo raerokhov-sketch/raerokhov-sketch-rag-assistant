@@ -56,6 +56,40 @@ _SALON_ADDRESS_TAILS = {
         r"^\s*,?\s*(?:ул\.?\s*)?Миклухо[-\s]?Маклая\s*,?\s*18", re.IGNORECASE
     ),
 }
+# Адрес своей точки сразу после названия с предлогом: «на …», «по адресу …»,
+# «, …», «— …». Такой хвост поглощается каноническим названием (без дубля).
+_ADDRESS_MERGE_PREFIX = (
+    r"(?:\s*,?\s*(?:на|по\s+адресу|по)\s+|\s*[—–-]\s*|\s*,\s*)"
+)
+_SALON_ADDRESS_MERGES = {
+    LOCATION_TK: re.compile(
+        _ADDRESS_MERGE_PREFIX + r"(?:ул\.?\s*)?Менжинского\s*,?\s*27",
+        re.IGNORECASE,
+    ),
+    LOCATION_TK_BB: re.compile(
+        _ADDRESS_MERGE_PREFIX + r"(?:ул\.?\s*)?Менжинского\s*,?\s*27",
+        re.IGNORECASE,
+    ),
+    LOCATION_TK_BL: re.compile(
+        _ADDRESS_MERGE_PREFIX
+        + r"(?:ул\.?\s*)?Миклухо[-\s]?Маклая\s*,?\s*18(?:\s*,?\s*к\.?\s*3)?",
+        re.IGNORECASE,
+    ),
+}
+# Адрес своей точки ДО названия: «на Миклухо-Маклая 18к3 в …».
+_SALON_ADDRESS_BEFORE = {
+    LOCATION_TK: re.compile(
+        r"(?:ул\.?\s*)?Менжинского\s*,?\s*27\s*,?\s*(?:в|во|на)?\s*$", re.IGNORECASE
+    ),
+    LOCATION_TK_BB: re.compile(
+        r"(?:ул\.?\s*)?Менжинского\s*,?\s*27\s*,?\s*(?:в|во|на)?\s*$", re.IGNORECASE
+    ),
+    LOCATION_TK_BL: re.compile(
+        r"(?:ул\.?\s*)?Миклухо[-\s]?Маклая\s*,?\s*18(?:\s*,?\s*к\.?\s*3)?"
+        r"\s*,?\s*(?:в|во|на)?\s*$",
+        re.IGNORECASE,
+    ),
+}
 _ZH_NAME = re.compile(
     r"(?<![а-яa-z])жидк[а-яё]*\s+хлеб[а-яё]*"
     r"(?:\s*[—–-]\s*|\s+)(лукьянов[а-яё]*|скрипов[а-яё]*|общ[а-яё]*\s+ассортимент)",
@@ -85,12 +119,27 @@ def canonicalize_place_names(
 
     if is_salon_location(code) or code == LOCATION_TK_SHARED:
         own_tail = _SALON_ADDRESS_TAILS.get(code)
+        own_merge = _SALON_ADDRESS_MERGES.get(code)
+        own_before = _SALON_ADDRESS_BEFORE.get(code)
         pieces: list[str] = []
         position = 0
         for match in _TK_NAME.finditer(value):
             pieces.append(value[position : match.start()])
             tail = value[match.end() : match.end() + 64]
-            if own_tail is None or own_tail.match(tail):
+            merged = own_merge.match(tail) if own_merge else None
+            if merged is not None:
+                # «Точке Красоты на Миклухо-Маклая 18к3» → адрес поглощается.
+                pieces.append(canonical)
+                position = match.end() + merged.end()
+                fixes.append(
+                    f"«{value[match.start():position]}» заменено на «{canonical}»"
+                )
+                continue
+            before = value[max(0, match.start() - 48) : match.start()]
+            if own_before is not None and own_before.search(before):
+                # Адрес уже стоит перед названием — второй раз не добавляем.
+                replacement = SALON_BASE_NAME
+            elif own_tail is None or own_tail.match(tail):
                 # Брендовый код или адрес своей точки уже в тексте.
                 replacement = SALON_BASE_NAME
             else:

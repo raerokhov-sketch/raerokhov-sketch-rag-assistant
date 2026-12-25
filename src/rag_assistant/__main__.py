@@ -411,7 +411,10 @@ def main() -> None:
     parser.add_argument(
         "--free-slots",
         action="store_true",
-        help="generate-post: собрать «Свободные окошки» из отчёта по занятости",
+        help=(
+            "generate-post: собрать «Свободные окошки»: Бабушкинская — "
+            "отчёт по занятости, Беляево — таблица расписания"
+        ),
     )
     parser.add_argument(
         "--date",
@@ -421,7 +424,10 @@ def main() -> None:
     parser.add_argument(
         "--schedule",
         default="",
-        help="путь к JSON отчёта по занятости (по умолчанию data/free_slots/schedule.json)",
+        help=(
+            "путь к JSON отчёта по занятости для Бабушкинской "
+            "(по умолчанию data/free_slots/schedule.json)"
+        ),
     )
     args = parser.parse_args()
     if args.mode == "registry-check":

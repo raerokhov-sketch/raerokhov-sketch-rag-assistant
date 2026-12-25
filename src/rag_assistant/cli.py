@@ -4,6 +4,8 @@ import logging
 
 from .ingestion import get_index_freshness
 
+logger = logging.getLogger(__name__)
+
 REINGEST_HINT = "Запустите: python -m rag_assistant ingest"
 TELEMETRY_LOGGER = "chromadb.telemetry.product.posthog"
 
@@ -73,6 +75,7 @@ def _recent_publications(writer, location_id: str):
 
         return load_recent_publications(writer, location_id, days=30)
     except Exception:
+        logger.warning("Недавние публикации недоступны.", exc_info=True)
         return []
 
 
@@ -142,10 +145,34 @@ def run_generate_post(
         print(f"Не удалось сгенерировать пост: {exc}")
         return None
     path = _draft_path(draft.publication_id)
+    output_text = draft.text
+    try:
+        # Контакты — только из профиля локации (пункт В2, запуск 10).
+        from dataclasses import replace as _replace
+
+        from .content.contacts import append_contact_block, contacts_from_profile
+        from .content.drafts import save_post_draft as _save
+        from .content.facts import collect_facts
+
+        facts = collect_facts(draft.location_id, platform=platform)
+        new_text, contacts_added = append_contact_block(
+            draft.text, contacts_from_profile(draft.location_id, facts.profile)
+        )
+        if contacts_added:
+            # Файл черновика и печать — с блоком; объект генератора не меняем.
+            _save(_replace(draft, text=new_text))
+            output_text = new_text
+    except Exception as exc:  # noqa: BLE001 — печать черновика важнее контактов
+        logger.warning(
+            "Контактный блок не добавлен к черновику %s: %s",
+            draft.publication_id,
+            exc,
+            exc_info=True,
+        )
     print(f"Черновик: {path}")
     print(f"publication_id: {draft.publication_id}")
     print(f"Заголовок: {draft.title}")
-    print(draft.text)
+    print(output_text)
     print(f"CTA: {draft.cta}")
     print(f"Хештеги: {draft.hashtags}")
     print(f"Примечания: {draft.notes}")
@@ -156,10 +183,17 @@ def run_generate_free_slots_post(
     date_value: str | None = None,
     schedule_path: str | None = None,
     platform: str = "Telegram",
+    location_id: str | None = None,
 ):
-    """Собирает «Свободные окошки» из отчёта по занятости; Sheets не пишет."""
-    from datetime import date as date_cls
+    """Собирает «Свободные окошки»; Sheets не пишет.
 
+    Бабушкинская (TK/TK_BB) — из отчёта по занятости (schedule.json),
+    Беляево — из таблицы расписания по филиалу локации.
+    """
+    from datetime import date as date_cls
+    from datetime import timedelta
+
+    from . import schedule as schedule_module
     from .content.facts import collect_facts
     from .content.free_slots import (
         OccupancyReportError,
@@ -167,11 +201,36 @@ def run_generate_free_slots_post(
         build_free_slots_plan_row,
         load_schedule_for_day,
     )
+    from .content.free_slots_schedule import (
+        build_schedule_slots_draft,
+        build_schedule_slots_plan_row,
+        collect_schedule_slots,
+        has_display_windows,
+    )
     from .content.post_source import project_today
     from .content.quality_gate import validate_post_draft
     from .content.quality_reports import save_validation_report
-    from .knowledge.locations import LOCATION_TK_BB
+    from .knowledge.locations import (
+        FREE_SLOTS_LOCATIONS,
+        LOCATION_NAMES,
+        LOCATION_TK_BB,
+        canonical_location_id,
+        same_location,
+    )
 
+    resolved_location = str(location_id or LOCATION_TK_BB).strip() or LOCATION_TK_BB
+    if resolved_location not in FREE_SLOTS_LOCATIONS:
+        allowed = ", ".join(
+            f"«{LOCATION_NAMES.get(canonical_location_id(code), code)}»"
+            for code in dict.fromkeys(
+                canonical_location_id(code) for code in FREE_SLOTS_LOCATIONS
+            )
+        )
+        print(
+            f"Локация {resolved_location}: «Свободные окошки» доступны только "
+            f"для локаций {allowed}."
+        )
+        return None
     if date_value:
         try:
             target = date_cls.fromisoformat(str(date_value).strip())
@@ -180,38 +239,92 @@ def run_generate_free_slots_post(
             return None
     else:
         target = project_today()
-    try:
-        today_report, tomorrow_report = load_schedule_for_day(target, schedule_path)
-    except FileNotFoundError as exc:
-        print(f"{exc}\nПубликация не создаётся.")
-        return None
-    except OccupancyReportError as exc:
-        print(f"Не удалось прочитать отчёт по занятости: {exc}")
-        return None
 
-    facts = collect_facts(LOCATION_TK_BB, platform=platform)
-    draft = build_free_slots_draft(
-        LOCATION_TK_BB,
-        today=target,
-        today_report=today_report,
-        tomorrow_report=tomorrow_report,
-        facts=facts,
-        platform=platform,
-    )
-    if draft is None:
-        print("Свободных окон нет ни сегодня, ни завтра утром — публикация не создаётся.")
-        return None
-    plan_row = build_free_slots_plan_row(
-        LOCATION_TK_BB,
-        today=target,
-        today_report=today_report,
-        tomorrow_report=tomorrow_report,
-    )
+    # Legacy-отчёт по занятости (schedule.json) есть только по Бабушкинской
+    # (TK/TK_BB); Беляево берёт окна из таблицы расписания по своему филиалу.
+    if same_location(resolved_location, LOCATION_TK_BB):
+        try:
+            today_report, tomorrow_report = load_schedule_for_day(
+                target, schedule_path
+            )
+        except FileNotFoundError as exc:
+            print(f"{exc}\nПубликация не создаётся.")
+            return None
+        except OccupancyReportError as exc:
+            print(f"Не удалось прочитать отчёт по занятости: {exc}")
+            return None
+        facts = collect_facts(resolved_location, platform=platform)
+        draft = build_free_slots_draft(
+            resolved_location,
+            today=target,
+            today_report=today_report,
+            tomorrow_report=tomorrow_report,
+            facts=facts,
+            platform=platform,
+        )
+        if draft is None:
+            print(
+                "Свободных окон нет ни сегодня, ни завтра утром — "
+                "публикация не создаётся."
+            )
+            return None
+        plan_row = build_free_slots_plan_row(
+            resolved_location,
+            today=target,
+            today_report=today_report,
+            tomorrow_report=tomorrow_report,
+        )
+    else:
+        try:
+            schedule_slots = collect_schedule_slots(resolved_location, target)
+        except schedule_module.ScheduleError as exc:
+            print(f"Не удалось получить расписание: {exc}")
+            return None
+        if schedule_slots is None:
+            print(
+                schedule_module.SCHEDULE_NO_BRANCH_TEXT
+                if schedule_module.is_configured()
+                else schedule_module.SCHEDULE_NOT_CONNECTED_TEXT
+            )
+            return None
+        if not schedule_slots.has_rows:
+            print(schedule_module.SCHEDULE_NO_DATA_TEXT)
+            return None
+        tomorrow_slots = None
+        if target == project_today():
+            # Пост на сегодня показывает и завтрашнее утро до 12:00.
+            try:
+                tomorrow_slots = collect_schedule_slots(
+                    resolved_location, target + timedelta(days=1)
+                )
+            except schedule_module.ScheduleError:
+                tomorrow_slots = None
+        if not has_display_windows(
+            schedule_slots, tomorrow_slots=tomorrow_slots, today=target
+        ):
+            print(schedule_module.SCHEDULE_NO_WINDOWS_TEXT)
+            return None
+        facts = collect_facts(resolved_location, platform=platform)
+        draft = build_schedule_slots_draft(
+            resolved_location,
+            today=target,
+            slots=schedule_slots,
+            facts=facts,
+            platform=platform,
+            tomorrow_slots=tomorrow_slots,
+        )
+        plan_row = build_schedule_slots_plan_row(
+            resolved_location,
+            today=target,
+            slots=schedule_slots,
+            tomorrow_slots=tomorrow_slots,
+        )
     report = validate_post_draft(
         draft,
         plan_row=plan_row,
         facts=facts,
         today=project_today(),
+        check_contacts=True,
     )
     report_path = save_validation_report(report, draft.publication_id)
     print(f"Черновик: {_draft_path(draft.publication_id)}")

@@ -6,6 +6,7 @@ from datetime import date
 
 from ..knowledge.locations import ZH_LOCATIONS, hashtag_allowed_for, is_salon_location
 from . import alcohol
+from .contacts import display_phone
 from .entities import contains_name, normalize_name, words_match
 from .facts import Facts, has_promotion_intent, is_promotional_hashtag
 from .policies import DEFAULT_POLICY_DIR, content_generic_words_for_location
@@ -459,6 +460,9 @@ def collect_prompt_facts(
         for key in ("address", "hours", "phone", "telegram", "booking_url")
         if str(facts.profile.get(key, "")).strip()
     }
+    if "phone" in profile:
+        # В таблице телефон может быть числом без «+7» — в промпт отдаём формат.
+        profile["phone"] = display_phone(profile["phone"])
     topics = tuple(facts.topics[:TOPICS_LIMIT])
     if alcohol_mode in (alcohol.MODE_SOFT, alcohol.MODE_BLOCK):
         kept_topics = tuple(

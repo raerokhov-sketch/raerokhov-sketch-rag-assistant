@@ -11,6 +11,10 @@
   ассортимент.
 """
 
+from __future__ import annotations
+
+import re
+
 LOCATION_TK = "TK"
 LOCATION_TK_BB = "TK_BB"
 LOCATION_TK_BL = "TK_BL"
@@ -36,9 +40,28 @@ SALON_BRAND_LOCATION = LOCATION_TK_SHARED
 # Исторический код TK содержит общие материалы салона: читаем его наравне
 # с TK_SHARED, пока разметка в базе знаний не разделена по филиалам.
 SALON_BRAND_CODES = (LOCATION_TK_SHARED, LOCATION_TK)
-# «Свободные окошки» строятся по расписанию: в таблице есть только филиал
-# Бабушкинской (183947), поэтому формат доступен этим кодам.
-FREE_SLOTS_LOCATIONS = (LOCATION_TK, LOCATION_TK_BB)
+# «Свободные окошки» строятся по расписанию: в таблице расписания есть
+# филиалы Бабушкинской (183947) и Беляево (99817), поэтому формат доступен
+# этим кодам. Единый список локаций формата: ежедневные строки контент-плана,
+# пост по расписанию и legacy-отчёт по занятости опираются на него.
+FREE_SLOTS_LOCATIONS = (LOCATION_TK, LOCATION_TK_BB, LOCATION_TK_BL)
+# Точки бренда салона: у «Точки Красоты» их несколько, поэтому упоминание
+# бренда без филиала уточняется, а не превращается молча в общий код TK.
+BRAND_LOCATIONS = {
+    LOCATION_TK: (LOCATION_TK_BB, LOCATION_TK_BL),
+}
+# Основы названий точек в любом падеже: «Беляево», «для Беляева», «к Беляеву»,
+# «Бабушкинской», «Менжинского», «Миклухо-Маклая». Привязка идёт через
+# существующее соответствие кодов, а не по жёсткому списку в вызывающем коде.
+LOCATION_PLACE_STEMS = {
+    "беляев": LOCATION_TK_BL,
+    "миклухо": LOCATION_TK_BL,
+    "маклая": LOCATION_TK_BL,
+    "бабушкинск": LOCATION_TK_BB,
+    "менжинск": LOCATION_TK_BB,
+    "лукьянов": LOCATION_ZH_L,
+    "скрипов": LOCATION_ZH_S,
+}
 
 ZH_LOCATIONS = (LOCATION_ZH_L, LOCATION_ZH_S)
 LOCATION_ALIASES = {
@@ -82,6 +105,45 @@ def is_salon_location(location_id: str) -> bool:
     return bool(salon_branch(location_id))
 
 
+def brand_locations(location_id: str | None) -> tuple[str, ...]:
+    """Точки бренда: у «Точки Красоты» — Бабушкинская и Беляево."""
+    return BRAND_LOCATIONS.get(str(location_id or "").strip(), ())
+
+
+def brand_needs_branch(location_id: str | None) -> bool:
+    """True, если код брендовый и у бренда несколько точек."""
+    return len(brand_locations(location_id)) > 1
+
+
+def normalize_place_text(value: object) -> str:
+    """Нормализация фразы для поиска названий точек (регистр, ё, пробелы)."""
+    text = str(value or "").lower().replace("ё", "е").replace("\u00a0", " ")
+    return " ".join(text.replace("—", "-").replace("–", "-").split())
+
+
+def place_mentions(text: object) -> list[tuple[int, str]]:
+    """Упоминания точек в фразе: ``(позиция, код локации)`` по падежным основам.
+
+    Понимает «Беляево», «для Беляева», «в Беляеве», «к Беляеву»,
+    «Бабушкинской», «Бабушкинскую», «Менжинского», «Миклухо-Маклая» и
+    «Лукьяново/Скрипово». Основы берутся из :data:`LOCATION_PLACE_STEMS`, коды
+    — из существующего соответствия локаций. Позиция — индекс символа в
+    нормализованной фразе: по нему выбирается последнее упоминание.
+    """
+    normalized = normalize_place_text(text)
+    if not normalized:
+        return []
+    found: list[tuple[int, str]] = []
+    for stem, code in LOCATION_PLACE_STEMS.items():
+        for match in re.finditer(stem, normalized):
+            start = match.start()
+            if start > 0 and normalized[start - 1].isalnum():
+                continue
+            found.append((start, code))
+    found.sort()
+    return found
+
+
 def selectable_locations() -> tuple[str, ...]:
     """Локации, которые выбираются в интерфейсе (без брендовых кодов)."""
     return SELECTABLE_LOCATIONS
@@ -111,15 +173,12 @@ def _parse_single_location(value: str) -> list[str]:
     code = LOCATION_ALIASES.get(normalized.replace(" ", "_"))
     if code:
         return [code]
-    # Филиалы салона проверяем раньше общего «Точка Красоты».
-    if "беляево" in normalized or "миклухо" in normalized:
-        return [LOCATION_TK_BL]
-    if "бабушкинск" in normalized or "менжинск" in normalized:
-        return [LOCATION_TK_BB]
-    if "лукьяново" in normalized:
-        return [LOCATION_ZH_L]
-    if "скрипово" in normalized:
-        return [LOCATION_ZH_S]
+    # Филиалы салона проверяем раньше общего «Точка Красоты»: названия точек
+    # понимаются в любом падеже («Беляева», «Бабушкинской», «Менжинского»).
+    branches = [mention[1] for mention in place_mentions(normalized)]
+    branch_codes = list(dict.fromkeys(branches))
+    if branch_codes:
+        return branch_codes
     if "обе точки" in normalized:
         # В базе так помечены общие темы двух магазинов.
         return [LOCATION_ZH_SHARED]

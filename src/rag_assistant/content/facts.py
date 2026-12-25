@@ -262,7 +262,13 @@ class Facts:
                 ("booking_url", "онлайн-запись"),
             ):
                 if profile.get(key):
-                    lines.append(f"— {label}: {profile[key]}")
+                    value = profile[key]
+                    if key == "phone":
+                        # В таблице телефон может быть числом без «+7».
+                        from .contacts import display_phone
+
+                        value = display_phone(value)
+                    lines.append(f"— {label}: {value}")
             blocks.append("\n".join(lines))
 
         if self.services:
@@ -500,6 +506,32 @@ def _select_profile(hits: list[KnowledgeHit], location_id: str) -> dict:
             if salon_branch(code) == branch:
                 return dict(hit.metadata)
     return dict(hits[0].metadata)
+
+
+def collect_profile(
+    location_id: str,
+    *,
+    collection=None,
+    limit: int = MAX_ROWS_PER_SHEET,
+) -> dict:
+    """Профиль локации из листа «01_Профиль бизнеса» (метаданные строки).
+
+    Переиспользует тот же поиск и выбор строки, что и :func:`collect_facts`:
+    адрес, часы, телефон, Telegram и ссылка онлайн-записи приходят из таблицы.
+    """
+    profile_codes = profile_locations(location_id) or [location_id]
+    profile_hits: list[KnowledgeHit] = []
+    for code in profile_codes:
+        for hit in find_by_metadata(
+            sheet_key="profile",
+            location_id=code,
+            chunk_kind="row",
+            collection=collection,
+            top_k=limit,
+        ):
+            if hit not in profile_hits:
+                profile_hits.append(hit)
+    return _select_profile(profile_hits, location_id)
 
 
 def collect_facts(

@@ -183,6 +183,8 @@ class ValidationReport:
     judge: JudgeResult | None
     draft_publication_id: str
     human_review_required: bool
+    contacts_added: bool = False
+    brand_applied: str = ""
 
     def errors(self) -> list[ValidationIssue]:
         return [issue for issue in self.issues if issue.severity == "error"]
@@ -205,6 +207,8 @@ class ValidationReport:
             "issues": [issue.to_dict() for issue in self.issues],
             "claim_checks": [claim.to_dict() for claim in self.claim_checks],
             "judge": self.judge.to_dict() if self.judge is not None else None,
+            "contacts_added": self.contacts_added,
+            "brand_applied": self.brand_applied,
         }
 
 

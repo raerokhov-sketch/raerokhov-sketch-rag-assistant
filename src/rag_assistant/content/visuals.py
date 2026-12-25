@@ -67,12 +67,21 @@ ALCOHOL_VISUAL_CONSTRAINTS = (
     "без пивных кранов",
     "без бутылок и кружек с алкоголем",
 )
+# Фон сторис: свободные зоны сверху и снизу под бренд и текст, центр — объект.
+STORY_FRAME_CONSTRAINTS = (
+    "спокойные свободные зоны сверху и снизу",
+    "главный объект по центру кадра",
+    "без текста, логотипов и водяных знаков",
+)
+STORY_FRAME_FORMATS = frozenset({"Сторис-серия", "Reels"})
 MAX_ESSENCE_CHARS = 500
 SOURCE_DRIVE = "drive"
 SOURCE_GENERATED = "generated"
 SOURCE_USER = "user"
 SOURCE_BRIEF = "brief"
 SOURCE_NONE = "none"
+# Фирменный фон вместо генерации (градиент Pillow + логотип бренда).
+SOURCE_PLAIN = "plain"
 
 
 class VisualError(RuntimeError):
@@ -115,6 +124,13 @@ def niche_for_draft(draft: PostDraft) -> str:
         return ""
 
 
+def is_story_frame(draft: PostDraft) -> bool:
+    """True для форматов, у которых фон используется в сторис."""
+    format_name = " ".join(str(draft.format or "").split())
+    post_format = " ".join(str(getattr(draft, "post_format", "") or "").lower().split())
+    return format_name in STORY_FRAME_FORMATS or post_format in {"story", "both"}
+
+
 def build_image_prompt(draft: PostDraft, *, niche: str = "") -> str:
     """Промпт из заголовка, visual_description, сути текста и формата."""
     resolved_niche = niche or niche_for_draft(draft)
@@ -135,6 +151,8 @@ def build_image_prompt(draft: PostDraft, *, niche: str = "") -> str:
         constraints.extend(DRINKS_CONSTRAINTS)
     if mode:
         constraints.extend(ALCOHOL_VISUAL_CONSTRAINTS)
+    if is_story_frame(draft):
+        constraints.extend(STORY_FRAME_CONSTRAINTS)
     lines = [
         f"Иллюстрация для публикации: {title}.",
         f"Тема: {topic}." if topic else "Тема: магазин и товары.",

@@ -62,6 +62,8 @@ fact_severities:
   plan_row_missing: error
   multi_location_unsupported: error
   foreign_location_mention: error
+  missing_contacts: warning
+  foreign_contact: error
   location_facts_missing: error
   location_name_missing: error
   missing_disclaimer: error

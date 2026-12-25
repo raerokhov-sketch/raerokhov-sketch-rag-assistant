@@ -10,6 +10,12 @@ from ..knowledge.locations import (
     same_location,
 )
 from .dates import project_today
+from .contacts import (
+    contacts_from_profile,
+    display_phone,
+    phone_key,
+    strip_foreign_contacts,
+)
 from .drafts import POST_SOURCE_MODE_PLAN, PostDraft, save_post_draft
 from .facts import Facts, collect_facts
 from .json_utils import loads_lenient
@@ -74,20 +80,26 @@ def _digits(value: str) -> str:
     return re.sub(r"\D", "", value)
 
 
+def _phone_display(value: str) -> str:
+    """Телефон профиля для подстановки в текст: без кода страны — форматируем."""
+    return display_phone(value)
+
+
 def _sanitize_phone(text: str, profile_phone: str, warnings: list[str]) -> str:
-    expected = _digits(profile_phone) if profile_phone else ""
+    expected = phone_key(profile_phone) if profile_phone else ""
     if not _PHONE.search(text):
         return text
+    display = _phone_display(profile_phone)
 
     def replace(match: re.Match[str]) -> str:
-        actual = _digits(match.group(0))
+        actual = phone_key(match.group(0))
         if expected and actual == expected:
             return match.group(0)
         if expected:
             warnings.append(
                 "Телефон в тексте не совпал с профилем: заменён на профильный."
             )
-            return profile_phone
+            return display
         warnings.append("Телефон в тексте удалён: в профиле нет телефона.")
         return ""
 
@@ -328,6 +340,10 @@ def _process_fields(
     text = _ensure_disclaimers(text, tuple(disclaimers), warnings)
     text, text_place_fixes = canonicalize_place_names(text, location_id)
     warnings.extend(text_place_fixes)
+    text, contact_fixes = strip_foreign_contacts(
+        text, contacts_from_profile(location_id, facts.profile)
+    )
+    warnings.extend(contact_fixes)
     cta, cta_place_fixes = canonicalize_place_names(cta, location_id)
     warnings.extend(cta_place_fixes)
     hashtags = _normalize_hashtags(

@@ -7,13 +7,21 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import json
+import logging
 import re
 import time
+
+logger = logging.getLogger(__name__)
 
 from ..knowledge.locations import (
     FREE_SLOTS_LOCATIONS,
     LOCATION_NAMES,
     LOCATION_TK,
+    LOCATION_TK_BB,
+    brand_locations,
+    brand_needs_branch,
+    canonical_location_id,
+    place_mentions,
     same_location,
 )
 from .. import schedule as schedule_data
@@ -39,6 +47,9 @@ from ..content.free_slots_schedule import (
     build_schedule_slots_plan_row,
     build_schedule_slots_story,
     collect_schedule_slots,
+    has_display_windows,
+    slots_sections,
+    start_times_answer,
 )
 from ..content.media_bank import (
     MEDIA_CACHE_DIR,
@@ -51,6 +62,7 @@ from ..content.visuals import (
     SOURCE_DRIVE,
     SOURCE_GENERATED,
     SOURCE_NONE,
+    SOURCE_PLAIN,
     SOURCE_USER,
     find_media_template,
     generate_image,
@@ -92,6 +104,12 @@ from ..content.post_source import (
 )
 from ..content.post_style import load_post_style
 from ..content.place_names import canonicalize_draft_places
+from ..content.branding import apply_brand, template_is_branded
+from ..content.contacts import (
+    append_contact_block,
+    contacts_from_profile,
+    get_contacts,
+)
 from ..content.safety import FREE_SLOTS_FORMAT
 from ..content.story import (
     FONT_MISSING_TEXT,
@@ -164,7 +182,7 @@ ACCESS_DENIED_TEXT = (
 )
 # Действие «Свободные окна на сегодня/дату»: только для салона «Точка Красоты».
 FREE_SLOTS_ACTION_WORDS = ("свободн",)
-FREE_SLOTS_WINDOW_STEMS = ("окн", "окошк", "слот")
+FREE_SLOTS_WINDOW_STEMS = ("окн", "окош", "слот")
 FREE_SLOTS_SERVICE_WORDS = frozenset(
     {
         "свободные",
@@ -198,9 +216,19 @@ FREE_SLOTS_SERVICE_WORDS = frozenset(
         "запись",
     }
 )
+# Названия точек формата «Свободные окошки» — из единого списка локаций.
+_FREE_SLOTS_LOCATION_TITLES = tuple(
+    dict.fromkeys(
+        LOCATION_NAMES.get(canonical_location_id(code), code)
+        for code in FREE_SLOTS_LOCATIONS
+    )
+)
 FREE_SLOTS_TK_ONLY_TEXT = (
     "Формат «Свободные окошки» доступен только для локации "
-    "«Точка Красоты Бабушкинская»: расписание подключено только к ней."
+    + " и локации ".join(
+        f"«{title}»" for title in _FREE_SLOTS_LOCATION_TITLES
+    )
+    + ": расписание подключено к ним."
 )
 FREE_SLOTS_NO_REPORT_TEXT = (
     "Нет отчёта по занятости на эту дату: файл data/free_slots/schedule.json "
@@ -266,6 +294,10 @@ VISUAL_BRIEF_TEXT = (
     "Хорошо: визуал подготовите самостоятельно. Описание кадра — в поле «Визуал»."
 )
 VISUAL_NO_DRAFT_TEXT = "Нет черновика для генерации картинки."
+# Локация черновика не совпала с локацией слотов/контактов: чужие данные не публикуем.
+FREE_SLOTS_LOCATION_MISMATCH_TEXT = (
+    "Данные локации не совпали: черновик не создан. Выберите локацию заново."
+)
 # «Сделай визуал к этому посту», когда черновика ещё нет.
 VISUAL_NEEDS_DRAFT_TEXT = "Сначала нужен черновик"
 VISUAL_STATE_SAVED_TEXT = "Визуал черновика обновлён."
@@ -346,6 +378,45 @@ VISUAL_GENERATED_TEXT = (
     "Нажмите «Другая картинка», чтобы получить новый вариант."
 )
 VISUAL_GENERATE_ERROR_TEXT = "Не удалось сгенерировать картинку: {error}"
+# Понятное сообщение вместо технической ошибки генерации (402, сеть, таймаут).
+VISUAL_GENERATE_UNAVAILABLE_TEXT = (
+    "Генерация картинок сейчас недоступна, проверьте баланс у провайдера. "
+    "Можно выбрать вариант ниже."
+)
+VISUAL_PLAIN_TEXT = (
+    "Готово: карточка без фото на фирменном фоне — логотип и цвета бренда."
+)
+VISUAL_PLAIN_NO_DRAFT_TEXT = "Карточка без фото готова."
+VISUAL_NONE_TEXT = "Хорошо, оставим пост без картинки."
+VISUAL_BANK_ONLY_NONE_TEXT = (
+    "Шаблон в медиабанке не найден. Можно выбрать «Карточка без фото» "
+    "или оставить пост без картинки."
+)
+# Бренд назван без филиала, а точек у бренда несколько — уточняем одной кнопкой.
+SALON_LOCATION_CHOICE_TEXT = (
+    "У «Точки Красоты» две локации. Уточните, пожалуйста:"
+)
+# Императивные просьбы сделать пост/окошки (в отличие от простого вопроса).
+FREE_SLOTS_REQUEST_VERBS = frozenset(
+    {
+        "сделай",
+        "сделать",
+        "сделаем",
+        "создай",
+        "создать",
+        "создайте",
+        "подготовь",
+        "подготовить",
+        "сформируй",
+        "сформировать",
+        "нужен",
+        "нужны",
+        "пост",
+        "поста",
+        "черновик",
+        "черновика",
+    }
+)
 VISUAL_EXPIRED_TEXT = "Сессия визуала истекла. Начнём заново?"
 VISUAL_INACTIVE_TEXT = (
     "Выбор визуала уже не активен. Выберите режим и локацию заново — "
@@ -395,12 +466,18 @@ def _default_media_resolver():
     try:
         index = load_media_index()
     except FileNotFoundError:
+        logger.warning("Реестр медиа не найден: медиабанк недоступен.")
         return None
     except Exception:
+        logger.warning("Не удалось прочитать реестр медиа.", exc_info=True)
         return None
     try:
         provider = PublicDriveProvider()
     except Exception:
+        logger.warning(
+            "Провайдер Google Drive недоступен: медиабанк без скачивания.",
+            exc_info=True,
+        )
         provider = None
     return MediaResolver(index, provider=provider, cache_dir=MEDIA_CACHE_DIR)
 
@@ -583,6 +660,7 @@ class VisualOutcome:
     draft: object
     photo_paths: tuple[str, ...] = ()
     extra_messages: tuple[tuple[str, dict | None], ...] = ()
+    brand_applied: str = ""
 
 
 VISUAL_SOURCE_LABELS = {
@@ -691,22 +769,76 @@ def _free_slots_requested(text: str) -> bool:
         any(marker in word for marker in FREE_SLOTS_ACTION_WORDS) for word in words
     )
     has_window = any(
-        any(word.startswith(stem) for stem in FREE_SLOTS_WINDOW_STEMS)
+        any(word.startswith(stem) or stem in word for stem in FREE_SLOTS_WINDOW_STEMS)
         for word in words
     )
     return has_action and has_window
 
 
-def _free_slots_target_date(text: str, *, today):
-    """Дата из фразы «свободные окна на сегодня/завтра/11 декабря»."""
+def _free_slots_post_request(text: str) -> bool:
+    """True для явной просьбы «сделай пост/окошки» (не простой вопрос).
+
+    «Сделай свободные окошки для Беляева» — запрос черновика, а «Есть свободные
+    окна на завтра?» — справочный вопрос о расписании.
+    """
     normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
-    tokens = re.findall(r"[а-яa-z0-9.]+", normalized)
-    kept = [token for token in tokens if token not in FREE_SLOTS_SERVICE_WORDS]
-    if kept:
-        target = parse_target_date(" ".join(kept), today=today)
+    if not normalized or not _free_slots_requested(normalized):
+        return False
+    if "?" in str(text or "") or "врем" in normalized:
+        return False
+    words = set(re.findall(r"[а-яa-z]+", normalized))
+    return bool(words & FREE_SLOTS_REQUEST_VERBS)
+
+
+def _brand_only_request(text: str, location_id: str | None) -> bool:
+    """Бренд назван без филиала: «Точка Красоты»/«салон» без Беляево/Бабушкинской.
+
+    У «Точки Красоты» две точки, поэтому такой запрос уточняется кнопкой выбора
+    вместо молчаливого выбора общего кода TK.
+    """
+    if not brand_needs_branch(location_id):
+        return False
+    return not place_mentions(text)
+
+
+def _free_slots_named_date(text: str, *, today):
+    """Дата, если она названа во фразе; ``None`` — дата не названа.
+
+    Понимает «сегодня», «завтра», «послезавтра», «на 25.12», «на 11 декабря»,
+    причём в исходной фразе: служебные слова («по мастерам», «по свободным
+    окошкам») дату не скрывают.
+    """
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return None
+    if re.search(r"\bпослезавтра\b", normalized):
+        return today + timedelta(days=2)
+    if re.search(r"\bзавтра\b", normalized):
+        return today + timedelta(days=1)
+    if re.search(r"\bсегодня\b", normalized):
+        return today
+    named = re.search(
+        r"(?:^|\s)(?:на\s+)?(\d{1,2}\s+[а-я]+(?:\s+\d{4})?)(?:\s|$)", normalized
+    )
+    numeric = re.search(
+        r"(?<!\d)(\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?)(?!\d)", normalized
+    )
+    for candidate in (named.group(1) if named else None, numeric.group(1) if numeric else None):
+        if not candidate:
+            continue
+        target = parse_target_date(candidate, today=today)
         if target is not None:
             return target
-    return today
+    return None
+
+
+def _free_slots_target_date(text: str, *, today):
+    """Дата поста по фразе «свободные окна на сегодня/завтра/11 декабря».
+
+    Без названной даты возвращается «сегодня»: тогда в публикацию попадает и
+    завтрашнее утро до 12:00 (правило запуска 10в).
+    """
+    return _free_slots_named_date(text, today=today) or today
 
 
 def _post_confirmed_in_text(text: str) -> bool:
@@ -820,6 +952,16 @@ def _post_edit_requested(text: str) -> bool:
     return any(marker in normalized for marker in POST_EDIT_MARKERS)
 
 
+def _human_error(exc: Exception) -> str:
+    """Человекочитаемая причина без технических кодов (402, латиницы, ссылок)."""
+    text = " ".join(str(exc or "").split())
+    if not text or len(text) > 200:
+        return ""
+    if re.search(r"[A-Za-z0-9]", text):
+        return ""
+    return text
+
+
 class TelegramBot:
     """Обрабатывает обновления Telegram и возвращает ответы для отправки."""
 
@@ -864,14 +1006,26 @@ class TelegramBot:
         )
         self._allowed = set(allowed_user_ids)
         self._sessions = sessions if sessions is not None else SessionStore()
-        self._story_text_factory = story_text_factory or (
-            lambda draft: generate_story_text(draft)
-        )
+        self._story_text_factory = story_text_factory or self._default_story_text
         self._story_renderer = story_renderer
         self._story_images_dir = story_images_dir
         # Последнее нажатие кнопки локации: (location_id, момент) — защита от
         # двойного клика (пункт 21а).
         self._location_picks: dict[int, tuple[str, float]] = {}
+
+    def _default_story_text(self, draft):
+        """Текст сторис по умолчанию: контакты из профиля локации."""
+        try:
+            contacts = get_contacts(
+                str(getattr(draft, "location_id", "") or "")
+            )
+        except Exception:  # noqa: BLE001 — без профиля сторис всё равно выйдет
+            logger.warning(
+                "Контакты для сторис недоступны: подпись будет без контактов.",
+                exc_info=True,
+            )
+            contacts = None
+        return generate_story_text(draft, contacts=contacts)
 
     def _get_writer(self):
         if self._writer_factory is None:
@@ -1025,24 +1179,27 @@ class TelegramBot:
                 ]
             paths = tuple(dict.fromkeys((*draft.visual_paths, str(target))))
             updated = replace(draft, visual_source=SOURCE_USER, visual_paths=paths)
+            _draft_visual, card_visual, _brand_method = self._branded_visual(
+                str(target), updated
+            )
             try:
                 save_post_draft(updated)
             except Exception:
-                pass
+                logger.warning("Черновик с картинкой не сохранён.", exc_info=True)
             session.pending_post = updated
             session.visual_mode = "own"
             self._remember_draft_visual_state(chat_id, updated, session)
             return [
                 OutgoingMessage(
                     chat_id,
-                    VISUAL_PHOTO_ATTACHED_TEXT.format(name=target.name),
+                    VISUAL_PHOTO_ATTACHED_TEXT.format(name=Path(card_visual).name),
                     keyboards.post_actions(
                         allow_approve=(
                             getattr(session.pending_post_report, "decision", "")
                             == "approve"
                         )
                     ),
-                    photo_paths=(str(target),),
+                    photo_paths=(card_visual,),
                 )
             ]
         incoming = INCOMING_PHOTO_DIR
@@ -1276,11 +1433,16 @@ class TelegramBot:
             location_id = _location_only_request(text)
             if location_id is not None:
                 return self._apply_deferred_location(chat_id, session, location_id)
+        if _free_slots_post_request(text):
+            # «Сделай свободные окошки для Беляева» — черновик окошек (как в
+            # «Готовом посте»), даже если режим ещё не выбран; простой вопрос
+            # «Есть свободные окна?» остаётся справкой по расписанию.
+            return self._handle_free_slots_post_request(chat_id, session, text)
         if schedule_data.is_schedule_question(text) and not self._schedule_legacy_request(
             session, text
         ):
             # «Есть свободные окна на завтра?» — ответ по таблице расписания;
-            # в генерацию не идёт и текущий диалог не сбрасывает.
+            # в генерацию не идёт и текущий диалог (включая локацию) не меняет.
             return self._handle_schedule_request(chat_id, session, text)
 
         lowered = " ".join(text.lower().replace("ё", "е").split())
@@ -1679,6 +1841,9 @@ class TelegramBot:
                 else []
             )
         except Exception:
+            logger.warning(
+                "Не удалось прочитать контент-план: список пуст.", exc_info=True
+            )
             rows = []
         if not rows:
             session.awaiting_text = True
@@ -1711,13 +1876,42 @@ class TelegramBot:
         try:
             return list(writer.read_plans())
         except Exception:
+            logger.warning("Контент-план недоступен.", exc_info=True)
             return []
 
     def _recent_publications(self, writer, location_id: str) -> list[dict]:
         try:
             return load_recent_publications(writer, location_id, days=30)
         except Exception:
+            logger.warning("Недавние публикации недоступны.", exc_info=True)
             return []
+
+    def _switch_named_location(
+        self, chat_id: int, session, text: str
+    ) -> list[OutgoingMessage]:
+        """Переключает локацию сессии, если в запросе назван другой салон.
+
+        Так слоты, адрес, контакты, бренд и хештеги берутся из одной локации:
+        «свободные окна по Беляево» при выбранной Бабушкинской — это Беляево.
+        Неоднозначная локация («Жидкий хлеб») не переключается: её уточняют.
+        """
+        location_in_text, ambiguous = detect_location(text)
+        if ambiguous or not location_in_text:
+            return []
+        if location_in_text == session.location_id:
+            return []
+        warning = self._drop_pending_post(chat_id, session)
+        replies: list[OutgoingMessage] = []
+        if warning:
+            replies.append(OutgoingMessage(chat_id, warning))
+        self._reset_plan_history(session)
+        session.location_id = location_in_text
+        replies.append(
+            OutgoingMessage(
+                chat_id, f"Локация: {_location_title(location_in_text)}."
+            )
+        )
+        return replies
 
     def _schedule_legacy_request(self, session, text: str) -> bool:
         """«Свободные окна на сегодня» в режимах поста/черновика — прежний формат поста.
@@ -1766,8 +1960,26 @@ class TelegramBot:
                 )
             ]
         location_in_text, ambiguous = detect_location(text)
+        named_location = location_in_text is not None and not ambiguous
         if ambiguous:
             location_in_text = None
+        if (
+            named_location
+            and _brand_only_request(text, location_in_text)
+            and not same_location(session.location_id or "", location_in_text)
+        ):
+            # «Точка Красоты» без филиала: уточняем одной кнопкой выбора.
+            if not session.deferred_request:
+                session.deferred_request = text
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    SALON_LOCATION_CHOICE_TEXT,
+                    keyboards.salon_locations_menu(
+                        brand_locations(location_in_text)
+                    ),
+                )
+            ]
         location_id = location_in_text or session.location_id
         if not location_id:
             # Локация не выбрана и не названа — спрашиваем тем же вопросом,
@@ -1818,6 +2030,12 @@ class TelegramBot:
         )
         if not masters:
             texts = [schedule_data.SCHEDULE_NO_DATA_TEXT]
+        elif named_location:
+            # Локация названа прямо в вопросе — отвечаем временами начала,
+            # с должностями и мастерами (без интервалов).
+            texts = start_times_answer(
+                day, _location_title(location_id), masters
+            )
         else:
             texts = schedule_data.format_schedule_messages(
                 day, _location_title(location_id), masters
@@ -1894,7 +2112,14 @@ class TelegramBot:
         session.post_format = detect_post_format(text)
         if _free_slots_requested(text):
             # Формат из фразы сохраняется: «сторис свободные окошки» — сторис.
-            return self._start_free_slots_post(chat_id, session, location_id, text)
+            # Названный в запросе салон переключает локацию сессии, чтобы слоты,
+            # контакты и бренд были из одной локации (п.5).
+            switched = self._switch_named_location(chat_id, session, text)
+            location_id = session.location_id or location_id
+            return [
+                *switched,
+                *self._start_free_slots_post(chat_id, session, location_id, text),
+            ]
         request = detect_post_request(text, today=self._today())
         if request.kind == POST_SOURCE_UNSUPPORTED:
             return [
@@ -2020,6 +2245,10 @@ class TelegramBot:
             try:
                 rows = list(self._writer_factory().read_plans())
             except Exception:
+                logger.warning(
+                    "Не удалось прочитать лист плана: утверждённые не найдены.",
+                    exc_info=True,
+                )
                 rows = []
             for row in rows:
                 if str(row.get("status", "")).strip().lower() != POST_STATUS_APPROVED:
@@ -2039,6 +2268,9 @@ class TelegramBot:
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
+                logger.warning(
+                    "Черновик %s не прочитан как JSON.", path.name, exc_info=True
+                )
                 continue
             if not isinstance(payload, dict):
                 continue
@@ -2063,6 +2295,9 @@ class TelegramBot:
             try:
                 draft = load_post_draft(path)
             except Exception:
+                logger.warning(
+                    "Черновик %s не загружен.", path.name, exc_info=True
+                )
                 continue
             latest = (draft, payload)
             latest_at = approved_at
@@ -2076,6 +2311,9 @@ class TelegramBot:
         try:
             draft = load_post_draft(Path(POST_DRAFTS_DIR) / f"{publication_id}.json")
         except Exception:
+            logger.warning(
+                "Утверждённый черновик %s не найден.", publication_id, exc_info=True
+            )
             return
         session.last_approved = {
             "publication_id": publication_id,
@@ -2113,7 +2351,7 @@ class TelegramBot:
             OutgoingMessage(
                 chat_id,
                 f"{VISUAL_QUESTION_TEXT}\n{VISUAL_QUESTION_HINT}",
-                keyboards.visual_choice(),
+                keyboards.visual_choice(fallback=action == "free_slots"),
             )
         ]
 
@@ -2225,7 +2463,7 @@ class TelegramBot:
         try:
             save_post_draft(updated)
         except Exception:
-            pass
+            logger.warning("Черновик после визуала не сохранён.", exc_info=True)
         session.pending_post = updated
         self._remember_draft_visual_state(chat_id, updated, session)
         replies: list[OutgoingMessage] = []
@@ -2303,7 +2541,9 @@ class TelegramBot:
         try:
             save_post_draft(updated)
         except Exception:
-            pass
+            logger.warning(
+                "Визуал утверждённого поста не сохранён.", exc_info=True
+            )
 
     # --- состояние визуала: кнопки, истечение, привязка к черновику -------
 
@@ -2373,6 +2613,17 @@ class TelegramBot:
                 )
             ]
         expired = pending is not None and self._visual_states.is_expired(pending)
+        if action in {"plain", "none", "bank_only"}:
+            # Варианты, когда генерация картинок недоступна.
+            if (
+                action == "plain"
+                and pending is not None
+                and pending.stage == VISUAL_STAGE_QUESTION
+                and not expired
+            ):
+                # «Карточка без фото» на вопросе о макетах — выбор визуала.
+                return self._resolve_visual_choice(chat_id, session, "plain")
+            return self._handle_visual_fallback(chat_id, session, action)
         if expired and action in {"own", "bank", "brief"}:
             return self._visual_expired(chat_id, session)
         if action in {"own", "bank", "brief"}:
@@ -2482,6 +2733,7 @@ class TelegramBot:
             try:
                 resolver = self._media_resolver_factory()
             except Exception:
+                logger.warning("Фабрика медиабанка упала.", exc_info=True)
                 resolver = None
             if resolver is None:
                 return MediaResolution(warnings=("Медиабанк недоступен.",))
@@ -2511,18 +2763,41 @@ class TelegramBot:
                 return resolution
         return last
 
+    def _remember_visual_originals(self, session, paths) -> None:
+        """Запоминает исходные картинки до брендирования (фон сторис)."""
+        if session is None:
+            return
+        originals: list[str] = []
+        for item in paths or ():
+            value = str(item or "").strip()
+            if value and value not in originals:
+                originals.append(value)
+        session.visual_original_paths = originals
+
     def _apply_visual(self, chat_id: int, draft, session) -> VisualOutcome:
         """Применяет визуал: сначала медиабанк, генерация — по согласию."""
         mode = session.visual_mode
+        if hasattr(session, "visual_template_branded"):
+            session.visual_template_branded = False
         if not mode:
             return VisualOutcome(draft=draft)
         if mode == "own":
             saved = tuple(
                 str(item) for item in (getattr(session, "user_visual_paths", None) or ())
             )
+            # Оригиналы остаются фоном сторис; для фото-карточки берём копию с брендом.
+            self._remember_visual_originals(session, saved)
+            card_paths: list[str] = []
+            brand_methods: list[str] = []
+            for path in saved:
+                _draft_path, card_path, method = self._branded_visual(path, draft)
+                card_paths.append(card_path)
+                if method:
+                    brand_methods.append(method)
             return VisualOutcome(
                 draft=replace(draft, visual_source=SOURCE_USER, visual_paths=saved),
-                photo_paths=saved,
+                photo_paths=tuple(card_paths),
+                brand_applied=brand_methods[0] if brand_methods else "",
                 extra_messages=((VISUAL_OWN_TEXT, None),),
             )
         if mode == "brief":
@@ -2534,14 +2809,42 @@ class TelegramBot:
             # Явный выбор «Сгенерировать картинку»: генерация сразу, до поиска
             # шаблона в медиабанке (пункт 33).
             return self._generated_visual_outcome(chat_id, draft, session)
+        if mode == "plain":
+            # «Карточка без фото»: фирменный фон Pillow и логотип бренда.
+            return self._plain_visual(chat_id, draft, session)
         resolution = self._find_visual_template(draft)
         if resolution.files:
-            paths = tuple(
-                str(item.local_path)
-                for item in resolution.files
-                if item.local_path
+            already_branded = template_is_branded(
+                *[item.name for item in resolution.files],
+                *[entry.entry_id for entry in resolution.entries],
+                *[entry.topic for entry in resolution.entries],
+                *[entry.rubric for entry in resolution.entries],
+                *[entry.caption for entry in resolution.entries],
             )
+            draft_paths: list[str] = []
+            card_paths: list[str] = []
+            brand_methods: list[str] = []
+            originals: list[str] = []
+            for item in resolution.files:
+                if not item.local_path:
+                    continue
+                source_path = str(item.local_path)
+                originals.append(source_path)
+                if already_branded:
+                    draft_paths.append(source_path)
+                    card_paths.append(source_path)
+                    continue
+                draft_path, card_path, method = self._branded_visual(
+                    source_path, draft
+                )
+                draft_paths.append(draft_path)
+                card_paths.append(card_path)
+                if method:
+                    brand_methods.append(method)
+            paths = tuple(draft_paths)
             session.visual_template_found = True
+            session.visual_template_branded = bool(already_branded)
+            self._remember_visual_originals(session, originals)
             if paths:
                 message = VISUAL_TEMPLATE_FOUND_TEXT.format(count=len(paths))
             else:
@@ -2552,7 +2855,8 @@ class TelegramBot:
                 draft=replace(
                     draft, visual_source=SOURCE_DRIVE, visual_paths=paths
                 ),
-                photo_paths=paths,
+                photo_paths=tuple(card_paths),
+                brand_applied=brand_methods[0] if brand_methods else "",
                 extra_messages=((message, None),),
             )
         session.visual_template_found = False
@@ -2570,6 +2874,59 @@ class TelegramBot:
             ),
         )
 
+    def _free_slots_card(
+        self,
+        source: str,
+        draft,
+        slots,
+        tomorrow_slots,
+        target,
+    ) -> str:
+        """Карточка «Свободных окошек» на копии картинки; при ошибке — ``""``.
+
+        Текст карточки — те же времена начала и группы должностей, что в тексте
+        поста; область бренда зарезервирована. Копия уже брендирована в
+        ``_branded_visual`` для форматов post/both, второй бренд не кладём.
+        """
+        try:
+            from ..content.slots_card import render_slots_card
+
+            sections = slots_sections(
+                slots, tomorrow_slots=tomorrow_slots, today=target
+            )
+            if not sections:
+                return ""
+            card = render_slots_card(
+                source,
+                sections,
+                location_id=getattr(draft, "location_id", "") or "",
+                brand=False,
+            )
+            return str(card.path)
+        except Exception:  # noqa: BLE001 — без карточки остаётся исходная картинка
+            logger.warning(
+                "Не удалось собрать карточку «Свободных окошек».", exc_info=True
+            )
+            return ""
+
+    def _branded_visual(self, path: str, draft) -> tuple[str, str, str]:
+        """Пути визуала после брендирования: (черновик, фото-карточка, способ).
+
+        Сторис получает бренд при отрисовке (верхняя безопасная зона), поэтому
+        фон не брендируется. Для «пост и сторис» брендируется только копия для
+        фото-карточки: фон сторис остаётся без второго логотипа.
+        """
+        post_format = normalize_post_format(getattr(draft, "post_format", "post"))
+        if post_format == STORY_FORMAT_STORY:
+            return path, path, ""
+        branded = apply_brand(path, getattr(draft, "location_id", ""))
+        if branded is None:
+            return path, path, ""
+        branded_path = str(branded.path)
+        if post_format == STORY_FORMAT_BOTH:
+            return path, branded_path, branded.method
+        return branded_path, branded_path, branded.method
+
     def _generated_visual_outcome(
         self, chat_id: int, draft, session
     ) -> VisualOutcome:
@@ -2579,28 +2936,25 @@ class TelegramBot:
         try:
             result = generator(draft, crop_story=True)
         except Exception as exc:
+            message, markup = self._generation_failed(exc)
             return VisualOutcome(
                 draft=replace(draft, visual_source=SOURCE_NONE, visual_paths=()),
-                extra_messages=(
-                    (
-                        VISUAL_GENERATE_ERROR_TEXT.format(error=exc),
-                        keyboards.visual_actions(
-                            has_image=session.visual_generated
-                        ),
-                    ),
-                ),
+                extra_messages=((message, markup),),
             )
         path = str(result.path)
+        draft_path, card_path, brand_applied = self._branded_visual(path, draft)
         session.visual_generated = True
+        self._remember_visual_originals(session, (path,))
         return VisualOutcome(
             draft=replace(
-                draft, visual_source=SOURCE_GENERATED, visual_paths=(path,)
+                draft, visual_source=SOURCE_GENERATED, visual_paths=(draft_path,)
             ),
-            photo_paths=(path,),
+            photo_paths=(card_path,),
+            brand_applied=brand_applied,
             extra_messages=(
                 (
                     VISUAL_GENERATED_TEXT.format(
-                        name=Path(path).name,
+                        name=Path(card_path).name,
                         model=getattr(result, "model", ""),
                         size=getattr(result, "size", ""),
                     ),
@@ -2628,16 +2982,13 @@ class TelegramBot:
         try:
             result = generator(draft, crop_story=True)
         except Exception as exc:
-            return [
-                OutgoingMessage(
-                    chat_id,
-                    VISUAL_GENERATE_ERROR_TEXT.format(error=exc),
-                    keyboards.visual_actions(has_image=session.visual_generated),
-                )
-            ]
+            message, markup = self._generation_failed(exc)
+            return [OutgoingMessage(chat_id, message, markup)]
         path = str(result.path)
+        draft_path, card_path, brand_applied = self._branded_visual(path, draft)
+        self._remember_visual_originals(session, (path,))
         updated = replace(
-            draft, visual_source=SOURCE_GENERATED, visual_paths=(path,)
+            draft, visual_source=SOURCE_GENERATED, visual_paths=(draft_path,)
         )
         if approved:
             # Последний утверждённый пост: обновляем только визуал в JSON черновика.
@@ -2646,7 +2997,10 @@ class TelegramBot:
             try:
                 save_post_draft(updated)
             except Exception:
-                pass
+                logger.warning(
+                    "Черновик со сгенерированной картинкой не сохранён.",
+                    exc_info=True,
+                )
             session.pending_post = updated
         session.visual_generated = True
         self._remember_draft_visual_state(chat_id, updated, session)
@@ -2654,7 +3008,7 @@ class TelegramBot:
             not approved
             and normalize_post_format(session.post_format)
             in {STORY_FORMAT_STORY, STORY_FORMAT_BOTH}
-            and self._story_background(updated) is not None
+            and self._story_background(updated, session) is not None
         ):
             story_messages = self._story_messages(chat_id, session)
             if session.pending_visual_approve:
@@ -2667,12 +3021,12 @@ class TelegramBot:
         reply = OutgoingMessage(
             chat_id,
             VISUAL_GENERATED_TEXT.format(
-                name=Path(path).name,
+                name=Path(card_path).name,
                 model=getattr(result, "model", ""),
                 size=getattr(result, "size", ""),
             ),
             keyboards.visual_actions(has_image=True),
-            photo_paths=(path,),
+            photo_paths=(card_path,),
         )
         if session.pending_visual_approve:
             # «Утверждаю, нужно сформировать визуал»: картинка готова — утверждаем.
@@ -2680,10 +3034,181 @@ class TelegramBot:
             return [reply, *self._approve_pending_post(chat_id, session)]
         return [reply]
 
+    def _generation_failed(self, exc: Exception) -> tuple[str, dict]:
+        """Понятное сообщение вместо технической ошибки + три кнопки выбора.
+
+        Подробности ошибки пишутся в лог; технические коды (402 «Insufficient
+        balance», латиница, ссылки) пользователю не показываются.
+        """
+        logger.warning("Генерация картинки недоступна: %s", exc, exc_info=True)
+        lines = [VISUAL_GENERATE_UNAVAILABLE_TEXT]
+        reason = _human_error(exc)
+        if reason:
+            lines.append(VISUAL_GENERATE_ERROR_TEXT.format(error=reason))
+        return "\n".join(lines), keyboards.visual_fallback()
+
+    def _handle_visual_fallback(
+        self, chat_id: int, session, action: str
+    ) -> list[OutgoingMessage]:
+        """Кнопки «Карточка без фото», «Из медиабанка», «Без картинки»."""
+        draft = session.pending_post
+        approved = False
+        if draft is None:
+            draft = self._approved_draft(session)
+            approved = draft is not None
+        if draft is None:
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_NO_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        if action == "bank_only":
+            # Медиабанк уже проверялся при выборе визуала: предлагаем варианты.
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_BANK_ONLY_NONE_TEXT,
+                    keyboards.visual_fallback(),
+                )
+            ]
+        if action == "none":
+            updated = replace(draft, visual_source=SOURCE_NONE, visual_paths=())
+            self._save_visual_draft(updated, session, approved)
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_NONE_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        outcome = self._plain_visual(chat_id, draft, session)
+        updated = outcome.draft
+        self._save_visual_draft(updated, session, approved)
+        self._remember_draft_visual_state(chat_id, updated, session)
+        reply = OutgoingMessage(
+            chat_id,
+            VISUAL_PLAIN_TEXT,
+            keyboards.visual_actions(has_image=True),
+            photo_paths=outcome.photo_paths,
+        )
+        if session.pending_visual_approve:
+            session.pending_visual_approve = False
+            return [reply, *self._approve_pending_post(chat_id, session)]
+        return [reply]
+
+    def _save_visual_draft(self, updated, session, approved: bool) -> None:
+        """Сохраняет визуал черновика: активного или последнего утверждённого."""
+        if approved:
+            self._save_approved_draft_visual(session, updated)
+            return
+        try:
+            save_post_draft(updated)
+        except Exception:
+            logger.warning("Черновик после визуала не сохранён.", exc_info=True)
+        session.pending_post = updated
+
+    def _plain_visual(self, chat_id: int, draft, session) -> VisualOutcome:
+        """«Карточка без фото»: фирменный градиент Pillow и логотип бренда.
+
+        Для «Свободных окошек» на тот же фон наносится карточка с окнами —
+        вариант доступен всегда, даже когда генерация недоступна.
+        """
+        from ..content.plain_visual import render_plain_background
+
+        location_id = str(getattr(draft, "location_id", "") or "")
+        background = str(
+            render_plain_background(
+                location_id, name=str(draft.publication_id or "post")
+            )
+        )
+        card_path = ""
+        if (getattr(draft, "format", "") or "").strip() == FREE_SLOTS_FORMAT:
+            card_path = self._free_slots_card_from_session(background, draft, session)
+        photo_paths = (card_path,) if card_path else (background,)
+        return VisualOutcome(
+            draft=replace(
+                draft, visual_source=SOURCE_PLAIN, visual_paths=(background,)
+            ),
+            photo_paths=photo_paths,
+            extra_messages=(
+                (VISUAL_PLAIN_TEXT, keyboards.visual_actions(has_image=True)),
+            ),
+        )
+
+    def _free_slots_card_from_session(self, source: str, draft, session) -> str:
+        """Карточка окошек по снимку окон сессии; без снимка — ``""``."""
+        context = getattr(session, "slots_context", None)
+        if not context:
+            return ""
+        try:
+            slots, tomorrow_slots, target = context
+        except (TypeError, ValueError):
+            return ""
+        return self._free_slots_card(
+            source, draft, slots, tomorrow_slots, target
+        )
+
+    def _handle_free_slots_post_request(
+        self, chat_id: int, session, text: str
+    ) -> list[OutgoingMessage]:
+        """«Сделай свободные окошки для Беляева» — черновик окошек в любом режиме.
+
+        Локация определяется по фразе в любом падеже («Беляева», «Бабушкинской»,
+        «Менжинского»), затем берётся из сессии. Бренд без филиала («Точка
+        Красоты») уточняется одной кнопкой выбора, а не общим кодом TK.
+        """
+        session.post_format = detect_post_format(text)
+        location_in_text, ambiguous = detect_location(text)
+        if ambiguous:
+            location_in_text = None
+        session_location = str(session.location_id or "")
+        brand_only = bool(location_in_text) and _brand_only_request(
+            text, location_in_text
+        )
+        if brand_only and not same_location(session_location, location_in_text):
+            session.mode = session.mode or "post"
+            session.awaiting_text = True
+            if not session.deferred_request:
+                session.deferred_request = text
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    SALON_LOCATION_CHOICE_TEXT,
+                    keyboards.salon_locations_menu(
+                        brand_locations(location_in_text)
+                    ),
+                )
+            ]
+        replies: list[OutgoingMessage] = []
+        if (
+            location_in_text
+            and not brand_only
+            and location_in_text != session.location_id
+        ):
+            replies.extend(self._switch_named_location(chat_id, session, text))
+        location_id = str(session.location_id or location_in_text or "")
+        if not location_id:
+            session.mode = session.mode or "post"
+            session.awaiting_text = True
+            if not session.deferred_request:
+                session.deferred_request = text
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    f"Режим: {MODE_TITLES.get(session.mode, session.mode)}. "
+                    "Выберите локацию:",
+                    keyboards.locations_menu(),
+                )
+            ]
+        session.mode = session.mode or "post"
+        session.awaiting_text = True
+        return [
+            *replies,
+            *self._start_free_slots_post(chat_id, session, location_id, text),
+        ]
+
     def _start_free_slots_post(
         self, chat_id: int, session, location_id: str, text: str
     ) -> list[OutgoingMessage]:
-        """Действие «Свободные окна на сегодня/дату»: только для Бабушкинской."""
+        """Действие «Свободные окна на сегодня/дату»: салоны Бабушкинская и Беляево."""
         if location_id not in FREE_SLOTS_LOCATIONS:
             session.awaiting_text = True
             return [
@@ -2691,13 +3216,30 @@ class TelegramBot:
                     chat_id, FREE_SLOTS_TK_ONLY_TEXT, keyboards.after_reply_menu()
                 )
             ]
-        target = _free_slots_target_date(text, today=self._today())
+        today = self._today()
+        named_date = _free_slots_named_date(text, today=today)
+        target = named_date or today
+        # Без даты и «на сегодня» публикация показывает и завтрашнее утро до 12:00.
+        use_morning = target == today
+        # Legacy-отчёт по занятости (data/free_slots/schedule.json) ведётся
+        # только по Бабушкинской (TK/TK_BB); Беляево всегда берёт окна из
+        # таблицы расписания по своему филиалу (99817).
+        uses_legacy_report = same_location(location_id, LOCATION_TK_BB)
         schedule_slots = None
-        if self._schedule_loader_factory is None:
+        tomorrow_slots = None
+        if self._schedule_loader_factory is None or not uses_legacy_report:
             # Явно заданный загрузчик отчёта (тесты, интеграции) — приоритетный
-            # источник: таблица расписания используется только по умолчанию.
+            # источник для Бабушкинской: таблица расписания используется по
+            # умолчанию, а для Беляево — всегда.
             try:
                 schedule_slots = collect_schedule_slots(location_id, target)
+                if use_morning:
+                    try:
+                        tomorrow_slots = collect_schedule_slots(
+                            location_id, target + timedelta(days=1)
+                        )
+                    except schedule_data.ScheduleError:
+                        tomorrow_slots = None
             except schedule_data.ScheduleError as exc:
                 session.awaiting_text = True
                 return [
@@ -2707,22 +3249,21 @@ class TelegramBot:
         if schedule_slots is not None:
             # Источник — таблица расписания (SCHEDULE_SHEET_ID и филиал
             # локации заданы): строки и окна проверяются ДО вопроса о макетах.
-            if not schedule_slots.has_rows:
+            has_windows = has_display_windows(
+                schedule_slots, tomorrow_slots=tomorrow_slots, today=target
+            )
+            if not has_windows:
+                # «Нет данных» — только если нет ни сегодняшних окон, ни
+                # завтрашнего утра; строки без окон — «свободных окон нет».
                 session.awaiting_text = True
+                text_error = (
+                    schedule_data.SCHEDULE_NO_WINDOWS_TEXT
+                    if schedule_slots.has_rows
+                    else schedule_data.SCHEDULE_NO_DATA_TEXT
+                )
                 return [
                     OutgoingMessage(
-                        chat_id,
-                        schedule_data.SCHEDULE_NO_DATA_TEXT,
-                        keyboards.after_reply_menu(),
-                    )
-                ]
-            if not schedule_slots.has_windows:
-                session.awaiting_text = True
-                return [
-                    OutgoingMessage(
-                        chat_id,
-                        schedule_data.SCHEDULE_NO_WINDOWS_TEXT,
-                        keyboards.after_reply_menu(),
+                        chat_id, text_error, keyboards.after_reply_menu()
                     )
                 ]
             if self._visual_gate and not session.visual_mode:
@@ -2749,15 +3290,33 @@ class TelegramBot:
                 today=target,
                 slots=schedule_slots,
                 facts=facts,
+                tomorrow_slots=tomorrow_slots,
             )
             plan_row = build_schedule_slots_plan_row(
-                location_id, today=target, slots=schedule_slots
+                location_id,
+                today=target,
+                slots=schedule_slots,
+                tomorrow_slots=tomorrow_slots,
             )
             # Сторис получает поля из окон, без отдельной генерации текста.
             story_text = build_schedule_slots_story(
-                schedule_slots, today=self._today(), caption=draft.text
+                schedule_slots,
+                today=self._today(),
+                caption=draft.text,
+                contacts=contacts_from_profile(location_id, facts.profile),
             )
         else:
+            if not uses_legacy_report:
+                # У Беляево нет legacy-отчёта: таблица расписания не настроена
+                # или филиал не задан — окон взять неоткуда.
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        schedule_data.SCHEDULE_NO_BRANCH_TEXT,
+                        keyboards.after_reply_menu(),
+                    )
+                ]
             loader = self._schedule_loader_factory or load_schedule_for_day
             try:
                 today_report, tomorrow_report = loader(target)
@@ -2839,6 +3398,18 @@ class TelegramBot:
                 )
                 or {}
             )
+        # Локация черновика обязана совпадать с локацией слотов, контактов и
+        # бренда: иначе в пост попадут чужие данные (сценарий 3).
+        draft_location = str(getattr(draft, "location_id", "") or "")
+        if not same_location(draft_location, location_id):
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    FREE_SLOTS_LOCATION_MISMATCH_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
         draft = replace(
             draft, post_format=normalize_post_format(session.post_format)
         )
@@ -2849,6 +3420,10 @@ class TelegramBot:
                     self._writer_factory(), location_id
                 )
         except Exception:
+            logger.warning(
+                "Недавние публикации для «Свободных окошек» недоступны.",
+                exc_info=True,
+            )
             recent = []
         try:
             save_post_draft(draft)
@@ -2858,6 +3433,7 @@ class TelegramBot:
                 facts=facts,
                 today=self._today(),
                 recent_publications=recent,
+                check_contacts=True,
             )
             report_path = save_validation_report(report, draft.publication_id)
         except Exception as exc:
@@ -2868,13 +3444,48 @@ class TelegramBot:
                     keyboards.after_reply_menu(),
                 )
             ]
+        # Снимок окон для «Карточки без фото» и повторной отрисовки карточки.
+        session.slots_context = (
+            (schedule_slots, tomorrow_slots, target)
+            if schedule_slots is not None
+            else None
+        )
         outcome = self._apply_visual(chat_id, draft, session)
         draft = outcome.draft
+        photo_paths = outcome.photo_paths
+        if (
+            schedule_slots is not None
+            and draft.format == FREE_SLOTS_FORMAT
+            and photo_paths
+            and getattr(draft, "visual_source", "") != SOURCE_PLAIN
+            and normalize_post_format(getattr(draft, "post_format", "post"))
+            in {STORY_FORMAT_POST, STORY_FORMAT_BOTH}
+        ):
+            # Карточка окошек: те же времена начала и группировка по должности,
+            # что и в тексте поста; текст не перекрывает область бренда.
+            card_path = self._free_slots_card(
+                photo_paths[0], draft, schedule_slots, tomorrow_slots, target
+            )
+            if card_path:
+                photo_paths = (card_path,)
+
+        if getattr(outcome, "brand_applied", ""):
+            try:
+                report.brand_applied = outcome.brand_applied
+                if report_path:
+                    save_validation_report(report, draft.publication_id)
+            except Exception:
+                logger.warning(
+                    "Признак брендирования не записан в отчёт CQG.", exc_info=True
+                )
         if session.visual_mode:
             try:
                 save_post_draft(draft)
             except Exception:
-                pass
+                logger.warning(
+                    "Черновик «Свободных окошек» не сохранён после визуала.",
+                    exc_info=True,
+                )
         session.pending_post = draft
         session.pending_post_plan = plan_row
         session.pending_post_report = report
@@ -2903,7 +3514,7 @@ class TelegramBot:
                     allow_approve=getattr(report, "decision", "") == "approve",
                     post_format=session.post_format,
                 ),
-                photo_paths=outcome.photo_paths,
+                photo_paths=photo_paths,
             )
         ]
         for text, markup in outcome.extra_messages:
@@ -2992,6 +3603,9 @@ class TelegramBot:
         try:
             foreign = foreign_niche_markers(idea, location_id)
         except Exception:
+            logger.warning(
+                "Проверка чужих тем недоступна.", exc_info=True
+            )
             foreign = ()
         if foreign:
             session.pending_post_idea = idea
@@ -3052,6 +3666,11 @@ class TelegramBot:
         )
         if confirmed:
             return self._approve_pending_post(chat_id, session)
+        if "сторис" in normalized or "сториз" in normalized:
+            # «Сторис» после черновика (в т.ч. «Свободных окошек») — формат
+            # этого же черновика, а не новый пост и не «нет черновика».
+            action = "fmt:both" if "пост" in normalized else "fmt:story"
+            return self._handle_post_format_callback(chat_id, session, action)
         if any(phrase in normalized for phrase in POST_STOCK_PHRASES):
             return [
                 OutgoingMessage(
@@ -3082,6 +3701,9 @@ class TelegramBot:
                 writer = self._writer_factory() if self._writer_factory else None
                 rows = list(writer.read_plans()) if writer is not None else []
             except Exception:
+                logger.warning(
+                    "План для «следующего поста» недоступен.", exc_info=True
+                )
                 rows = []
             row = next_row(rows, location_id, today) if rows else None
             if row is not None:
@@ -3102,6 +3724,9 @@ class TelegramBot:
             )
             catalog_miss = not coverage.covered
         except Exception:
+            logger.warning(
+                "Покрытие идеи базой не проверено.", exc_info=True
+            )
             catalog_miss = True
         target_date = self._idea_target_date(idea, location_id)
         plan_row = build_idea_row(
@@ -3128,6 +3753,9 @@ class TelegramBot:
             rule = load_platform_rule(policy, "Telegram")
             return rule.allowed_formats[0] if rule.allowed_formats else ""
         except Exception:
+            logger.warning(
+                "Формат поста по политике не определён.", exc_info=True
+            )
             return ""
 
     def _generate_plan_post(
@@ -3184,6 +3812,9 @@ class TelegramBot:
                 style_text = style.text
                 style_warnings = style.warnings
             except Exception:
+                logger.warning(
+                    "Примеры стиля постов недоступны.", exc_info=True
+                )
                 style_text = ""
                 style_warnings = ()
             triggers = supply_note_triggers_for_location(location_id)
@@ -3220,6 +3851,28 @@ class TelegramBot:
                     part for part in (draft.notes, extra_notes) if part
                 )
                 draft = replace(draft, notes=notes)
+            contacts_added = False
+            contact_fixes: tuple[str, ...] = ()
+            if normalize_post_format(
+                getattr(draft, "post_format", "post")
+            ) != STORY_FORMAT_STORY:
+                new_text, contacts_added = append_contact_block(
+                    draft.text, contacts_from_profile(location_id, facts.profile)
+                )
+                if contacts_added:
+                    draft = replace(
+                        draft,
+                        text=new_text,
+                        notes="\n".join(
+                            part
+                            for part in (
+                                draft.notes,
+                                "! Добавлен контактный блок из профиля локации.",
+                            )
+                            if part
+                        ),
+                    )
+                    contact_fixes = ("Добавлен контактный блок",)
             report = validate_post_draft(
                 draft,
                 plan_row=plan_row,
@@ -3228,7 +3881,14 @@ class TelegramBot:
                 recent_publications=recent,
                 require_supply_note=require_supply,
                 no_claims_as_warning=catalog_miss,
+                check_contacts=True,
             )
+            try:
+                report.contacts_added = contacts_added
+            except Exception:
+                logger.warning(
+                    "Признак добавления контактов не записан в отчёт.", exc_info=True
+                )
             report_path = save_validation_report(
                 report, draft.publication_id
             )
@@ -3270,11 +3930,22 @@ class TelegramBot:
         session.pending_post_idea = None
         outcome = self._apply_visual(chat_id, draft, session)
         draft = outcome.draft
+        if getattr(outcome, "brand_applied", ""):
+            try:
+                report.brand_applied = outcome.brand_applied
+                if report_path:
+                    save_validation_report(report, draft.publication_id)
+            except Exception:
+                logger.warning(
+                    "Признак брендирования не записан в отчёт CQG.", exc_info=True
+                )
         if session.visual_mode:
             try:
                 save_post_draft(draft)
             except Exception:
-                pass
+                logger.warning(
+                    "Черновик не сохранён после выбора визуала.", exc_info=True
+                )
         session.pending_post = draft
         self._remember_draft_visual_state(chat_id, draft, session)
         replies = [
@@ -3361,8 +4032,18 @@ class TelegramBot:
 
     # --- формат сторис (пункт 6) ------------------------------------------
 
-    def _story_background(self, draft) -> Path | None:
+    def _story_background(self, draft, session=None) -> Path | None:
+        """Фон сторис: ИСХОДНАЯ картинка без бренда поста, если она известна.
+
+        Брендированная копия (``…-brand-vN.png``) в сторис не годится: логотип
+        поста попал бы в кадр второй раз и обрезался при кропе 1080×1920.
+        """
+        candidates: list[str] = []
+        for item in getattr(session, "visual_original_paths", ()) or ():
+            candidates.append(str(item))
         for item in getattr(draft, "visual_paths", ()) or ():
+            candidates.append(str(item))
+        for item in candidates:
             path = Path(str(item))
             if path.is_file():
                 return path
@@ -3381,7 +4062,7 @@ class TelegramBot:
         session.pending_story_id = draft_id
         return story
 
-    def _render_story(self, background, story, draft):
+    def _render_story(self, background, story, draft, session=None):
         if self._story_renderer is not None:
             return self._story_renderer(background, story)
         return render_story_image(
@@ -3389,7 +4070,21 @@ class TelegramBot:
             story,
             output_dir=self._story_images_dir,
             publication_id=str(getattr(draft, "publication_id", "") or ""),
+            location_id=str(getattr(draft, "location_id", "") or ""),
+            brand=self._story_brand_enabled(session, background),
         )
+
+    def _story_brand_enabled(self, session, background=None) -> bool:
+        """False, если бренд уже есть: макет из банка или сам фон с брендом.
+
+        Второй раз логотип не накладываем — иначе на сторис их будет два
+        (правый верхний бренд поста + бренд сторис вверху по центру).
+        """
+        if bool(getattr(session, "visual_template_branded", False)):
+            return False
+        if background is not None and template_is_branded(Path(background).name):
+            return False
+        return True
 
     def _story_fields_text(
         self,
@@ -3454,7 +4149,7 @@ class TelegramBot:
                     ),
                 )
             ]
-        background = self._story_background(draft)
+        background = self._story_background(draft, session)
         if background is None:
             needs_question = (not session.visual_mode) or (
                 session.visual_mode in {"own", "brief"}
@@ -3505,7 +4200,7 @@ class TelegramBot:
             post_format=session.post_format,
         )
         try:
-            image = self._render_story(background, story, draft)
+            image = self._render_story(background, story, draft, session)
         except StoryFontMissingError:
             return [
                 OutgoingMessage(
@@ -3566,7 +4261,7 @@ class TelegramBot:
         try:
             save_post_draft(updated)
         except Exception:
-            pass
+            logger.warning("Смена формата не сохранена в черновике.", exc_info=True)
         report = session.pending_post_report
         report_path = session.pending_report_path or session.pending_post_path or ""
         if post_format == STORY_FORMAT_POST:
@@ -3614,10 +4309,12 @@ class TelegramBot:
         try:
             save_post_draft(updated)
         except Exception:
-            pass
+            logger.warning(
+                "Черновик сторис не сохранён после визуала.", exc_info=True
+            )
         session.pending_post = updated
         self._remember_draft_visual_state(chat_id, updated, session)
-        if self._story_background(updated) is None:
+        if self._story_background(updated, session) is None:
             extras = list(getattr(outcome, "extra_messages", ()) or ())
             if extras:
                 return [
@@ -4021,6 +4718,9 @@ class TelegramBot:
                 session.location_id or "", platform="Telegram"
             )
         except Exception:
+            logger.warning(
+                "Факты для правки плана недоступны.", exc_info=True
+            )
             facts = None
         try:
             edited = apply_plan_edit(
@@ -4233,6 +4933,7 @@ class TelegramBot:
                 for plan in registry.plans(limit=50)
             )
         except Exception:
+            logger.warning("Реестр планов недоступен.", exc_info=True)
             return False
 
     def _draft_request_needs_clarification(self, text: str, location_id: str) -> bool:
@@ -4250,6 +4951,9 @@ class TelegramBot:
                 text, location_id, collection=self._collection()
             )
         except Exception:
+            logger.warning(
+                "Проверка покрытия запроса недоступна.", exc_info=True
+            )
             return False
         return not bool(getattr(coverage, "covered", True))
 
@@ -4258,6 +4962,9 @@ class TelegramBot:
         try:
             facts = facts_factory(location_id, platform="Telegram")
         except Exception:
+            logger.warning(
+                "Названия позиций для уточнения недоступны.", exc_info=True
+            )
             return []
         return list(facts.entity_names())
 

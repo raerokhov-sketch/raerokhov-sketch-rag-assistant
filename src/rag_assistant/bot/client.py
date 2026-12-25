@@ -5,7 +5,7 @@
 и записей в сторонние сервисы нет.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 
@@ -57,8 +57,13 @@ class TelegramClient:
         text: str,
         *,
         reply_markup: Mapping | None = None,
+        entities: Sequence[Mapping] | None = None,
     ) -> dict:
-        """Отправляет текстовое сообщение."""
+        """Отправляет текстовое сообщение.
+
+        ``entities`` — сущности Bot API (например, ``text_link`` для слова
+        «Запишись»); смещения считаются в UTF-16, см. ``content.contacts``.
+        """
         if not str(text).strip():
             raise ValueError("Нельзя отправить пустое сообщение.")
         data: dict[str, object] = {
@@ -66,6 +71,8 @@ class TelegramClient:
             "text": text[:MAX_MESSAGE_LENGTH],
             "disable_web_page_preview": True,
         }
+        if entities:
+            data["entities"] = json.dumps(list(entities), ensure_ascii=False)
         if reply_markup is not None:
             data["reply_markup"] = dict(reply_markup)
         return self._call("sendMessage", data, post=True)
@@ -84,6 +91,7 @@ class TelegramClient:
         photo_path: str | Path,
         *,
         caption: str | None = None,
+        caption_entities: Sequence[Mapping] | None = None,
         reply_markup: Mapping | None = None,
     ) -> dict:
         """Отправляет одно изображение файлом (multipart)."""
@@ -93,6 +101,10 @@ class TelegramClient:
         data: dict[str, object] = {"chat_id": chat_id}
         if caption:
             data["caption"] = str(caption)[:MAX_CAPTION_LENGTH]
+        if caption and caption_entities:
+            data["caption_entities"] = json.dumps(
+                list(caption_entities), ensure_ascii=False
+            )
         if reply_markup is not None:
             data["reply_markup"] = json.dumps(dict(reply_markup), ensure_ascii=False)
         url = f"{API_BASE}/bot{self._token}/sendPhoto"

@@ -10,6 +10,7 @@ from pathlib import Path
 from ..knowledge.locations import parse_locations, salon_branch, same_location
 from . import alcohol
 from .claims import collect_fact_references, extract_claims
+from .contacts import contacts_from_profile, contacts_present, find_foreign_contacts
 from .dates import project_today
 from .drafts import PostDraft
 from .entities import contains_name
@@ -1330,6 +1331,48 @@ def check_free_slots(
     return issues
 
 
+def check_contact_details(
+    draft: PostDraft, facts: Facts, policy: ContentPolicy
+) -> list[ValidationIssue]:
+    """Контакты из профиля: ``missing_contacts`` и ``foreign_contact``.
+
+    Проверка включается в рабочем пайплайне (после добавления контактного
+    блока), поэтому по умолчанию :func:`validate_post_draft` её не запускает:
+    иначе старые черновики без блока ломают golden-кейсы CQG.
+    """
+    contacts = contacts_from_profile(draft.location_id, facts.profile)
+    severities = policy.fact_severities
+    issues: list[ValidationIssue] = []
+    seen: set[str] = set()
+    for value in find_foreign_contacts(draft.text, contacts):
+        if value in seen:
+            continue
+        seen.add(value)
+        issues.append(
+            _issue(
+                severities,
+                "factual",
+                "foreign_contact",
+                "В тексте контакт, которого нет в таблице профиля локации.",
+                evidence=value,
+                default="error",
+            )
+        )
+    if (contacts.phone or contacts.telegram) and not contacts_present(
+        draft.text, contacts
+    ):
+        issues.append(
+            _issue(
+                severities,
+                "factual",
+                "missing_contacts",
+                "В тексте поста нет телефона или Telegram из профиля локации.",
+                default="warning",
+            )
+        )
+    return issues
+
+
 def validate_post_draft(
     draft: PostDraft,
     *,
@@ -1344,6 +1387,7 @@ def validate_post_draft(
     require_supply_note: bool = False,
     no_claims_as_warning: bool = False,
     recent_publications: list[dict[str, str]] | None = None,
+    check_contacts: bool = False,
 ) -> ValidationReport:
     """Прогоняет пост через все слои и возвращает отчёт с доказательствами."""
     validation_today = today or project_today()
@@ -1393,6 +1437,8 @@ def validate_post_draft(
     issues.extend(
         check_duplicate_recent(draft, recent_publications, policy)
     )
+    if check_contacts:
+        issues.extend(check_contact_details(draft, facts, policy))
 
     judge_result: JudgeResult | None = None
     if with_judge and policy.judge.enabled:

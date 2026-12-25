@@ -38,6 +38,10 @@ class Session:
     pending_post_plan: dict | None = None
     pending_post_report: object | None = None
     pending_post_path: object | None = None
+    # Снимок окон расписания последнего черновика «Свободных окошек»:
+    # (ScheduleSlots, tomorrow_slots, дата) — нужен, чтобы перерисовать карточку
+    # на фирменном фоне без повторного чтения таблицы.
+    slots_context: object | None = None
     post_format: str = "post"
     awaiting_post_confirmation: bool = False
     pending_post_idea: str | None = None
@@ -52,9 +56,14 @@ class Session:
     pending_visual_location: str | None = None
     visual_template_found: bool = False
     visual_generated: bool = False
+    # Макет из медиабанка уже с брендом: второй логотип не накладываем.
+    visual_template_branded: bool = False
     # «Утверждаю, нужно сформировать визуал»: после визуала сразу утвердить.
     pending_visual_approve: bool = False
     user_visual_paths: list = field(default_factory=list)
+    # Исходные изображения визуала ДО наложения бренда (для сторис и повторного
+    # брендирования): бренд поста в сторис не попадает, логотип не дублируется.
+    visual_original_paths: list = field(default_factory=list)
     # Последний утверждённый пост: визуал к нему можно выбрать и после смены
     # режима/локации; сбрасывается только новым утверждением или после
     # применения визуала (и по TTL 24 часа).
@@ -92,6 +101,7 @@ class Session:
         self.pending_post_plan = None
         self.pending_post_report = None
         self.pending_post_path = None
+        self.slots_context = None
         self.post_format = "post"
         self.awaiting_post_confirmation = False
         self.pending_post_idea = None
@@ -106,8 +116,10 @@ class Session:
         self.pending_visual_location = None
         self.visual_template_found = False
         self.visual_generated = False
+        self.visual_template_branded = False
         self.pending_visual_approve = False
         self.user_visual_paths = []
+        self.visual_original_paths = []
         # last_approved намеренно не сбрасывается: он живёт до нового
         # утверждения, применения визуала или истечения TTL (24 часа).
         self.deferred_request = None

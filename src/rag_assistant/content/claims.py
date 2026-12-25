@@ -94,6 +94,30 @@ def _entity_for_marker(
     return ""
 
 
+# Название должности из таблицы расписания («Мастер маникюра и педикюра»)
+# не является утверждением об услуге: маркер услуги внутри должности не
+# считается фактом, который нужно подтверждать прайсом.
+_POSITION_PREFIX = re.compile(
+    r"(?<![а-яa-z])(?:мастер|специалист|технолог|стилист|врач|администратор)"
+    r"[а-яa-z]*\s+(?:по\s+)?(?:[а-яa-z0-9-]+\s+){0,2}$"
+)
+
+
+def _only_in_position_context(normalized: str, marker_norm: str) -> bool:
+    """True: каждое вхождение маркера стоит внутри названия должности."""
+    found = False
+    cursor = 0
+    while True:
+        index = normalized.find(marker_norm, cursor)
+        if index < 0:
+            return found
+        found = True
+        prefix = normalized[max(0, index - 60) : index]
+        if not _POSITION_PREFIX.search(prefix):
+            return False
+        cursor = index + len(marker_norm)
+
+
 def _service_claims(
     text: str,
     normalized: str,
@@ -106,7 +130,9 @@ def _service_claims(
         (marker, marker_norm, _entity_for_marker(facts.services, marker_norm))
         for marker in markers
         for marker_norm in (_norm(marker),)
-        if marker_norm and marker_norm in normalized
+        if marker_norm
+        and marker_norm in normalized
+        and not _only_in_position_context(normalized, marker_norm)
     ]
     has_entity = any(entity for _marker, _norm_, entity in candidates)
     for marker, marker_norm, entity in candidates:
