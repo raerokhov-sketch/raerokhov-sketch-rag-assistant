@@ -135,6 +135,11 @@ from ..content.quality_gate import validate_post_draft
 from ..content.sheet_writer import approve_post
 from ..content.quality_models import QualityGateError
 from ..content.quality_reports import save_validation_report
+from ..content import publication as publication_service
+from ..content.publication_registry import (
+    PUBLICATION_STATUS_PUBLISHED,
+    PublicationRegistry,
+)
 from ..sheets.errors import PlanDateConflictError, SheetsError
 from . import actions as visual_actions_registry
 from . import keyboards
@@ -986,6 +991,14 @@ class TelegramBot:
         story_text_factory=None,
         story_renderer=None,
         story_images_dir=None,
+        publication_channels=None,
+        publish_client=None,
+        publish_client_factory=None,
+        publish_dry_run: bool | None = None,
+        publication_registry=None,
+        publication_registry_factory=None,
+        publish_sleep=None,
+        post_drafts_dir=None,
     ) -> None:
         self._assistant = assistant
         self._assistant_factory = assistant_factory or _default_assistant
@@ -1009,6 +1022,14 @@ class TelegramBot:
         self._story_text_factory = story_text_factory or self._default_story_text
         self._story_renderer = story_renderer
         self._story_images_dir = story_images_dir
+        self._publish_channels = publication_channels
+        self._publish_client = publish_client
+        self._publish_client_factory = publish_client_factory
+        self._publish_dry_run = publish_dry_run
+        self._publish_registry = publication_registry
+        self._publish_registry_factory = publication_registry_factory
+        self._publish_sleep = publish_sleep
+        self._post_drafts_dir = post_drafts_dir
         # Последнее нажатие кнопки локации: (location_id, момент) — защита от
         # двойного клика (пункт 21а).
         self._location_picks: dict[int, tuple[str, float]] = {}
@@ -1562,6 +1583,8 @@ class TelegramBot:
         data = str(callback.get("data") or "")
         session = self._sessions.get(int(chat_id))
 
+        if data.startswith("pub:"):
+            return self._handle_publication_callback(int(chat_id), session, data)
         if visual_actions_registry.is_visual_callback(data):
             return self._handle_visual_callback(int(chat_id), session, data)
         if visual_actions_registry.post_format_action(data) is not None:
@@ -4417,20 +4440,29 @@ class TelegramBot:
                     keyboards.post_actions(),
                 )
             ]
-        approved_draft = session.pending_post
+        approved_draft = replace(session.pending_post, status=POST_STATUS_APPROVED)
         approved_at = datetime.now(timezone.utc).replace(microsecond=0)
+        location_id = str(getattr(approved_draft, "location_id", "") or "")
+        profile: dict = {}
+        try:
+            profile = dict(getattr(facts, "profile", {}) or {})
+        except Exception:
+            profile = {}
+        contacts = contacts_from_profile(location_id, profile) if profile else None
         session.reset()
         # Визуал к последнему утверждённому посту доступен до нового
         # утверждения, применения визуала или истечения TTL (24 часа).
         session.last_approved = {
             "publication_id": str(record["publication_id"]),
-            "location_id": str(getattr(approved_draft, "location_id", "") or ""),
+            "location_id": location_id,
             "format": str(getattr(approved_draft, "format", "") or ""),
             "visual_description": str(
                 getattr(approved_draft, "visual_description", "") or ""
             ),
             "approved_at": approved_at.isoformat(),
             "draft": approved_draft,
+            "report": report,
+            "contacts": contacts,
         }
         linked_plan = record.get("plan_linked")
         plan_status_text = (
@@ -4443,10 +4475,195 @@ class TelegramBot:
                 chat_id,
                 f"Пост утверждён: {record['publication_id']}. "
                 + plan_status_text
-                + "В соцсети ничего не публикуется; published_at пуст.",
-                keyboards.main_menu(),
+                + "Публикация — только после кнопки «Опубликовать» и подтверждения.",
+                keyboards.approved_publication_actions(
+                    allow_publish=self._publish_available(approved_draft)
+                ),
             )
         ]
+    # --- публикация утверждённого поста в канал ---------------------------
+
+    def _publication_channels_map(self) -> dict:
+        """Каналы локаций: из настроек бота или ``PUBLISH_CHAT_ID_<LOCATION_ID>``."""
+        if self._publish_channels is not None:
+            return dict(self._publish_channels)
+        channels, warnings = publication_service.channels_from_env()
+        for warning in warnings:
+            logger.warning("%s", warning)
+        return channels
+
+    def _publication_registry_store(self) -> PublicationRegistry:
+        if self._publish_registry is None:
+            if self._publish_registry_factory is not None:
+                self._publish_registry = self._publish_registry_factory()
+            else:
+                self._publish_registry = PublicationRegistry()
+        return self._publish_registry
+
+    def _publish_client_instance(self):
+        if self._publish_client is not None:
+            return self._publish_client
+        if self._publish_client_factory is not None:
+            return self._publish_client_factory()
+        return None
+
+    def _dry_run_enabled(self) -> bool:
+        if self._publish_dry_run is not None:
+            return bool(self._publish_dry_run)
+        from ..config import PUBLISH_DRY_RUN
+
+        return bool(PUBLISH_DRY_RUN)
+
+    def _publish_available(self, draft) -> bool:
+        """True, если для черновика есть канал локации и формат не сторис."""
+        if draft is None:
+            return False
+        if publication_service.post_format_of(draft) == STORY_FORMAT_STORY:
+            return False
+        location_id = str(getattr(draft, "location_id", "") or "")
+        channel = publication_service.channel_for(
+            location_id, self._publication_channels_map()
+        )
+        return channel is not None
+
+    def _publication_state(self, session):
+        """Утверждённый черновик, отчёт CQG и контакты из ``last_approved``."""
+        draft = self._approved_draft(session)
+        if draft is None:
+            return None, None, None
+        info = getattr(session, "last_approved", None)
+        info = info if isinstance(info, dict) else {}
+        return draft, info.get("report"), info.get("contacts")
+
+    def _handle_publication_callback(
+        self, chat_id: int, session, data: str
+    ) -> list[OutgoingMessage]:
+        if data == "pub:preview":
+            return self._publication_preview(chat_id, session)
+        if data == "pub:send":
+            return self._publish_approved_post(chat_id, session)
+        if data == "pub:cancel":
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Публикация отменена: пост остаётся утверждённым, в канал "
+                    "ничего не отправлено.",
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        return [
+            OutgoingMessage(
+                chat_id, "Неизвестное действие публикации.", keyboards.main_menu()
+            )
+        ]
+
+
+
+    def _publication_preview(self, chat_id: int, session) -> list[OutgoingMessage]:
+        """Предпросмотр канала: текст и картинка как уйдут, затем подтверждение."""
+        draft, report, contacts = self._publication_state(session)
+        if draft is None:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Нет утверждённого поста для публикации: сначала утвердите пост.",
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        channels = self._publication_channels_map()
+        try:
+            channel = publication_service.check_publishable(
+                draft, report, channels, contacts=contacts
+            )
+        except publication_service.PublicationNotAllowed as exc:
+            return [OutgoingMessage(chat_id, str(exc), keyboards.after_reply_menu())]
+        existing = self._publication_registry_store().get(draft.publication_id)
+        if existing is not None and existing.status == PUBLICATION_STATUS_PUBLISHED:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    f"Пост {draft.publication_id} уже опубликован: повторная "
+                    "публикация заблокирована.",
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        try:
+            photo, photo_warnings = publication_service.prepare_photo(draft)
+        except publication_service.PublicationError as exc:
+            return [OutgoingMessage(chat_id, str(exc), keyboards.after_reply_menu())]
+        steps = publication_service.plan_steps(
+            str(getattr(draft, "text", "") or ""), has_photo=photo is not None
+        )
+        text = publication_service.preview_text(
+            draft,
+            channel=channel,
+            report=report,
+            photo=photo,
+            steps=steps,
+            dry_run=self._dry_run_enabled(),
+            existing=existing,
+            extra_notes=photo_warnings,
+        )
+        photo_paths = (str(photo),) if photo is not None else ()
+        return [
+            OutgoingMessage(
+                chat_id,
+                text,
+                keyboards.publish_confirm_actions(),
+                photo_paths=photo_paths,
+            )
+        ]
+
+    def _publish_approved_post(self, chat_id: int, session) -> list[OutgoingMessage]:
+        """Отправка в канал только после «Опубликовать сейчас»."""
+        draft, report, contacts = self._publication_state(session)
+        if draft is None:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    "Нет утверждённого поста для публикации: сначала утвердите пост.",
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        channels = self._publication_channels_map()
+        registry = self._publication_registry_store()
+        client = self._publish_client_instance()
+        try:
+            outcome = publication_service.publish_draft(
+                draft,
+                report=report,
+                channels=channels,
+                client=client,
+                dry_run=self._dry_run_enabled(),
+                registry=registry,
+                contacts=contacts,
+                drafts_dir=self._post_drafts_dir,
+                sleep=self._publish_sleep or time.sleep,
+            )
+        except publication_service.PublicationNotAllowed as exc:
+            return [OutgoingMessage(chat_id, str(exc), keyboards.after_reply_menu())]
+        except publication_service.PublicationError as exc:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    f"{exc} Черновик остаётся утверждённым, в канал ничего не "
+                    "отправлено.",
+                    keyboards.approved_publication_actions(
+                        allow_publish=self._publish_available(draft)
+                    ),
+                )
+            ]
+        if outcome.status == "partial":
+            keyboard = keyboards.publish_retry_actions()
+        elif outcome.status == "dry_run":
+            keyboard = keyboards.approved_publication_actions(
+                allow_publish=self._publish_available(draft)
+            )
+        else:
+            # Пост опубликован: кнопка «Опубликовать» исчезает.
+            keyboard = keyboards.after_reply_menu()
+        return [OutgoingMessage(chat_id, outcome.text, keyboard)]
+
 
     def _reset_plan_history(self, session) -> None:
         """Забывает темы прошлого плана: смена локации или периода."""

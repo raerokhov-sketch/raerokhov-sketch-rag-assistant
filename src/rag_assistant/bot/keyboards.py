@@ -237,3 +237,32 @@ def no_plan_menu() -> dict:
             [("⬅️ В меню", "menu")],
         ]
     )
+
+
+def approved_publication_actions(*, allow_publish: bool = True) -> dict:
+    """Кнопки после утверждения поста: «Опубликовать» (предпросмотр канала)."""
+    rows: list[list[tuple[str, str]]] = []
+    if allow_publish:
+        rows.append([("📤 Опубликовать", "pub:preview")])
+    rows.append([("⬅️ В меню", "menu")])
+    return _keyboard(rows)
+
+
+def publish_confirm_actions() -> dict:
+    """Подтверждение публикации в канал: только после «Опубликовать сейчас»."""
+    return _keyboard(
+        [
+            [("✅ Опубликовать сейчас", "pub:send")],
+            [("❌ Отмена", "pub:cancel")],
+        ]
+    )
+
+
+def publish_retry_actions() -> dict:
+    """Кнопки после частичной публикации: досылка только недостающего."""
+    return _keyboard(
+        [
+            [("🔁 Допубликовать", "pub:send")],
+            [("⬅️ В меню", "menu")],
+        ]
+    )

@@ -110,7 +110,19 @@ TELEGRAM_ALLOWED_USER_IDS = tuple(
     for value in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").replace(" ", "").split(",")
     if value.isdigit()
 )
+# Доступ к боту: список разрешённых Telegram user id через запятую. Пусто —
+# бот не отвечает никому (закрыт по умолчанию). Значение разбирает
+# bot/access.py: некорректные элементы игнорируются с предупреждением.
+ALLOWED_TELEGRAM_USER_IDS = os.getenv("ALLOWED_TELEGRAM_USER_IDS", "").strip()
 TELEGRAM_POLL_TIMEOUT = int(os.getenv("TELEGRAM_POLL_TIMEOUT", "25"))
+# Публикация утверждённых постов в Telegram-канал: сухой прогон по умолчанию.
+# Боевая отправка включается только явным PUBLISH_DRY_RUN=false.
+PUBLISH_DRY_RUN = os.getenv("PUBLISH_DRY_RUN", "true").strip().lower() not in {
+    "false",
+    "0",
+    "no",
+    "off",
+}
 
 
 def require_api_key() -> str:

@@ -7,13 +7,15 @@ import time
 from pathlib import Path
 
 from ..config import (
-    TELEGRAM_ALLOWED_USER_IDS,
+    ALLOWED_TELEGRAM_USER_IDS,
+    PUBLISH_DRY_RUN,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_POLL_TIMEOUT,
     VISUAL_GATE,
 )
 from ..content import alcohol
 from ..content.contacts import prepare_for_send
+from .access import AccessGuard, parse_allowed_user_ids, startup_messages
 from .client import TelegramClient, TelegramError
 from .handlers import (
     TelegramBot,
@@ -46,11 +48,31 @@ def run_bot(
     bot: TelegramBot | None = None,
     *,
     poll_timeout: int | None = None,
+    allowed_user_ids=None,
+    enforce_access: bool | None = None,
 ) -> None:
-    """Запускает цикл получения обновлений и отправки ответов."""
+    """Запускает цикл получения обновлений и отправки ответов.
+
+    Доступ закрыт по умолчанию: ``ALLOWED_TELEGRAM_USER_IDS`` (или
+    ``allowed_user_ids``) задаёт список id; пустой список — бот молчит.
+    Проверка стоит здесь, на транспортном слое, до разбора апдейта, чтобы
+    чужие сообщения не тратили деньги на модель и не попадали в лог текстом.
+    ``enforce_access`` по умолчанию включён для штатного запуска (``bot=None``);
+    при явно переданном ``bot`` (тесты, встраивание) проверку можно включить
+    принудительно.
+    """
+    raw_allowed = (
+        ALLOWED_TELEGRAM_USER_IDS if allowed_user_ids is None else allowed_user_ids
+    )
+    ids, issues = parse_allowed_user_ids(raw_allowed)
+    for issue in issues:
+        print(issue)
+    for line in startup_messages(ids):
+        print(line)
     warning = alcohol.startup_warning()
     if warning:
         print(warning)
+    injected_bot = bot is not None
     if client is None:
         if not TELEGRAM_BOT_TOKEN:
             raise SystemExit(
@@ -59,14 +81,18 @@ def run_bot(
         client = TelegramClient(TELEGRAM_BOT_TOKEN)
     if bot is None:
         bot = TelegramBot(
-            allowed_user_ids=TELEGRAM_ALLOWED_USER_IDS,
+            allowed_user_ids=ids,
             writer_factory=_default_writer,
             plan_edit_llm_factory=_default_plan_edit_llm,
             visual_gate=VISUAL_GATE,
             media_resolver_factory=_default_media_resolver,
             voice_fetcher_factory=lambda: client,
+            publish_client=client,
+            publish_dry_run=PUBLISH_DRY_RUN,
         )
 
+    guard_enabled = (not injected_bot) if enforce_access is None else bool(enforce_access)
+    guard = AccessGuard(allowed_ids=ids) if guard_enabled else None
     timeout = poll_timeout or TELEGRAM_POLL_TIMEOUT
     offset: int | None = None
     print("Telegram-бот запущен. Публикаций нет: только черновики и проверка.")
@@ -82,6 +108,16 @@ def run_bot(
             for update in updates:
                 offset = int(update.get("update_id", 0)) + 1
                 callback = update.get("callback_query")
+                if guard is not None and not guard.allows(update):
+                    # Полное молчание для чужих: ни текста, ни обращения к модели.
+                    # На callback — пустой ответ без текста, чтобы не висел индикатор.
+                    if isinstance(callback, dict) and callback.get("id"):
+                        try:
+                            client.answer_callback_query(str(callback["id"]))
+                        except TelegramError:
+                            pass
+                    guard.log_denied(update)
+                    continue
                 if isinstance(callback, dict) and callback.get("id"):
                     try:
                         client.answer_callback_query(str(callback["id"]))
