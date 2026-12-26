@@ -90,6 +90,14 @@ SLOTS_MAX_WINDOWS = int(os.getenv("SLOTS_MAX_WINDOWS", "4") or "4")
 SLOTS_MAX_WINDOWS_TOTAL = int(
     os.getenv("SLOTS_MAX_WINDOWS_TOTAL", "8") or "8"
 )
+# Фон карточки «Свободные окошки» (запуск 12А): после генерации фон проверяется
+# вопросом к chat-модели с поддержкой изображений («есть ли буквы/цифры?»).
+# SLOTS_BG_TEXT_CHECK=false отключает проверку; SLOTS_BG_MAX_RETRIES — сколько
+# раз перегенерировать фон, если текст найден (0 — без повторов).
+SLOTS_BG_TEXT_CHECK = os.getenv(
+    "SLOTS_BG_TEXT_CHECK", "true"
+).strip().lower() in {"1", "true", "yes"}
+SLOTS_BG_MAX_RETRIES = max(0, int(os.getenv("SLOTS_BG_MAX_RETRIES", "1") or "1"))
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
 GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()

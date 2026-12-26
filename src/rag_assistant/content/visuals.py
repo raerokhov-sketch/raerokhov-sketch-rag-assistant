@@ -32,6 +32,7 @@ from .media_bank import (
     load_media_index,
 )
 from .policies import DEFAULT_POLICY_DIR, niche_for_location
+from .safety import FREE_SLOTS_FORMAT
 
 IMAGES_DIR = PROJECT_ROOT / "output" / "post_images"
 STORY_CROP_SIZE = (1080, 1920)
@@ -48,7 +49,7 @@ FORMAT_SIZES = {
 FORMAT_HINTS = {
     "Пост": "вертикальный пост 4:5",
     "Сторис-серия": "вертикальная история 9:16",
-    "Свободные окошки": "вертикальная карточка 9:16 для сторис",
+    "Свободные окошки": "вертикальный фон 9:16 для сторис",
     "Reels": "вертикальный кадр 9:16",
     "Карусель": "квадратный кадр 1:1 для карусели",
 }
@@ -74,6 +75,25 @@ STORY_FRAME_CONSTRAINTS = (
     "без текста, логотипов и водяных знаков",
 )
 STORY_FRAME_FORMATS = frozenset({"Сторис-серия", "Reels"})
+# Фон карточки «Свободные окошки» (запуск 12А): панель слотов и логотип
+# накладывает бот, поэтому модель генерирует только фон. Жёсткое ограничение
+# применяется к любой генерации окошек: первая картинка, «Другая картинка»,
+# регенерация.
+SLOTS_BG_CONSTRAINTS = (
+    "только фон без текста: без букв, цифр, надписей, вывесок, табличек, "
+    "досок, карточек, меню, бумаги, экранов, логотипов и водяных знаков",
+    "без людей",
+)
+SLOTS_BG_COMPOSITION = (
+    "спокойный интерьер салона или нейтральная текстура и предметы на столе, "
+    "мягкий свет, приглушённые тона; свободное место по центру и сверху справа "
+    "для панели и логотипа"
+)
+SLOTS_BG_STYLE = (
+    "Стиль: фотореалистично, мягкий свет, приглушённые тона, чистая "
+    "композиция; это только фон — панель со временами и логотип добавляет бот, "
+    "поэтому на изображении нет надписей и символов."
+)
 MAX_ESSENCE_CHARS = 500
 SOURCE_DRIVE = "drive"
 SOURCE_GENERATED = "generated"
@@ -131,10 +151,21 @@ def is_story_frame(draft: PostDraft) -> bool:
     return format_name in STORY_FRAME_FORMATS or post_format in {"story", "both"}
 
 
+def is_slots_background(draft: PostDraft) -> bool:
+    """True для постов «Свободные окошки»: генерируется только фон без текста."""
+    return " ".join(str(draft.format or "").split()) == FREE_SLOTS_FORMAT
+
+
 def build_image_prompt(draft: PostDraft, *, niche: str = "") -> str:
-    """Промпт из заголовка, visual_description, сути текста и формата."""
+    """Промпт из заголовка, visual_description, сути текста и формата.
+
+    Для «Свободных окошек» промпт описывает только фон: панель со временами и
+    логотип накладывает бот, поэтому текст публикации в промпт не попадает, а
+    ограничения запрещают любые буквы и цифры на изображении (запуск 12А).
+    """
     resolved_niche = niche or niche_for_draft(draft)
     mode = alcohol.policy_mode()
+    slots_background = is_slots_background(draft)
     title = " ".join(str(draft.title or draft.topic or "").split())
     topic = " ".join(str(draft.topic or "").split())
     visual = " ".join(str(draft.visual_description or "").split())
@@ -151,8 +182,21 @@ def build_image_prompt(draft: PostDraft, *, niche: str = "") -> str:
         constraints.extend(DRINKS_CONSTRAINTS)
     if mode:
         constraints.extend(ALCOHOL_VISUAL_CONSTRAINTS)
+    if slots_background:
+        constraints = list(SLOTS_BG_CONSTRAINTS) + constraints
     if is_story_frame(draft):
         constraints.extend(STORY_FRAME_CONSTRAINTS)
+    if slots_background:
+        lines = [
+            f"Фон для публикации: {title}.",
+            f"Формат: {format_name} ({format_hint(format_name)}), размер {size}.",
+            f"Композиция: {SLOTS_BG_COMPOSITION}.",
+        ]
+        if visual:
+            lines.append(f"Фон: {visual}")
+        lines.append("Ограничения: " + "; ".join(constraints) + ".")
+        lines.append(SLOTS_BG_STYLE)
+        return "\n".join(lines)
     lines = [
         f"Иллюстрация для публикации: {title}.",
         f"Тема: {topic}." if topic else "Тема: магазин и товары.",

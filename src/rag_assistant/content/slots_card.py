@@ -12,8 +12,9 @@
 * панель по высоте ровно по содержимому плюс отступы, скруглённые углы, поля
   по бокам 6% ширины, стоит в средней/нижней части картинки;
 * заголовок и панель не пересекают область бренда (``branding.post_brand_box``);
-  бренд рисуется ПОСЛЕ панели и поверх всего, при тёмном фоне под ним светлая
-  полупрозрачная плашка;
+  бренд рисуется ПОСЛЕ панели и поверх всего, под ним всегда светлая
+  полупрозрачная плашка со скруглёнными углами (``brand_plate_box``) — логотип
+  читается и на светлом интерьере, и на тёмной текстуре;
 * шрифты DejaVuSans / DejaVuSans-Bold, кегль не ниже ``CARD_MIN_FONT``;
   контакты и часы работы на карточку не выносятся.
 
@@ -44,8 +45,12 @@ PANEL_PADDING_RATIO = 0.035
 PANEL_RADIUS_RATIO = 0.03
 PANEL_BLUR_RATIO = 0.012
 TEXT_COLOR = (255, 255, 255, 255)
+# Лёгкая светлая полупрозрачная плашка под логотипом (запуск 12А): рисуется на
+# любом фоне, чтобы бренд читался на светлом интерьере и на тёмной текстуре.
 BRAND_PLATE_ALPHA = 170
-BRAND_PLATE_LUMINANCE = 120
+BRAND_PLATE_PAD_RATIO = 0.01
+BRAND_PLATE_MIN_PAD = 6
+BRAND_PLATE_RADIUS_RATIO = 0.015
 
 
 @dataclass(frozen=True)
@@ -140,7 +145,7 @@ def _title_size(draw, text: str, font_path: Path, max_width: int, start: int) ->
 
 
 def _luminance(image, box) -> float:
-    """Средняя яркость области (для выбора плашки под логотип)."""
+    """Средняя яркость области фона (диагностика раскладки карточки)."""
     from PIL import ImageStat
 
     left, top, right, bottom = (max(0, int(value)) for value in box)
@@ -149,6 +154,44 @@ def _luminance(image, box) -> float:
     return float(
         ImageStat.Stat(image.crop((left, top, right, bottom)).convert("L")).mean[0]
     )
+
+
+def brand_plate_box(
+    brand_box: tuple[int, int, int, int], width: int
+) -> tuple[int, int, int, int]:
+    """Границы светлой плашки под брендом: область логотипа плюс отступ.
+
+    Плашка чуть больше области бренда (``BRAND_PLATE_PAD_RATIO`` ширины), но не
+    доходит до панели слотов: панель начинается ниже ``brand_box`` с зазором.
+    """
+    pad = max(BRAND_PLATE_MIN_PAD, int(width * BRAND_PLATE_PAD_RATIO))
+    return (
+        brand_box[0] - pad,
+        brand_box[1] - pad,
+        brand_box[2] + pad,
+        brand_box[3] + pad,
+    )
+
+
+def _draw_brand_plate(canvas, brand_box: tuple[int, int, int, int]) -> object:
+    """Рисует светлую полупрозрачную плашку со скруглёнными углами под бренд."""
+    from PIL import Image, ImageDraw
+
+    width, height = canvas.size
+    left, top, right, bottom = brand_plate_box(brand_box, width)
+    left, top = max(0, left), max(0, top)
+    right, bottom = min(width, right), min(height, bottom)
+    if right <= left or bottom <= top:
+        return canvas
+    plate = Image.new("RGBA", (right - left, bottom - top), (0, 0, 0, 0))
+    ImageDraw.Draw(plate).rounded_rectangle(
+        [0, 0, plate.width - 1, plate.height - 1],
+        radius=max(BRAND_PLATE_MIN_PAD, int(width * BRAND_PLATE_RADIUS_RATIO)),
+        fill=(255, 255, 255, BRAND_PLATE_ALPHA),
+    )
+    composed = canvas.copy()
+    composed.alpha_composite(plate, (left, top))
+    return composed
 
 
 def render_slots_card(
@@ -275,22 +318,10 @@ def render_slots_card(
     else:
         text_bbox = (content_left, panel_top + padding, content_left, panel_top)
 
-    # Бренд — правый верхний угол, ПОСЛЕ панели и поверх всего.
+    # Бренд — правый верхний угол, ПОСЛЕ панели и поверх всего; под логотипом
+    # всегда светлая полупрозрачная плашка, чтобы он читался на любом фоне.
     if brand and location_id and brand_box is not None:
-        if _luminance(canvas, brand_box) < BRAND_PLATE_LUMINANCE:
-            plate = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-            pad = max(6, int(width * 0.01))
-            ImageDraw.Draw(plate).rounded_rectangle(
-                [
-                    brand_box[0] - pad,
-                    brand_box[1] - pad,
-                    brand_box[2] + pad,
-                    brand_box[3] + pad,
-                ],
-                radius=max(6, int(width * 0.015)),
-                fill=(255, 255, 255, BRAND_PLATE_ALPHA),
-            )
-            canvas = Image.alpha_composite(canvas, plate)
+        canvas = _draw_brand_plate(canvas, brand_box)
         canvas, _method = paste_brand(canvas, location_id, kind="post")
 
     directory = Path(output_dir) if output_dir is not None else source_path.parent

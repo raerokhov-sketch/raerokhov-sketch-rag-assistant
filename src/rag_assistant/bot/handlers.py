@@ -25,6 +25,7 @@ from ..knowledge.locations import (
     same_location,
 )
 from .. import schedule as schedule_data
+from ..config import SLOTS_BG_MAX_RETRIES, SLOTS_BG_TEXT_CHECK
 from ..content.assistant import GENERIC_CONTENT_WORDS
 from ..content.facts import assess_request_coverage, collect_facts
 from ..content.drafts import (
@@ -111,6 +112,7 @@ from ..content.contacts import (
     get_contacts,
 )
 from ..content.safety import FREE_SLOTS_FORMAT
+from ..content.visual_text_check import has_text as background_has_text
 from ..content.story import (
     FONT_MISSING_TEXT,
     POST_FORMAT_TITLES,
@@ -383,6 +385,12 @@ VISUAL_GENERATED_TEXT = (
     "Нажмите «Другая картинка», чтобы получить новый вариант."
 )
 VISUAL_GENERATE_ERROR_TEXT = "Не удалось сгенерировать картинку: {error}"
+# Фон окошек после повторов всё равно с текстом: результат оставляем, но
+# предупреждаем — второй вариант можно получить кнопкой (запуск 12А).
+SLOTS_BG_TEXT_WARNING = (
+    "На фоне может быть текст: нажмите «Другая картинка», чтобы получить "
+    "новый вариант."
+)
 # Понятное сообщение вместо технической ошибки генерации (402, сеть, таймаут).
 VISUAL_GENERATE_UNAVAILABLE_TEXT = (
     "Генерация картинок сейчас недоступна, проверьте баланс у провайдера. "
@@ -967,6 +975,28 @@ def _human_error(exc: Exception) -> str:
     return text
 
 
+def _is_slots_background(draft) -> bool:
+    """True для постов «Свободные окошки»: фон проверяется на текст."""
+    return (
+        " ".join(str(getattr(draft, "format", "") or "").split())
+        == FREE_SLOTS_FORMAT
+    )
+
+
+def _safe_background_verdict(checker, path) -> bool | None:
+    """Ответ проверки фона: любая ошибка проверяющего — ``None`` (не мешает)."""
+    try:
+        return checker(path)
+    except Exception:  # noqa: BLE001 — проверка не должна ломать генерацию
+        logger.warning("Проверка фона на текст упала.", exc_info=True)
+        return None
+
+
+def _with_bg_warning(text: str, warning: str) -> str:
+    """Текст сообщения с предупреждением о возможном тексте на фоне."""
+    return f"{text}\n{warning}" if warning else text
+
+
 class TelegramBot:
     """Обрабатывает обновления Telegram и возвращает ответы для отправки."""
 
@@ -983,6 +1013,7 @@ class TelegramBot:
         visual_gate: bool = False,
         media_resolver_factory=None,
         image_generator_factory=None,
+        slots_bg_text_checker=None,
         voice_fetcher_factory=None,
         voice_transcriber_factory=None,
         visual_state_store: VisualStateStore | None = None,
@@ -1010,6 +1041,9 @@ class TelegramBot:
         self._visual_gate = visual_gate
         self._media_resolver_factory = media_resolver_factory
         self._image_generator_factory = image_generator_factory
+        # Проверка фона окошек на текст (запуск 12А): по умолчанию — вопрос к
+        # chat-модели с поддержкой изображений (content.visual_text_check).
+        self._slots_bg_text_checker = slots_bg_text_checker
         self._voice_fetcher_factory = voice_fetcher_factory
         self._voice_transcriber_factory = voice_transcriber_factory
         self._visual_states = (
@@ -2957,7 +2991,7 @@ class TelegramBot:
         session.visual_template_found = False
         generator = self._image_generator_factory or generate_image
         try:
-            result = generator(draft, crop_story=True)
+            result, bg_warning = self._generate_image_checked(draft, generator)
         except Exception as exc:
             message, markup = self._generation_failed(exc)
             return VisualOutcome(
@@ -2968,6 +3002,14 @@ class TelegramBot:
         draft_path, card_path, brand_applied = self._branded_visual(path, draft)
         session.visual_generated = True
         self._remember_visual_originals(session, (path,))
+        text = _with_bg_warning(
+            VISUAL_GENERATED_TEXT.format(
+                name=Path(card_path).name,
+                model=getattr(result, "model", ""),
+                size=getattr(result, "size", ""),
+            ),
+            bg_warning,
+        )
         return VisualOutcome(
             draft=replace(
                 draft, visual_source=SOURCE_GENERATED, visual_paths=(draft_path,)
@@ -2976,15 +3018,42 @@ class TelegramBot:
             brand_applied=brand_applied,
             extra_messages=(
                 (
-                    VISUAL_GENERATED_TEXT.format(
-                        name=Path(card_path).name,
-                        model=getattr(result, "model", ""),
-                        size=getattr(result, "size", ""),
-                    ),
+                    text,
                     keyboards.visual_actions(has_image=True),
                 ),
             ),
         )
+
+    def _generate_image_checked(self, draft, generator):
+        """Генерация картинки; для фонов окошек — проверка на текст и повтор.
+
+        Возвращает ``(результат, предупреждение)``. Панель со временами и
+        логотип бот накладывает сам, поэтому нарисованный моделью текст даёт
+        дубль и накладку: такой фон перегенерируется не более
+        ``SLOTS_BG_MAX_RETRIES`` раз. Если текст остался или проверить не
+        удалось, генерация продолжается как обычно (запуск 12А).
+        """
+        result = generator(draft, crop_story=True)
+        if not _is_slots_background(draft) or not SLOTS_BG_TEXT_CHECK:
+            return result, ""
+        checker = self._slots_bg_text_checker or background_has_text
+        verdict = _safe_background_verdict(checker, getattr(result, "path", ""))
+        attempts = 0
+        retries = max(0, int(SLOTS_BG_MAX_RETRIES))
+        while verdict is True and attempts < retries:
+            attempts += 1
+            try:
+                result = generator(draft, crop_story=True)
+            except Exception:  # noqa: BLE001 — повтор не должен ломать сценарий
+                logger.warning(
+                    "Повторная генерация фона «Свободных окошек» не удалась.",
+                    exc_info=True,
+                )
+                break
+            verdict = _safe_background_verdict(checker, getattr(result, "path", ""))
+        if verdict is True:
+            return result, SLOTS_BG_TEXT_WARNING
+        return result, ""
 
     def _generate_visual_for_pending_post(
         self, chat_id: int, session, *, regenerate: bool = False
@@ -3003,7 +3072,7 @@ class TelegramBot:
             ]
         generator = self._image_generator_factory or generate_image
         try:
-            result = generator(draft, crop_story=True)
+            result, bg_warning = self._generate_image_checked(draft, generator)
         except Exception as exc:
             message, markup = self._generation_failed(exc)
             return [OutgoingMessage(chat_id, message, markup)]
@@ -3043,10 +3112,13 @@ class TelegramBot:
             return story_messages
         reply = OutgoingMessage(
             chat_id,
-            VISUAL_GENERATED_TEXT.format(
-                name=Path(card_path).name,
-                model=getattr(result, "model", ""),
-                size=getattr(result, "size", ""),
+            _with_bg_warning(
+                VISUAL_GENERATED_TEXT.format(
+                    name=Path(card_path).name,
+                    model=getattr(result, "model", ""),
+                    size=getattr(result, "size", ""),
+                ),
+                bg_warning,
             ),
             keyboards.visual_actions(has_image=True),
             photo_paths=(card_path,),
