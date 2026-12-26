@@ -54,6 +54,7 @@ python -m rag_assistant ingest
 Без аргумента или с режимом `all` открывается общее меню со всеми компонентами:
 
 ```powershel
+python -m rag_assistant
 # или
 python -m rag_assistant all
 ```
