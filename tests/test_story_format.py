@@ -47,6 +47,7 @@ from rag_assistant.content.story import (
     detect_post_format,
     generate_story_text,
     render_story_image,
+    shorten_cta,
     shorten_to_limit,
 )
 
@@ -371,6 +372,63 @@ class StoryTextLimitsTests(unittest.TestCase):
         )
         self.assertEqual(shorten_to_limit("коротко", 20), "коротко")
         self.assertNotIn("…", shorten_to_limit("Один два три четыре пять", 14))
+
+    def test_shorten_to_limit_has_no_unfinished_phrase(self) -> None:
+        """Сторис про раков: «Уточните ассортимент по» — обрыв, а не призыв."""
+        self.assertEqual(
+            shorten_to_limit("Уточните ассортимент по телефону", 25),
+            "Уточните ассортимент",
+        )
+        self.assertEqual(
+            shorten_to_limit("Записаться можно по телефону", 25), "Записаться"
+        )
+        for limit in range(5, 40):
+            cut = shorten_to_limit("Записаться можно по телефону", limit)
+            self.assertFalse(cut.endswith(" по"), cut)
+            self.assertFalse(cut.endswith(" можно"), cut)
+
+    def test_shorten_cta_keeps_whole_phrase_and_takes_whole_clause(self) -> None:
+        """Призыв на картинке — целая фраза: CTA из листа помещается целиком."""
+        self.assertEqual(
+            shorten_cta("Уточните ассортимент по телефону"),
+            "Уточните ассортимент по телефону",
+        )
+        self.assertEqual(
+            shorten_cta("Закажите по телефону или в магазине"),
+            "Закажите по телефону",
+        )
+        # Не помещается даже целой частью — режем без висящего предлога.
+        self.assertEqual(
+            shorten_cta("Закажите речных раков с доставкой по телефону", 25),
+            "Закажите речных раков",
+        )
+        for value in (
+            "Уточните ассортимент по телефону",
+            "Принимаем заказы по телефону или у нас в магазине",
+            "Запишитесь онлайн",
+        ):
+            cut = shorten_cta(value, 20)
+            self.assertLessEqual(len(cut), 20)
+            self.assertFalse(cut.endswith((" по", " в", " на", " или")), cut)
+
+    def test_story_cta_is_not_cut_mid_phrase(self) -> None:
+        """Сторис про раков: «Уточните ассортимент по телефону» — целиком."""
+        payload = json.dumps(
+            {
+                "title": "Зимние угощения для встреч",
+                "offer": "Закажите речных раков для ужина!",
+                "cta": "Уточните ассортимент по телефону",
+                "caption": "Заказы принимаем по телефону или в магазине.",
+            },
+            ensure_ascii=False,
+        )
+        call, _calls = self._llm([payload, payload])
+
+        story = generate_story_text(valid_post_tk(), llm=call)
+
+        self.assertEqual(story.cta, "Уточните ассортимент по телефону")
+        self.assertLessEqual(len(story.cta), STORY_CTA_LIMIT)
+        self.assertFalse(story.cta.endswith(" по"))
 
     def test_limits_one_retry_then_hard_word_cut(self) -> None:
         fields = self._long_fields()

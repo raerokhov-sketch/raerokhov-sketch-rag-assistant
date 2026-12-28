@@ -180,11 +180,19 @@ def visual_choice(*, fallback: bool = False) -> dict:
     return _keyboard(buttons)
 
 
-def visual_actions(*, has_image: bool = False) -> dict:
-    """Кнопки генерации картинки: только по согласию пользователя."""
+def visual_actions(*, has_image: bool = False, allow_style: bool = False) -> dict:
+    """Кнопки генерации картинки: только по согласию пользователя.
+
+    ``allow_style`` добавляет «Стиль» — свободное пожелание по оформлению
+    карточки «Свободные окошки» (запуск 12В).
+    """
+    from .actions import VISUAL_STYLE_BUTTON
+
     buttons: list[list[tuple[str, str]]] = [[VISUAL_DRAFT_BUTTONS[0]]]
     if has_image:
         buttons.append([VISUAL_DRAFT_BUTTONS[1]])
+        if allow_style:
+            buttons.append([VISUAL_STYLE_BUTTON])
     buttons.append([VISUAL_RESTART_BUTTON])
     return _keyboard(buttons)
 

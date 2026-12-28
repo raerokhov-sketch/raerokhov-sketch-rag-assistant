@@ -155,6 +155,10 @@ class PostDraft:
     status: str = POST_STATUS_DRAFT
     visual_source: str = ""
     visual_paths: tuple[str, ...] = ()
+    # Пожелание по стилю картинки свободным запросом («новогоднее настроение»,
+    # «в синих тонах»): идёт в промпт только как оформление и никогда не меняет
+    # текст карточки со слотами (запуск 12В).
+    visual_wish: str = ""
     post_format: str = "post"
 
     @property
@@ -199,6 +203,7 @@ class PostDraft:
             "notes": self.notes,
             "visual_source": self.visual_source,
             "visual_paths": list(self.visual_paths),
+            "visual_wish": self.visual_wish,
             "post_format": self.post_format,
         }
 
@@ -223,6 +228,7 @@ class PostDraft:
             visual_paths=tuple(
                 str(item) for item in (data.get("visual_paths") or ())
             ),
+            visual_wish=str(data.get("visual_wish", "") or ""),
             post_format=str(data.get("post_format", "") or "post"),
         )
 

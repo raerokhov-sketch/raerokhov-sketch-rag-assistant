@@ -42,6 +42,9 @@ class Session:
     # (ScheduleSlots, tomorrow_slots, дата) — нужен, чтобы перерисовать карточку
     # на фирменном фоне без повторного чтения таблицы.
     slots_context: object | None = None
+    # Контакты карточки окошек (адрес, телефон, Telegram, запись, часы) из
+    # профиля локации: строки готовит обработчик, когда факты уже под рукой.
+    slots_contacts: tuple[str, ...] = ()
     post_format: str = "post"
     awaiting_post_confirmation: bool = False
     pending_post_idea: str | None = None
@@ -51,6 +54,8 @@ class Session:
     pending_post_catalog_miss: bool = False
     visual_mode: str | None = None
     awaiting_visual_answer: bool = False
+    # «Стиль» у картинки окошек: ждём одну фразу с пожеланием по оформлению.
+    awaiting_visual_style: bool = False
     pending_visual_request: str | None = None
     pending_visual_action: str | None = None
     pending_visual_location: str | None = None
@@ -102,6 +107,7 @@ class Session:
         self.pending_post_report = None
         self.pending_post_path = None
         self.slots_context = None
+        self.slots_contacts = ()
         self.post_format = "post"
         self.awaiting_post_confirmation = False
         self.pending_post_idea = None
@@ -111,6 +117,7 @@ class Session:
         self.pending_post_catalog_miss = False
         self.visual_mode = None
         self.awaiting_visual_answer = False
+        self.awaiting_visual_style = False
         self.pending_visual_request = None
         self.pending_visual_action = None
         self.pending_visual_location = None

@@ -37,7 +37,10 @@ POST_FORMAT_TITLES = {
 # Лимиты сторис — в одном месте (пункт 6.2).
 STORY_TITLE_LIMIT = 40
 STORY_OFFER_LIMIT = 60
-STORY_CTA_LIMIT = 25
+# Призыв не обрезается на полуфразе: типовой CTA из листа («Уточните ассортимент
+# по телефону» — 32 знака) должен помещаться целиком, иначе на картинке остаётся
+# обрыв. Раскладка сторис переносит такой призыв на две строки без предупреждений.
+STORY_CTA_LIMIT = 34
 STORY_CAPTION_LIMIT = 200
 STORY_LIMITS = {
     "title": STORY_TITLE_LIMIT,
@@ -129,7 +132,11 @@ def normalize_post_format(value: object) -> str:
 
 
 def shorten_to_limit(text: str, limit: int) -> str:
-    """Жёстко сокращает текст по границе слова, без многоточия в середине слова."""
+    """Жёстко сокращает текст по границе слова, без обрыва на полуфразе.
+
+    Служебные слова в конце («…ассортимент по», «…записаться в») отбрасываются:
+    иначе на картинке сторис остаётся незаконченная фраза.
+    """
     value = " ".join(str(text or "").split())
     if limit <= 0:
         return ""
@@ -141,7 +148,119 @@ def shorten_to_limit(text: str, limit: int) -> str:
     cleaned = cut.rstrip(" ,;:—–-").strip()
     if not cleaned:
         cleaned = value[:limit].strip()
-    return cleaned
+    whole = _drop_dangling_tail(cleaned)
+    return whole or cleaned
+
+
+# Служебные слова, на которых фраза не заканчивается: «Уточните ассортимент по»
+# после обрезки читается как обрыв, поэтому хвост из них снимается.
+DANGLING_TAIL_WORDS = frozenset(
+    {
+        "а",
+        "без",
+        "бы",
+        "в",
+        "ваш",
+        "ваша",
+        "ваши",
+        "во",
+        "вы",
+        "для",
+        "до",
+        "же",
+        "за",
+        "и",
+        "из",
+        "или",
+        "к",
+        "как",
+        "ко",
+        "который",
+        "которая",
+        "которые",
+        "ли",
+        "лучше",
+        "между",
+        "можно",
+        "мы",
+        "на",
+        "надо",
+        "над",
+        "нам",
+        "нас",
+        "не",
+        "него",
+        "нее",
+        "них",
+        "но",
+        "нужно",
+        "о",
+        "об",
+        "обо",
+        "он",
+        "она",
+        "они",
+        "от",
+        "перед",
+        "по",
+        "под",
+        "после",
+        "при",
+        "про",
+        "с",
+        "свой",
+        "своя",
+        "свои",
+        "со",
+        "стоит",
+        "так",
+        "только",
+        "тут",
+        "у",
+        "вас",
+        "вам",
+        "через",
+        "что",
+        "чтобы",
+        "эта",
+        "эти",
+        "это",
+        "этот",
+        "я",
+    }
+)
+
+
+def _drop_dangling_tail(value: str) -> str:
+    """Снимает с конца сокращённой фразы служебные слова и висящую пунктуацию."""
+    words = str(value or "").split()
+    while words:
+        bare = words[-1].strip(".,;:!?…—–-").lower().replace("ё", "е")
+        if bare not in DANGLING_TAIL_WORDS:
+            break
+        words.pop()
+    return " ".join(words).rstrip(" ,;:—–-")
+
+
+def shorten_cta(value: str, limit: int = STORY_CTA_LIMIT) -> str:
+    """Призыв на картинку: целиком, а если не помещается — законченным куском.
+
+    Сначала берётся первая смысловая часть призыва («Закажите по телефону или в
+    магазине» → «Закажите по телефону»), и только если ни одна часть не
+    помещается — обычное сокращение по границе слова без висящих предлогов.
+    """
+    text = " ".join(str(value or "").split())
+    if not text or len(text) <= limit:
+        return text
+    for part in re.split(r"\s*(?:,|;|—|–|\sили\s)\s*", text):
+        candidate = _drop_dangling_tail(part.strip())
+        if (
+            candidate
+            and len(candidate) <= limit
+            and len(candidate.split()) >= 2
+        ):
+            return candidate
+    return shorten_to_limit(text, limit)
 
 
 def _drop_forbidden_sentences(text: str) -> str:
@@ -187,6 +306,9 @@ STORY_SYSTEM_PROMPT = (
     f"Лимиты: title — до {STORY_TITLE_LIMIT} символов, offer — до "
     f"{STORY_OFFER_LIMIT}, cta — до {STORY_CTA_LIMIT}, caption — до "
     f"{STORY_CAPTION_LIMIT}. {STORY_FORBIDDEN_REPORT} "
+    "cta — короткий призыв к действию: законченная фраза из 2–4 слов по смыслу "
+    "текста поста (например, «Закажите по телефону», «Запишитесь онлайн»), а не "
+    "обрубок и не дословная копия длинной строки «CTA поста». "
     "caption — подпись под картинкой; title, offer, cta попадут на картинку."
 )
 
@@ -210,7 +332,11 @@ def build_story_prompt(draft, location_id: str | None = None) -> str:
     ]
     cta = " ".join(str(getattr(draft, "cta", "") or "").split())
     if cta:
-        lines.append(f"CTA поста: {cta}")
+        # Ориентир по смыслу призыва, а не шаблон для копирования: дословная
+        # копия длинной строки обрезается на полуфразе («…ассортимент по»).
+        lines.append(
+            f"Призыв в посте (по смыслу; для cta сформулируй коротко и целиком): {cta}"
+        )
     visual = " ".join(
         str(getattr(draft, "visual_description", "") or "").split()
     )
@@ -494,7 +620,9 @@ def generate_story_text(
                 for key, limit in STORY_LIMITS.items()
                 if len(values[key]) > limit
             )
-            + ". Сократи каждое поле до лимита, сохранив смысл и границы слов."
+            + ". Сократи каждое поле до лимита, сохранив смысл и границы слов; "
+            "cta — законченная короткая фраза (например, «Закажите по телефону»), "
+            "без обрыва на предлоге."
         )
         try:
             retry_raw = call(system, retry_user, 0.7)
@@ -511,6 +639,10 @@ def generate_story_text(
         key: shorten_to_limit(values.get(key, ""), limit)
         for key, limit in STORY_LIMITS.items()
     }
+    # Призыв не обрезаем на полуфразе: если строка не помещается, берём первую
+    # законченную часть («Закажите по телефону или в магазине» → «Закажите по
+    # телефону»), а не «Уточните ассортимент по».
+    truncated["cta"] = shorten_cta(values.get("cta", ""), STORY_CTA_LIMIT)
     pieces = caption_contact_pieces(contacts)
     if pieces:
         caption, disclaimer_added = _build_caption(

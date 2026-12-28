@@ -6,6 +6,7 @@
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import inspect
 import json
 import logging
 import re
@@ -25,7 +26,14 @@ from ..knowledge.locations import (
     same_location,
 )
 from .. import schedule as schedule_data
-from ..config import SLOTS_BG_MAX_RETRIES, SLOTS_BG_TEXT_CHECK
+from ..config import (
+    IMAGE_MODEL,
+    SLOTS_AI_MAX_RETRIES,
+    SLOTS_AI_ON_UNVERIFIED,
+    SLOTS_BG_MAX_RETRIES,
+    SLOTS_BG_TEXT_CHECK,
+    SLOTS_CARD_MODE,
+)
 from ..content.assistant import GENERIC_CONTENT_WORDS
 from ..content.facts import assess_request_coverage, collect_facts
 from ..content.drafts import (
@@ -67,7 +75,18 @@ from ..content.visuals import (
     SOURCE_USER,
     find_media_template,
     generate_image,
+    size_for_format,
 )
+from ..content.slots_visual import (
+    SLOTS_MODE_AI,
+    SLOTS_MODE_PHOTO,
+    SLOTS_MODE_PLAIN,
+    SlotsCardBuild,
+    build_slots_card,
+    resolve_mode as resolve_slots_card_mode,
+)
+from ..content.slots_card import card_contact_lines as slots_card_contact_lines
+from ..content.visual_text_check import verify_slots_card
 from ..content.policies import (
     foreign_niche_markers,
     load_content_policy,
@@ -112,6 +131,7 @@ from ..content.contacts import (
     get_contacts,
 )
 from ..content.safety import FREE_SLOTS_FORMAT
+from ..content.dates import MONTHS_GENITIVE
 from ..content.visual_text_check import has_text as background_has_text
 from ..content.story import (
     FONT_MISSING_TEXT,
@@ -997,6 +1017,89 @@ def _with_bg_warning(text: str, warning: str) -> str:
     return f"{text}\n{warning}" if warning else text
 
 
+# --- карточка «Свободные окошки»: режимы и стиль (запуск 12В) ----------------
+SLOTS_STYLE_ASK_TEXT = (
+    "Опишите одной фразой пожелание по оформлению карточки: цвета, украшения, "
+    "настроение. Время и имена на карточке не изменятся."
+)
+SLOTS_STYLE_EMPTY_TEXT = (
+    "Пожелание не распознано. Напишите одной фразой, например «добавь "
+    "новогоднее настроение» или «в синих тонах»."
+)
+SLOTS_STYLE_SAVED_TEXT = "Стиль карточки обновлён: {wish}."
+SLOTS_STYLE_NO_DRAFT_TEXT = (
+    "Нет карточки окошек: сначала подготовьте пост «Свободные окошки»."
+)
+# Служебные слова запроса окошек, которые не являются пожеланием по стилю.
+WISH_STOP_TOKENS = frozenset(
+    {
+        *FREE_SLOTS_SERVICE_WORDS,
+        *LOCATION_ONLY_FILLER,
+        *MONTHS_GENITIVE.values(),
+        "сегодня",
+        "завтра",
+        "послезавтра",
+        "добавь",
+        "добавить",
+        "хочу",
+        "хочется",
+        "чтобы",
+        "чтоб",
+        "бы",
+        "немного",
+        "чуть",
+        "чуток",
+        "плюс",
+        "стиль",
+        "стиле",
+        "стиля",
+        "оформи",
+        "оформить",
+        "оформление",
+        "карточку",
+        "карточке",
+        "карточка",
+        "карточки",
+    }
+)
+
+
+def _visual_wish_from_request(text: str) -> str:
+    """Пожелание по стилю из уже разобранного запроса окошек.
+
+    Используется существующий разбор фразы: локации, даты и служебные слова
+    (``FREE_SLOTS_SERVICE_WORDS``, ``LOCATION_ONLY_FILLER``) отбрасываются, а
+    остаток («новогоднее настроение», «синих тонах», «поспокойнее») становится
+    ``visual_wish``. Отдельного парсера запросов не появляется.
+    """
+    normalized = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not normalized:
+        return ""
+    tokens = re.findall(r"[а-яa-z]+", normalized)
+    kept = [
+        token
+        for token in tokens
+        if token not in WISH_STOP_TOKENS
+        and not token.isdigit()
+        and len(token) > 1
+    ]
+    return " ".join(kept)
+
+
+def _callable_takes_prompt(func) -> bool:
+    """Принимает ли генератор картинки аргумент ``prompt`` (иначе — фон 12А)."""
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if "prompt" in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
 class TelegramBot:
     """Обрабатывает обновления Telegram и возвращает ответы для отправки."""
 
@@ -1014,6 +1117,7 @@ class TelegramBot:
         media_resolver_factory=None,
         image_generator_factory=None,
         slots_bg_text_checker=None,
+        slots_card_verifier=None,
         voice_fetcher_factory=None,
         voice_transcriber_factory=None,
         visual_state_store: VisualStateStore | None = None,
@@ -1044,6 +1148,9 @@ class TelegramBot:
         # Проверка фона окошек на текст (запуск 12А): по умолчанию — вопрос к
         # chat-модели с поддержкой изображений (content.visual_text_check).
         self._slots_bg_text_checker = slots_bg_text_checker
+        # Проверка цифр AI-карточки окошек (запуск 12В): по умолчанию —
+        # content.visual_text_check.verify_slots_card.
+        self._slots_card_verifier = slots_card_verifier
         self._voice_fetcher_factory = voice_fetcher_factory
         self._voice_transcriber_factory = voice_transcriber_factory
         self._visual_states = (
@@ -1482,6 +1589,9 @@ class TelegramBot:
                     keyboards.main_menu(),
                 )
             ]
+        if getattr(session, "awaiting_visual_style", False):
+            # Ответ на «Стиль»: одна фраза пожелания по оформлению карточки.
+            return self._apply_visual_style(chat_id, session, text)
         if session.deferred_request:
             # Фраза-локация («Пост для Скрипова», «Лукьяново») — применяем
             # локацию и выполняем отложенный запрос (пункт 19).
@@ -2670,6 +2780,9 @@ class TelegramBot:
                 )
             ]
         expired = pending is not None and self._visual_states.is_expired(pending)
+        if action == "style":
+            # «Стиль» у карточки окошек: ждём одну фразу с пожеланием.
+            return self._ask_visual_style(chat_id, session)
         if action in {"plain", "none", "bank_only"}:
             # Варианты, когда генерация картинок недоступна.
             if (
@@ -2833,6 +2946,10 @@ class TelegramBot:
 
     def _apply_visual(self, chat_id: int, draft, session) -> VisualOutcome:
         """Применяет визуал: сначала медиабанк, генерация — по согласию."""
+        if _is_slots_background(draft):
+            slots_outcome = self._apply_slots_visual(chat_id, draft, session)
+            if slots_outcome is not None:
+                return slots_outcome
         mode = session.visual_mode
         if hasattr(session, "visual_template_branded"):
             session.visual_template_branded = False
@@ -2931,6 +3048,282 @@ class TelegramBot:
             ),
         )
 
+    # --- карточка «Свободные окошки»: единый путь (запуск 12В) ------------
+
+    def _slots_card_mode(self, session) -> str:
+        """Режим карточки: явный выбор визуала важнее настройки SLOTS_CARD_MODE."""
+        visual_mode = str(getattr(session, "visual_mode", "") or "")
+        if visual_mode == "plain":
+            return SLOTS_MODE_PLAIN
+        if visual_mode == "bank":
+            # Явно выбранный макет из медиабанка — фон с панелью (режим 12А).
+            return SLOTS_MODE_PHOTO
+        return resolve_slots_card_mode(SLOTS_CARD_MODE)
+
+    def _slots_sections(self, session):
+        """Секции окон последнего черновика: снимок ``session.slots_context``."""
+        context = getattr(session, "slots_context", None)
+        if not context:
+            return ()
+        try:
+            slots, tomorrow_slots, target = context
+        except (TypeError, ValueError):
+            return ()
+        try:
+            return slots_sections(
+                slots, tomorrow_slots=tomorrow_slots, today=target
+            )
+        except Exception:  # noqa: BLE001 — без секций карточку не рисуем
+            logger.warning("Секции «Свободных окошек» недоступны.", exc_info=True)
+            return ()
+
+    def _slots_image_generator(self, draft):
+        """Генератор картинки для карточки: ``callable(prompt | None)``.
+
+        Подменённый в тестах генератор вызывается по прежней подписи
+        ``(draft, crop_story=True)`` — без аргумента ``prompt``.
+        """
+        generator = self._image_generator_factory or generate_image
+        takes_prompt = _callable_takes_prompt(generator)
+
+        def call(prompt):
+            if prompt is not None and takes_prompt:
+                return generator(draft, crop_story=True, prompt=prompt)
+            return generator(draft, crop_story=True)
+
+        return call
+
+    def _slots_card_build(
+        self,
+        draft,
+        session,
+        *,
+        source=None,
+        mode: str | None = None,
+        brand_source: bool = False,
+    ) -> SlotsCardBuild | None:
+        """Единственная точка построения карточки: ai, plain или photo.
+
+        Ошибки генерации не скрываются: вызывающий код показывает понятное
+        сообщение (как при обычной генерации картинки).
+        """
+        sections = self._slots_sections(session)
+        if not sections:
+            return None
+        resolved = mode or self._slots_card_mode(session)
+        verifier = self._slots_card_verifier or verify_slots_card
+        # Контакты — из профиля локации: если в сессии их нет (перезапуск,
+        # повторная отрисовка), карточка берёт их сама по location_id.
+        contacts = tuple(getattr(session, "slots_contacts", ()) or ()) or None
+        return build_slots_card(
+            draft,
+            sections,
+            mode=resolved,
+            source=source,
+            generator=self._slots_image_generator(draft),
+            verifier=verifier,
+            visual_wish=str(getattr(draft, "visual_wish", "") or ""),
+            location_id=str(getattr(draft, "location_id", "") or ""),
+            brand_source=brand_source,
+            contacts_lines=contacts,
+            max_retries=SLOTS_AI_MAX_RETRIES,
+            on_unverified=SLOTS_AI_ON_UNVERIFIED,
+        )
+
+    def _slots_generated_outcome(self, chat_id: int, draft, session) -> VisualOutcome:
+        """Карточка по «Сгенерировать картинку» / «Другая картинка».
+
+        Режим photo сохраняет поведение 12А (фон, проверка текста, панель бота);
+        ai рисует карточку моделью и добавляет только бренд; plain рисует Pillow.
+        """
+        mode = self._slots_card_mode(session)
+        if mode == SLOTS_MODE_PHOTO:
+            generator = self._image_generator_factory or generate_image
+            try:
+                result, bg_warning = self._generate_image_checked(draft, generator)
+            except Exception as exc:  # noqa: BLE001 — ошибка показывается текстом
+                message, markup = self._generation_failed(exc)
+                return VisualOutcome(
+                    draft=replace(draft, visual_source=SOURCE_NONE, visual_paths=()),
+                    extra_messages=((message, markup),),
+                )
+            path = str(result.path)
+            try:
+                build = self._slots_card_build(
+                    draft,
+                    session,
+                    source=path,
+                    mode=SLOTS_MODE_PHOTO,
+                    brand_source=True,
+                )
+            except Exception:  # noqa: BLE001 — остаётся фон без панели
+                logger.warning(
+                    "Панель «Свободных окошек» не наложена.", exc_info=True
+                )
+                build = None
+            card_path = str(build.path) if build is not None else path
+            session.visual_generated = True
+            self._remember_visual_originals(session, (path,))
+            text = _with_bg_warning(
+                VISUAL_GENERATED_TEXT.format(
+                    name=Path(card_path).name,
+                    model=getattr(result, "model", ""),
+                    size=getattr(result, "size", ""),
+                ),
+                bg_warning,
+            )
+            return VisualOutcome(
+                draft=replace(
+                    draft, visual_source=SOURCE_GENERATED, visual_paths=(path,)
+                ),
+                photo_paths=(card_path,),
+                brand_applied=build.brand_applied if build is not None else "",
+                extra_messages=(
+                    (
+                        text,
+                        keyboards.visual_actions(has_image=True, allow_style=True),
+                    ),
+                ),
+            )
+        try:
+            build = self._slots_card_build(draft, session, mode=mode)
+        except Exception as exc:  # noqa: BLE001 — как при обычной генерации
+            message, markup = self._generation_failed(exc)
+            return VisualOutcome(
+                draft=replace(draft, visual_source=SOURCE_NONE, visual_paths=()),
+                extra_messages=((message, markup),),
+            )
+        if build is None:
+            # Карточку собрать не удалось — точная карточка Pillow вместо фона.
+            return self._plain_visual(chat_id, draft, session)
+        session.visual_generated = True
+        self._remember_visual_originals(
+            session, (str(build.source or build.path),)
+        )
+        if build.mode == SLOTS_MODE_PLAIN:
+            visual_source = SOURCE_PLAIN
+            text = VISUAL_PLAIN_TEXT
+        else:
+            visual_source = SOURCE_GENERATED
+            text = VISUAL_GENERATED_TEXT.format(
+                name=Path(str(build.path)).name,
+                model=IMAGE_MODEL,
+                size=size_for_format(FREE_SLOTS_FORMAT),
+            )
+        messages: list[tuple[str, dict | None]] = [
+            (text, keyboards.visual_actions(has_image=True, allow_style=True))
+        ]
+        if build.warning:
+            messages.append(
+                (
+                    build.warning,
+                    keyboards.visual_actions(has_image=True, allow_style=True),
+                )
+            )
+        return VisualOutcome(
+            draft=replace(
+                draft,
+                visual_source=visual_source,
+                visual_paths=(str(build.path),),
+            ),
+            photo_paths=(str(build.path),),
+            brand_applied=build.brand_applied,
+            extra_messages=tuple(messages),
+        )
+
+    def _slots_bank_outcome(self, chat_id: int, draft, session) -> VisualOutcome:
+        """Макет из медиабанка: бренд и панель со слотами (режим photo)."""
+        resolution = self._find_visual_template(draft)
+        if not resolution.files:
+            session.visual_template_found = False
+            message = VISUAL_TEMPLATE_NONE_TEXT
+            if resolution.warnings:
+                message = f"{message} ({resolution.warnings[0]})"
+            self._remember_draft_visual_state(chat_id, draft, session)
+            return VisualOutcome(
+                draft=replace(draft, visual_source=SOURCE_NONE, visual_paths=()),
+                extra_messages=(
+                    (
+                        message,
+                        keyboards.visual_actions(
+                            has_image=session.visual_generated, allow_style=True
+                        ),
+                    ),
+                ),
+            )
+        already_branded = template_is_branded(
+            *[item.name for item in resolution.files],
+            *[entry.entry_id for entry in resolution.entries],
+            *[entry.topic for entry in resolution.entries],
+            *[entry.rubric for entry in resolution.entries],
+            *[entry.caption for entry in resolution.entries],
+        )
+        draft_paths: list[str] = []
+        brand_methods: list[str] = []
+        originals: list[str] = []
+        card_source = ""
+        for item in resolution.files:
+            if not item.local_path:
+                continue
+            source_path = str(item.local_path)
+            originals.append(source_path)
+            if already_branded:
+                draft_paths.append(source_path)
+                card_source = card_source or source_path
+                continue
+            draft_path, card_path, method = self._branded_visual(source_path, draft)
+            draft_paths.append(draft_path)
+            card_source = card_source or card_path
+            if method:
+                brand_methods.append(method)
+        try:
+            build = (
+                self._slots_card_build(
+                    draft, session, source=card_source, mode=SLOTS_MODE_PHOTO
+                )
+                if card_source
+                else None
+            )
+        except Exception:  # noqa: BLE001 — макет остаётся без панели
+            logger.warning(
+                "Панель «Свободных окошек» не наложена на макет.", exc_info=True
+            )
+            build = None
+        card_paths = (str(build.path),) if build is not None else tuple(draft_paths)
+        session.visual_template_found = True
+        session.visual_template_branded = bool(already_branded)
+        self._remember_visual_originals(session, originals)
+        if draft_paths:
+            message = VISUAL_TEMPLATE_FOUND_TEXT.format(count=len(draft_paths))
+        else:
+            message = VISUAL_TEMPLATE_FOUND_NO_FILE_TEXT.format(
+                rows=len(resolution.entries)
+            )
+        return VisualOutcome(
+            draft=replace(
+                draft, visual_source=SOURCE_DRIVE, visual_paths=tuple(draft_paths)
+            ),
+            photo_paths=card_paths,
+            brand_applied=brand_methods[0] if brand_methods else "",
+            extra_messages=(
+                (
+                    message,
+                    keyboards.visual_actions(has_image=True, allow_style=True),
+                ),
+            ),
+        )
+
+    def _apply_slots_visual(self, chat_id: int, draft, session):
+        """Визуал окошек по выбранному варианту; ``None`` — общая ветка."""
+        mode = str(getattr(session, "visual_mode", "") or "")
+        if mode == "plain":
+            return self._plain_visual(chat_id, draft, session)
+        if mode == "generate":
+            return self._slots_generated_outcome(chat_id, draft, session)
+        if mode == "bank":
+            return self._slots_bank_outcome(chat_id, draft, session)
+        return None
+
     def _free_slots_card(
         self,
         source: str,
@@ -2988,6 +3381,9 @@ class TelegramBot:
         self, chat_id: int, draft, session
     ) -> VisualOutcome:
         """Генерирует картинку по явному выбору «Сгенерировать картинку»."""
+        if _is_slots_background(draft):
+            # Окошки: карточка строится единой функцией (ai/plain/photo).
+            return self._slots_generated_outcome(chat_id, draft, session)
         session.visual_template_found = False
         generator = self._image_generator_factory or generate_image
         try:
@@ -3070,6 +3466,11 @@ class TelegramBot:
                     chat_id, VISUAL_NO_DRAFT_TEXT, keyboards.after_reply_menu()
                 )
             ]
+        if _is_slots_background(draft):
+            # «Другая картинка» и регенерация окошек — та же единая карточка.
+            return self._slots_regenerate_messages(
+                chat_id, session, draft, approved
+            )
         generator = self._image_generator_factory or generate_image
         try:
             result, bg_warning = self._generate_image_checked(draft, generator)
@@ -3128,6 +3529,123 @@ class TelegramBot:
             session.pending_visual_approve = False
             return [reply, *self._approve_pending_post(chat_id, session)]
         return [reply]
+
+    def _slots_regenerate_messages(
+        self, chat_id: int, session, draft, approved: bool
+    ) -> list[OutgoingMessage]:
+        """Ответ на «Другую картинку»/регенерацию: карточка со списком окон."""
+        outcome = self._slots_generated_outcome(chat_id, draft, session)
+        updated = outcome.draft
+        self._save_visual_draft(updated, session, approved)
+        self._remember_draft_visual_state(chat_id, updated, session)
+        messages: list[OutgoingMessage] = []
+        for index, (text, markup) in enumerate(outcome.extra_messages):
+            messages.append(
+                OutgoingMessage(
+                    chat_id,
+                    str(text),
+                    markup,
+                    photo_paths=outcome.photo_paths if index == 0 else None,
+                )
+            )
+        if not messages:
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    VISUAL_NEEDS_DRAFT_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        if session.pending_visual_approve:
+            session.pending_visual_approve = False
+            return [*messages, *self._approve_pending_post(chat_id, session)]
+        return messages
+
+    def _ask_visual_style(
+        self, chat_id: int, session
+    ) -> list[OutgoingMessage]:
+        """Кнопка «Стиль»: просит одну фразу с пожеланием по оформлению."""
+        draft = session.pending_post
+        if draft is None:
+            draft = self._approved_draft(session)
+        if draft is None or not _is_slots_background(draft):
+            return [
+                OutgoingMessage(
+                    chat_id, SLOTS_STYLE_NO_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        session.awaiting_visual_style = True
+        session.awaiting_text = False
+        return [
+            OutgoingMessage(
+                chat_id, SLOTS_STYLE_ASK_TEXT, keyboards.after_reply_menu()
+            )
+        ]
+
+    def _apply_visual_style(
+        self, chat_id: int, session, text: str
+    ) -> list[OutgoingMessage]:
+        """Сохраняет пожелание в ``visual_wish`` и перерисовывает карточку."""
+        session.awaiting_visual_style = False
+        draft = session.pending_post
+        approved = False
+        if draft is None:
+            draft = self._approved_draft(session)
+            approved = draft is not None
+        if draft is None:
+            return [
+                OutgoingMessage(
+                    chat_id, VISUAL_NO_DRAFT_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        wish = " ".join(str(text or "").split())
+        if not re.search(r"[а-яa-z]", wish.lower()):
+            session.awaiting_visual_style = True
+            return [
+                OutgoingMessage(
+                    chat_id, SLOTS_STYLE_EMPTY_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        updated = replace(draft, visual_wish=wish)
+        try:
+            build = self._slots_card_build(updated, session)
+        except Exception as exc:  # noqa: BLE001 — карточка не перерисована
+            logger.warning("Карточка окошек не перерисована.", exc_info=True)
+            message, markup = self._generation_failed(exc)
+            return [OutgoingMessage(chat_id, message, markup)]
+        if build is None:
+            self._save_visual_draft(updated, session, approved)
+            return [
+                OutgoingMessage(
+                    chat_id, SLOTS_STYLE_EMPTY_TEXT, keyboards.after_reply_menu()
+                )
+            ]
+        photo_paths = (str(build.path),)
+        visual_source = (
+            SOURCE_PLAIN if build.mode == SLOTS_MODE_PLAIN else SOURCE_GENERATED
+        )
+        final = replace(
+            updated, visual_source=visual_source, visual_paths=photo_paths
+        )
+        self._save_visual_draft(final, session, approved)
+        self._remember_draft_visual_state(chat_id, final, session)
+        replies = [
+            OutgoingMessage(
+                chat_id,
+                SLOTS_STYLE_SAVED_TEXT.format(wish=wish),
+                keyboards.visual_actions(has_image=True, allow_style=True),
+                photo_paths=photo_paths,
+            )
+        ]
+        if build.warning:
+            replies.append(
+                OutgoingMessage(
+                    chat_id,
+                    build.warning,
+                    keyboards.visual_actions(has_image=True, allow_style=True),
+                )
+            )
+        return replies
 
     def _generation_failed(self, exc: Exception) -> tuple[str, dict]:
         """Понятное сообщение вместо технической ошибки + три кнопки выбора.
@@ -3209,15 +3727,41 @@ class TelegramBot:
         from ..content.plain_visual import render_plain_background
 
         location_id = str(getattr(draft, "location_id", "") or "")
+        if _is_slots_background(draft):
+            try:
+                build = self._slots_card_build(
+                    draft, session, mode=SLOTS_MODE_PLAIN
+                )
+            except Exception:  # noqa: BLE001 — остаётся фирменный фон
+                logger.warning(
+                    "Точная карточка «Свободных окошек» не собрана.",
+                    exc_info=True,
+                )
+                build = None
+            if build is not None:
+                photo_paths = (str(build.path),)
+                return VisualOutcome(
+                    draft=replace(
+                        draft,
+                        visual_source=SOURCE_PLAIN,
+                        visual_paths=photo_paths,
+                    ),
+                    photo_paths=photo_paths,
+                    extra_messages=(
+                        (
+                            VISUAL_PLAIN_TEXT,
+                            keyboards.visual_actions(
+                                has_image=True, allow_style=True
+                            ),
+                        ),
+                    ),
+                )
         background = str(
             render_plain_background(
                 location_id, name=str(draft.publication_id or "post")
             )
         )
-        card_path = ""
-        if (getattr(draft, "format", "") or "").strip() == FREE_SLOTS_FORMAT:
-            card_path = self._free_slots_card_from_session(background, draft, session)
-        photo_paths = (card_path,) if card_path else (background,)
+        photo_paths = (background,)
         return VisualOutcome(
             draft=replace(
                 draft, visual_source=SOURCE_PLAIN, visual_paths=(background,)
@@ -3508,6 +4052,11 @@ class TelegramBot:
         draft = replace(
             draft, post_format=normalize_post_format(session.post_format)
         )
+        # Пожелание по стилю из той же фразы запроса («добавь новогоднее
+        # настроение»): хранится в черновике и идёт только в оформление карточки.
+        visual_wish = _visual_wish_from_request(text)
+        if visual_wish:
+            draft = replace(draft, visual_wish=visual_wish)
         recent: list[dict] = []
         try:
             if self._writer_factory is not None:
@@ -3545,24 +4094,17 @@ class TelegramBot:
             if schedule_slots is not None
             else None
         )
+        # Контакты карточки: адрес, телефон, Telegram, онлайн-запись и часы из
+        # профиля локации (модель их не рисует, блок добавляет бот).
+        session.slots_contacts = slots_card_contact_lines(
+            contacts_from_profile(location_id, getattr(facts, "profile", {}) or {}),
+            hours=str((getattr(facts, "profile", {}) or {}).get("hours", "") or ""),
+        )
         outcome = self._apply_visual(chat_id, draft, session)
         draft = outcome.draft
         photo_paths = outcome.photo_paths
-        if (
-            schedule_slots is not None
-            and draft.format == FREE_SLOTS_FORMAT
-            and photo_paths
-            and getattr(draft, "visual_source", "") != SOURCE_PLAIN
-            and normalize_post_format(getattr(draft, "post_format", "post"))
-            in {STORY_FORMAT_POST, STORY_FORMAT_BOTH}
-        ):
-            # Карточка окошек: те же времена начала и группировка по должности,
-            # что и в тексте поста; текст не перекрывает область бренда.
-            card_path = self._free_slots_card(
-                photo_paths[0], draft, schedule_slots, tomorrow_slots, target
-            )
-            if card_path:
-                photo_paths = (card_path,)
+        # Карточка окошек уже собрана единой функцией внутри _apply_visual:
+        # панель бота поверх AI-карточки не накладывается (запуск 12В).
 
         if getattr(outcome, "brand_applied", ""):
             try:

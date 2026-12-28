@@ -55,6 +55,9 @@ def _isolated_env(monkeypatch):
     monkeypatch.setenv("ALCOHOL_POLICY", "")
     monkeypatch.setattr(handlers_module, "SLOTS_BG_TEXT_CHECK", True)
     monkeypatch.setattr(handlers_module, "SLOTS_BG_MAX_RETRIES", 1)
+    # Эти тесты закрепляют режим photo из запуска 12А: фон от модели и панель
+    # бота. Режим ai (запуск 12В) проверяется в tests/test_slots_ai_card.py.
+    monkeypatch.setattr(handlers_module, "SLOTS_CARD_MODE", "photo")
 
 
 def _slots(location_day: date = TODAY) -> slots_post.ScheduleSlots:

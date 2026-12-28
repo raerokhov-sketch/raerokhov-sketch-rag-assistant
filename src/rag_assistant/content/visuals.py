@@ -95,6 +95,53 @@ SLOTS_BG_STYLE = (
     "поэтому на изображении нет надписей и символов."
 )
 MAX_ESSENCE_CHARS = 500
+# AI-карточка «Свободные окошки» (запуск 12В): модель рисует сам список окон по
+# дословным строкам данных слотов, бот накладывает только бренд и контакты из
+# профиля. Ограничения 12А («только фон без текста») к этой ветви не применяются.
+SLOTS_AI_HEADER = "Карточка «Свободные окошки»: вертикальный постер со списком свободных окон."
+SLOTS_AI_TEXT_RULES = (
+    "Нарисуй на карточке ровно эти строки, дословно и в этом порядке — ничего не меняй:",
+    "Цифры, имена, должности и времена не меняй, не добавляй и не придумывай новые:",
+    "никаких других цифр, времён и имён, кроме перечисленных строк.",
+    "Текст крупный, читаемый, выровнен по центру карточки, высокий контраст с фоном.",
+    "Никакого другого текста: без логотипов, телефонов, адресов, ссылок, Telegram, "
+    "цен, скидок, акций, водяных знаков, подписей и мелких надписей.",
+    "Правый верхний угол (около 25% ширины и 12% высоты) оставь пустым и спокойным "
+    "под логотип: без текста и мелких деталей.",
+    "Формат вертикальный (9:16).",
+    "Декор и украшения — только вокруг карточки, они не перекрывают строки текста.",
+)
+# Пустая зона внизу, куда бот сам ставит контакты из профиля локации. Доля
+# высоты по умолчанию; точное значение приходит из ``slots_card.contacts_zone``,
+# чтобы промпт и отрисовка Pillow не расходились.
+SLOTS_AI_CONTACTS_ZONE_PERCENT = 18
+SLOTS_AI_CONTACTS_ZONE_RULE = (
+    "Нижние {percent}% высоты оставь пустыми и спокойными: туда бот добавит блок "
+    "контактов после генерации. Не рисуй в этой зоне ничего — ни текста, ни "
+    "телефона, адреса, ссылки, Telegram, иконок контактов и мелких деталей."
+)
+SLOTS_AI_STYLE_TAIL = (
+    "Стиль: аккуратная праздничная открытка, спокойный фон, декоративные элементы "
+    "вокруг карточки; надписи на карточке остаются ровно теми, что в списке."
+)
+# Пожелание владельца не должно превращаться в выдуманную акцию или цену:
+# такие слова вырезаются из стиля до промпта (данных о скидках на карточке нет).
+STYLE_WISH_BLOCKED = (
+    "скидк",
+    "акци",
+    "распродаж",
+    "дешев",
+    "бесплатн",
+    "подарок",
+    "подарк",
+    "%",
+    "цен",
+    "алкогол",
+    "пив",
+    "вин",
+    "18+",
+)
+_STYLE_CLAUSE = re.compile(r"[,.!;]+")
 SOURCE_DRIVE = "drive"
 SOURCE_GENERATED = "generated"
 SOURCE_USER = "user"
@@ -216,6 +263,113 @@ def build_image_prompt(draft: PostDraft, *, niche: str = "") -> str:
     return "\n".join(lines)
 
 
+def sanitize_visual_wish(value: str) -> tuple[str, str]:
+    """Пожелание по стилю без акций, цен и алкоголя: ``(очищенное, срезанное)``.
+
+    Пожелание «со скидкой 50%» не должно попасть на карточку: данных о скидке
+    нет, а выдуманная акция запрещена. Такие куски фразы отбрасываются, остальное
+    («новогоднее настроение», «в синих тонах») остаётся стилем оформления.
+    """
+    text = " ".join(str(value or "").split())
+    if not text:
+        return "", ""
+    kept: list[str] = []
+    dropped: list[str] = []
+    for clause in _STYLE_CLAUSE.split(text):
+        piece = clause.strip()
+        if not piece:
+            continue
+        lowered = piece.lower().replace("ё", "е")
+        if any(marker in lowered for marker in STYLE_WISH_BLOCKED):
+            dropped.append(piece)
+        else:
+            kept.append(piece)
+    return ", ".join(kept), ", ".join(dropped)
+
+
+def build_slots_card_prompt(
+    draft: PostDraft,
+    lines,
+    *,
+    visual_wish: str = "",
+    fix_note: str = "",
+    contacts_zone_percent: int = SLOTS_AI_CONTACTS_ZONE_PERCENT,
+) -> str:
+    """Промпт AI-карточки окошек: дословный список строк и жёсткие ограничения.
+
+    Список приходит из уже утверждённых данных слотов (``slots_card.card_lines``):
+    заголовок, даты, должности и строки «Имя: время, время». Пожелание по стилю
+    добавляется только как оформление и не может изменить или дополнить текст
+    карточки (запуск 12В).
+
+    Контактов (адрес, телефон, Telegram, онлайн-запись, часы) в промпте нет:
+    их рисует бот поверх карточки. Модель получает только пустую зону внизу —
+    ``contacts_zone_percent`` считает :func:`slots_card.contacts_zone`, то есть
+    ровно ту полосу, которую потом закрашивает Pillow.
+    """
+    format_name = " ".join(str(draft.format or "Пост").split())
+    size = size_for_format(format_name)
+    ordered = [str(line).strip() for line in (lines or ()) if str(line).strip()]
+    prompt_lines = [SLOTS_AI_HEADER]
+    prompt_lines.append(
+        f"Формат: {format_name} ({format_hint(format_name)}), размер {size}."
+    )
+    prompt_lines.append(SLOTS_AI_TEXT_RULES[0])
+    prompt_lines.extend(f"— {line}" for line in ordered)
+    prompt_lines.extend(SLOTS_AI_TEXT_RULES[1:])
+    zone_percent = max(0, min(60, int(contacts_zone_percent)))
+    if zone_percent > 0:
+        prompt_lines.append(
+            SLOTS_AI_CONTACTS_ZONE_RULE.format(percent=zone_percent)
+        )
+    wish, dropped = sanitize_visual_wish(visual_wish)
+    if wish:
+        prompt_lines.append(
+            "Пожелание по оформлению (только цвета, украшения, настроение и декор "
+            f"вокруг карточки; текст карточки не меняется): {wish}."
+        )
+    if dropped:
+        prompt_lines.append(
+            "Слова о ценах, скидках, акциях и алкоголе не рисуй: таких данных нет."
+        )
+    if fix_note:
+        prompt_lines.append(
+            f"Исправь: ошибки в цифрах/именах: {fix_note}. Строки текста при этом "
+            "остаются ровно теми же, что в списке."
+        )
+    prompt_lines.append(SLOTS_AI_STYLE_TAIL)
+    return "\n".join(prompt_lines)
+
+
+def generate_slots_card_image(
+    draft: PostDraft,
+    *,
+    lines,
+    visual_wish: str = "",
+    fix_note: str = "",
+    contacts_zone_percent: int = SLOTS_AI_CONTACTS_ZONE_PERCENT,
+    client=None,
+    images_dir: Path | str | None = None,
+    model: str | None = None,
+) -> GeneratedImage:
+    """Генерирует AI-карточку окошек (список строк) и сохраняет файл версии."""
+    prompt = build_slots_card_prompt(
+        draft,
+        lines,
+        visual_wish=visual_wish,
+        fix_note=fix_note,
+        contacts_zone_percent=contacts_zone_percent,
+    )
+    return generate_image(
+        draft,
+        client=client,
+        images_dir=images_dir,
+        model=model,
+        crop_story=True,
+        prompt=prompt,
+    )
+
+
 def next_image_path(
     publication_id: str,
     *,
@@ -293,8 +447,14 @@ def generate_image(
     model: str | None = None,
     niche: str = "",
     crop_story: bool = False,
+    prompt: str | None = None,
 ) -> GeneratedImage:
-    """Генерирует картинку по черновику (n=1); сохраняет ``<pub_id>-vN.png``."""
+    """Генерирует картинку по черновику (n=1); сохраняет ``<pub_id>-vN.png``.
+
+    ``prompt`` переопределяет промпт по умолчанию: так AI-карточка окошек
+    рисуется по дословному списку строк (запуск 12В), а фон 12А и остальные
+    форматы продолжают пользоваться ``build_image_prompt``.
+    """
     resolved_model = " ".join(str(model or IMAGE_MODEL).split())
     if not resolved_model:
         raise VisualError("Не задана модель генерации изображений (IMAGE_MODEL).")
@@ -302,7 +462,9 @@ def generate_image(
         raise VisualError(
             f"Модель «{resolved_model}» запрещена: Flare и Sunburst не используются."
         )
-    prompt = build_image_prompt(draft, niche=niche)
+    resolved_prompt = (
+        prompt if prompt is not None else build_image_prompt(draft, niche=niche)
+    )
     size = size_for_format(draft.format)
     if client is None:
         from ..config import create_openai_client
@@ -311,7 +473,7 @@ def generate_image(
     try:
         response = client.images.generate(
             model=resolved_model,
-            prompt=prompt,
+            prompt=resolved_prompt,
             size=size,
             n=1,
         )
@@ -336,7 +498,7 @@ def generate_image(
         path=target,
         model=resolved_model,
         size=size,
-        prompt=prompt,
+        prompt=resolved_prompt,
         variant=variant,
     )
 

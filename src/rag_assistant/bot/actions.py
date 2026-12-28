@@ -17,6 +17,9 @@ VISUAL_DRAFT_BUTTONS: tuple[tuple[str, str], ...] = (
     ("🖼 Сгенерировать картинку", "visual:generate"),
     ("🔁 Другая картинка", "visual:another"),
 )
+# Пожелание по стилю карточки свободным запросом (запуск 12В): кнопка есть
+# только у карточки «Свободные окошки».
+VISUAL_STYLE_BUTTON: tuple[str, str] = ("🎨 Стиль", "visual:style")
 VISUAL_RESTART_BUTTON: tuple[str, str] = ("🔄 Начать заново", "visual:restart")
 VISUAL_CHANGE_BUTTON: tuple[str, str] = ("Изменить", "visual:change")
 VISUAL_KEEP_BUTTON: tuple[str, str] = ("Оставить", "visual:keep")
@@ -62,6 +65,7 @@ VISUAL_FALLBACK_ACTIONS = {
 VISUAL_RESTART_ACTION = "restart"
 VISUAL_CHANGE_ACTION = "change"
 VISUAL_KEEP_ACTION = "keep"
+VISUAL_STYLE_ACTION = "style"
 VISUAL_ACTIONS = {
     **VISUAL_CHOICE_ACTIONS,
     **VISUAL_DRAFT_ACTIONS,
@@ -69,6 +73,7 @@ VISUAL_ACTIONS = {
     VISUAL_RESTART_BUTTON[1]: VISUAL_RESTART_ACTION,
     VISUAL_CHANGE_BUTTON[1]: VISUAL_CHANGE_ACTION,
     VISUAL_KEEP_BUTTON[1]: VISUAL_KEEP_ACTION,
+    VISUAL_STYLE_BUTTON[1]: VISUAL_STYLE_ACTION,
 }
 VISUAL_CALLBACK_DATA = frozenset(VISUAL_ACTIONS)
 

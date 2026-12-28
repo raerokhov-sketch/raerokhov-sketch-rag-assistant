@@ -271,6 +271,88 @@ def _similarity(first: str, second: str) -> float:
     return SequenceMatcher(None, _normalize(first), _normalize(second)).ratio()
 
 
+_SLOTS_TIME = re.compile(r"(?<!\d)(\d{1,2})[:.](\d{2})(?!\d)")
+_SLOTS_DIGITS = re.compile(r"\d")
+# Служебные подписи с двоеточием, которые не являются именами мастеров.
+_SLOTS_NOT_NAMES = frozenset(
+    {"часы работы", "свободные окна", "запись", "телефон", "сайт", "адрес"}
+)
+
+
+def _slots_signature(text: object) -> tuple[frozenset[str], frozenset[str]]:
+    """Имена и времена из текста «Свободных окошек»: набор для сверки повтора.
+
+    Учитываются только строки вида «Имя: 10:00, 13:00»: дата, должности и
+    служебные строки («Часы работы», «По данным на …») в подпись не входят,
+    поэтому заголовок на повтор не влияет.
+    """
+    names: set[str] = set()
+    times: set[str] = set()
+    for line in str(text or "").splitlines():
+        head, separator, _tail = line.partition(":")
+        if not separator:
+            continue
+        head = head.strip()
+        if not head or _SLOTS_DIGITS.search(head):
+            continue
+        if _normalize(head) in _SLOTS_NOT_NAMES:
+            continue
+        found = [
+            (hour, minute)
+            for hour, minute in _SLOTS_TIME.findall(line)
+            if int(hour) <= 23 and int(minute) <= 59
+        ]
+        if not found:
+            continue
+        names.add(_normalize(head))
+        times.update(f"{int(hour):02d}:{minute}" for hour, minute in found)
+    return frozenset(names), frozenset(times)
+
+
+def _date_prefix(value: object) -> str:
+    """Дата публикации без времени: первые 10 символов ISO-строки."""
+    return str(value or "").strip()[:10]
+
+
+def _slots_duplicate_issue(
+    draft: PostDraft,
+    publication: dict[str, str],
+    policy: ContentPolicy,
+) -> ValidationIssue | None:
+    """Повтор «Свободных окошек»: та же дата и тот же набор окон.
+
+    Заголовок, дата-строка и CTA не сравниваются: у ежедневного формата они
+    совпадают всегда, поэтому повтором считается только та же дата и те же
+    имена с временами.
+    """
+    draft_date = _date_prefix(draft.date)
+    publication_date = _date_prefix(
+        publication.get("date") or publication.get("published_at")
+    )
+    if not draft_date or draft_date != publication_date:
+        return None
+    names, times = _slots_signature(draft.text)
+    previous_names, previous_times = _slots_signature(publication.get("text", ""))
+    if not times or not previous_times:
+        return None
+    if names != previous_names or times != previous_times:
+        return None
+    return ValidationIssue(
+        layer="duplicate",
+        severity=_severity(
+            policy.fact_severities,
+            "duplicate_recent",
+            "warning",
+        ),
+        code="duplicate_recent",
+        message=(
+            f"Похожая публикация уже есть: «{FREE_SLOTS_FORMAT}» на "
+            f"{draft_date} с тем же набором окон"
+        ),
+        evidence=f"{publication_date} · «{FREE_SLOTS_FORMAT}»",
+    )
+
+
 def _strip_boilerplate(value: str, markers: Sequence[str]) -> str:
     """Убирает хештеги и служебные фразы, чтобы сравнивать только содержание."""
     cleaned = _HASHTAG.sub(" ", str(value or ""))
@@ -322,6 +404,14 @@ def check_duplicate_recent(
             draft.publication_id
             and publication.get("publication_id") == draft.publication_id
         ):
+            continue
+        if (draft.format or "").strip() == FREE_SLOTS_FORMAT:
+            # Ежедневный формат: повтор — только та же дата и тот же набор окон,
+            # а не совпадение заголовка (он у всех постов одинаковый).
+            slots_issue = _slots_duplicate_issue(draft, publication, policy)
+            if slots_issue is not None:
+                issues.append(slots_issue)
+                break
             continue
         markers = _duplicate_markers(
             policy,

@@ -98,6 +98,23 @@ SLOTS_BG_TEXT_CHECK = os.getenv(
     "SLOTS_BG_TEXT_CHECK", "true"
 ).strip().lower() in {"1", "true", "yes"}
 SLOTS_BG_MAX_RETRIES = max(0, int(os.getenv("SLOTS_BG_MAX_RETRIES", "1") or "1"))
+# Карточка «Свободные окошки» (запуск 12В). Режимы:
+# ai    — модель рисует карточку со списком окон по дословным строкам, бот
+#         добавляет только бренд (плашка + логотип), панель не накладывается;
+# plain — карточка целиком рисуется Pillow по данным слотов, без модели;
+# photo — фон от модели плюс панель бота (поведение запуска 12А).
+SLOTS_CARD_MODE = os.getenv("SLOTS_CARD_MODE", "ai").strip().lower() or "ai"
+if SLOTS_CARD_MODE not in {"ai", "plain", "photo"}:
+    SLOTS_CARD_MODE = "ai"
+# Проверка цифр на AI-карточке: сколько раз перегенерировать при расхождении
+# времён/имён и что делать, если проверка недоступна:
+# warn — показать карточку со строкой «Сверьте время…», plain — точная карточка.
+SLOTS_AI_MAX_RETRIES = max(0, int(os.getenv("SLOTS_AI_MAX_RETRIES", "2") or "2"))
+SLOTS_AI_ON_UNVERIFIED = (
+    os.getenv("SLOTS_AI_ON_UNVERIFIED", "warn").strip().lower() or "warn"
+)
+if SLOTS_AI_ON_UNVERIFIED not in {"warn", "plain"}:
+    SLOTS_AI_ON_UNVERIFIED = "warn"
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
 GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()

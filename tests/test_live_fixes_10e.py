@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -415,6 +415,17 @@ def test_brand_without_branch_asks_once_then_creates_draft(monkeypatch):
 
 def test_simple_question_answers_with_start_times(monkeypatch):
     """Пункт 4: простой вопрос с локацией — временами начала, не интервалами."""
+    # «Сейчас» зафиксировано на 25.12.2026 09:40 МСК (до начала окон): иначе
+    # после 13:30 МСК «на завтра» уходит на 27.12, а строк расписания там нет.
+    monkeypatch.setattr(
+        handlers_module, "project_today", lambda now=None: TODAY
+    )
+    fixed_now = datetime(
+        2026, 12, 25, 9, 40, tzinfo=timezone(timedelta(hours=3))
+    )
+    monkeypatch.setattr(
+        schedule_module, "_now_local", lambda now=None: fixed_now
+    )
     data = schedule_module.ScheduleData(
         sheet_title="Лист1",
         rows=(
@@ -790,6 +801,11 @@ def test_end_to_end_free_slots_card_and_story(monkeypatch, tmp_path):
     """Пункт 7: окошки → карточка → сторис для Бабушкинской и Беляево."""
     from rag_assistant.content import plain_visual
 
+    # Цифры AI-карточки (запуск 12В) в этом сквозном сценарии не проверяем:
+    # верификатор подменён, чтобы тест не обращался к модели.
+    monkeypatch.setattr(
+        handlers_module, "verify_slots_card", lambda path, expected: True
+    )
     monkeypatch.setattr(plain_visual, "PLAIN_OUTPUT_DIR", tmp_path / "plain")
     stories = tmp_path / "stories"
     stories.mkdir()
