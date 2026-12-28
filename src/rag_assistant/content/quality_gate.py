@@ -1358,12 +1358,18 @@ def confirm_free_slots_claims(
     Часы работы салона (профиль) не содержат вечерних и утренних окон, поэтому
     диапазоны из подтверждённого отчёта по занятости считаются фактом только
     при точном совпадении с ``free_slots`` / ``idea`` строки-основания.
+
+    Времена из YClients подтверждаются так же, как из файла расписания:
+    ``plan_row["slots_source"]`` (``yclients``/``file``) попадает в основание
+    подтверждения, чтобы отчёт CQG показывал источник слотов.
     """
     if not plan_row:
         return claims
     confirmed = _normalize_slot_times(
         f"{plan_row.get('free_slots', '')} {plan_row.get('idea', '')}"
     )
+    source = str(plan_row.get("slots_source", "") or "").strip()
+    prefix = f"free_slots:{source}" if source else "free_slots"
     result: list[ClaimCheck] = []
     for claim in claims:
         if claim.claim_type == "hours":
@@ -1372,7 +1378,9 @@ def confirm_free_slots_claims(
                 claim = replace(
                     claim,
                     confirmed=True,
-                    evidence=f"free_slots:{plan_row.get('location_id', '')}:{claim.value}",
+                    evidence=(
+                        f"{prefix}:{plan_row.get('location_id', '')}:{claim.value}"
+                    ),
                     fact_source="free_slots",
                 )
         result.append(claim)

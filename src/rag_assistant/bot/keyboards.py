@@ -214,6 +214,16 @@ def visual_confirm_change() -> dict:
     return _keyboard([[VISUAL_CHANGE_BUTTON], [VISUAL_KEEP_BUTTON]])
 
 
+def stale_slots_actions() -> dict:
+    """Устаревший файл расписания: пост только по явному подтверждению владельца."""
+    return _keyboard(
+        [
+            [("✅ Сформировать по устаревшим данным", "slots:stale")],
+            [("⬅️ В меню", "menu")],
+        ]
+    )
+
+
 def approved_post_actions() -> dict:
     """Действия, когда дата поста уже утверждена (пункт 17)."""
     return _keyboard(

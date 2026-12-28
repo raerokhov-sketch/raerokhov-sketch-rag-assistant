@@ -57,6 +57,13 @@ MIN_TEXT_CHARS = 200
 MAX_HASHTAGS = 4
 # Общий список времён без имён (SLOTS_POST_SHOW_MASTERS=false): не больше 10.
 MAX_START_TIMES = 10
+# Источник окон: файл расписания (прежний путь) или YClients API (запуск 12Б).
+SOURCE_FILE = "file"
+SOURCE_YCLIENTS = "yclients"
+SOURCE_TITLES = {
+    SOURCE_YCLIENTS: "YClients",
+    SOURCE_FILE: "файл расписания",
+}
 SLOTS_POST_TITLE = "Свободные окошки"
 SLOTS_STORY_CTA = "Запись у администратора"
 DATA_NOTE_TEMPLATE = "По данным на {time}."
@@ -81,6 +88,9 @@ class ScheduleSlots:
     masters: tuple[schedule.MasterWindows, ...] = ()
     fetched_at: datetime | None = None
     from_cache: bool = False
+    # Источник окон: SOURCE_FILE (таблица расписания) или SOURCE_YCLIENTS.
+    # Для YClients времена — готовые начала записи (STEP/MIN_SERVICE не нужны).
+    source: str = ""
 
     @property
     def has_rows(self) -> bool:
@@ -130,6 +140,7 @@ def collect_schedule_slots(
         masters=masters,
         fetched_at=fetched_at,
         from_cache=data.from_cache,
+        source=SOURCE_FILE,
     )
 
 
@@ -242,12 +253,14 @@ def slots_sections(
     общего списка без имён они выше).
     """
     sections: list[display.SlotsSection] = []
+    exact_starts = str(getattr(slots, "source", "") or "") == SOURCE_YCLIENTS
     current = display.build_section(
         display.SECTION_TODAY,
         slots.day,
         _master_rows(slots),
         limit_windows=limit_windows,
         limit_total=limit_total,
+        exact_starts=exact_starts,
     )
     if current.has_windows:
         sections.append(current)
@@ -258,6 +271,7 @@ def slots_sections(
             _morning_rows(tomorrow_slots),
             limit_windows=limit_windows,
             limit_total=limit_total,
+            exact_starts=exact_starts,
         )
         if morning.has_windows:
             sections.append(morning)
@@ -497,14 +511,24 @@ def build_schedule_slots_plan_row(
     today: date,
     slots: ScheduleSlots,
     tomorrow_slots: ScheduleSlots | None = None,
+    source_label: str = "",
 ) -> dict:
-    """Строка-основание для CQG: окна из таблицы расписания."""
+    """Строка-основание для CQG: окна из таблицы расписания.
+
+    ``source_label`` — источник слотов («YClients» или «файл расписания»).
+    Если не задан, берётся из ``slots.source``: CQG подтверждает времена из
+    YClients так же, как из файла, и видит, откуда они взяты.
+    """
+    source_key = str(getattr(slots, "source", "") or "").strip()
+    label = source_label or SOURCE_TITLES.get(source_key, "")
     return build_free_slots_row(
         location_id,
         date_value=today,
         free_slots_text=windows_block(
             slots, tomorrow_slots=tomorrow_slots, today=today
         ),
+        source_label=label,
+        source_key=source_key if source_key in SOURCE_TITLES else "",
     )
 
 

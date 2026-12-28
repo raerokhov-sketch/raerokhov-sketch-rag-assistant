@@ -351,15 +351,22 @@ def build_free_slots_row(
     date_value: date,
     free_slots_text: str,
     format_name: str = "",
+    source_label: str = "",
+    source_key: str = "",
 ) -> dict:
     """Строка-основание для публикации «Свободные окошки» из отчёта по занятости.
 
     В листы не пишется: ``plan_id`` пустой. ``free_slots`` хранит подтверждённые
     окна — по ним Content Quality Gate сверяет время в тексте публикации.
+    ``source_label`` — человекочитаемый источник слотов («YClients» или «файл
+    расписания»): он добавляется строкой-основанием, чтобы CQG видел, откуда
+    взяты времена. ``source_key`` (``yclients``/``file``) — машинный код для
+    сверки подтверждений.
     """
     iso = date_value.isoformat()
     windows = str(free_slots_text or "").strip()
-    return {
+    label = " ".join(str(source_label or "").split())
+    row = {
         "plan_id": "",
         "location_id": location_id,
         "period_start": iso,
@@ -374,3 +381,9 @@ def build_free_slots_row(
         "publication_id": "",
         "notes": "",
     }
+    if label:
+        note = f"Источник слотов: {label}."
+        row["idea"] = f"{row['idea']}\n{note}".strip()
+    if source_key:
+        row["slots_source"] = str(source_key).strip()
+    return row

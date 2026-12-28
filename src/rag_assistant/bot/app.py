@@ -72,6 +72,14 @@ def run_bot(
     warning = alcohol.startup_warning()
     if warning:
         print(warning)
+    # Справочник YClients из папки экспорта (если YCLIENTS_EXPORT_DIR задан):
+    # только имена/должности сотрудников, персональные данные не печатаются.
+    try:
+        from ..content.yclients_export import warm_export_cache
+
+        print(warm_export_cache())
+    except Exception as exc:  # справочник не должен мешать запуску бота
+        print(f"YClients: справочник экспорта не загружен ({exc.__class__.__name__}).")
     injected_bot = bot is not None
     if client is None:
         if not TELEGRAM_BOT_TOKEN:

@@ -345,12 +345,17 @@ def build_section(
     *,
     limit_windows: int | None = None,
     limit_total: int | None = None,
+    exact_starts: bool = False,
 ) -> SlotsSection:
     """Секция из строк расписания: ``(должность, мастер, [(начало, конец), ...])``.
 
     Порядок групп — по первому появлению должности в таблице, мастера внутри
     группы — в порядке таблицы. Строки без должности собираются в общий блок
     без заголовка в конце. Времена мастера уникальны и идут по возрастанию.
+
+    ``exact_starts=True`` — окна уже являются готовыми временами начала записи
+    (YClients): из окна берётся только начало, ``STEP_MINUTES`` и
+    ``MIN_SERVICE_MINUTES`` не применяются. Для файла расписания флаг не нужен.
     """
     titles: list[str] = []
     grouped: dict[str, list[list]] = {}
@@ -360,7 +365,10 @@ def build_section(
         starts: set[int] = set()
         for window in windows:
             start, end = window
-            starts.update(start_variants(start, end))
+            if exact_starts:
+                starts.add(int(start))
+            else:
+                starts.update(start_variants(start, end))
         if not starts:
             continue
         if not title:

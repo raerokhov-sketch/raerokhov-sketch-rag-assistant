@@ -116,6 +116,27 @@ SLOTS_AI_ON_UNVERIFIED = (
 if SLOTS_AI_ON_UNVERIFIED not in {"warn", "plain"}:
     SLOTS_AI_ON_UNVERIFIED = "warn"
 
+# Источник свободных окон (запуск 12Б): YClients API только на чтение (GET) или
+# файл расписания (Google Таблица/Диск, прежний путь). Режимы:
+# yclients_then_file — сначала YClients, при отсутствии данных файл;
+# yclients — только API (без файла); file — только файл (сети нет).
+# Значение читается при каждом вызове (``slots_source``), чтобы тесты и рантайм
+# видели окружение одинаково. В коде ID и токенов нет: они задаются в .env.
+SLOTS_SOURCE_MODES = ("yclients_then_file", "yclients", "file")
+DEFAULT_SLOTS_SOURCE = "yclients_then_file"
+# Адрес API YClients (не секрет, поэтому константа). Переопределение через
+# YCLIENTS_API_BASE нужно только для прокси/тестового стенда.
+YCLIENTS_API_BASE = "https://api.yclients.com/api/v1"
+YCLIENTS_COMPANY_ID_PREFIX = "YCLIENTS_COMPANY_ID_"
+YCLIENTS_SERVICE_IDS_PREFIX = "YCLIENTS_SERVICE_IDS_"
+# Кеш ответов YClients в памяти и запас свежести слотов: данные старее
+# кеша + запас не показываются клиентам без обновления.
+DEFAULT_SLOTS_YCLIENTS_CACHE_SECONDS = 300
+SLOTS_STALE_MARGIN_SECONDS = 60
+# Максимальный возраст файла расписания (часы): старее — слоты не показываются
+# клиентам без явного подтверждения владельца.
+DEFAULT_SCHEDULE_MAX_AGE_HOURS = 6.0
+
 # Сторис карточки «Свободные окошки» (запуск 14). Картинка сама не кликается:
 # бот сохраняет прямоугольные области строк телефона, Telegram и онлайн-записи
 # (доли 0..1 от размера картинки) и ссылки, чтобы администратор поставил на эти
@@ -221,6 +242,110 @@ def story_phone_link_mode() -> str:
     value = os.getenv("STORY_PHONE_LINK_MODE", STORY_PHONE_LINK_MODE)
     value = str(value or "").strip().lower()
     return value if value in STORY_PHONE_LINK_MODES else "tel"
+
+
+def slots_source() -> str:
+    """Источник свободных окон: ``yclients_then_file``, ``yclients`` или ``file``.
+
+    Значение по умолчанию — ``yclients_then_file`` (сначала API, затем файл
+    расписания). Неизвестное значение тоже даёт режим по умолчанию.
+    """
+    value = str(os.getenv("SLOTS_SOURCE", "") or "").strip().lower()
+    return value if value in SLOTS_SOURCE_MODES else DEFAULT_SLOTS_SOURCE
+
+
+def yclients_partner_token() -> str:
+    """Partner-токен YClients из окружения (никогда не логируется)."""
+    return os.getenv("YCLIENTS_PARTNER_TOKEN", "").strip()
+
+
+def yclients_user_token() -> str:
+    """User-токен YClients (необязательный) из окружения."""
+    return os.getenv("YCLIENTS_USER_TOKEN", "").strip()
+
+
+def yclients_api_base() -> str:
+    """Базовый адрес API YClients (переопределяется ``YCLIENTS_API_BASE``)."""
+    value = os.getenv("YCLIENTS_API_BASE", "").strip()
+    return (value or YCLIENTS_API_BASE).rstrip("/")
+
+
+def _location_env_codes(location_id: str) -> tuple[str, ...]:
+    """Коды локации для имён переменных: код и его канонический вид.
+
+    Исторический ``TK`` — та же точка, что ``TK_BB``, поэтому ID для неё в .env
+    задаётся один раз: ``YCLIENTS_COMPANY_ID_TK_BB``.
+    """
+    from .knowledge.locations import canonical_location_id
+
+    raw = str(location_id or "").strip().upper()
+    if not raw:
+        return ()
+    canonical = canonical_location_id(raw).upper()
+    return tuple(dict.fromkeys((canonical, raw)))
+
+
+def yclients_company_id(location_id: str) -> str:
+    """ID филиала YClients для локации бота (пусто — не задан).
+
+    Берётся из ``YCLIENTS_COMPANY_ID_<LOCATION_ID>``; для ``TK`` используется
+    значение ``TK_BB`` (одна точка). Значение нужно; в коде ID нет.
+    """
+    for code in _location_env_codes(location_id):
+        value = os.getenv(f"{YCLIENTS_COMPANY_ID_PREFIX}{code}", "").strip()
+        if value:
+            return value
+    return ""
+
+
+def yclients_service_ids(location_id: str) -> tuple[int, ...]:
+    """ID услуг для фильтра ``book_times`` (пусто — запрос без фильтра)."""
+    raw = ""
+    for code in _location_env_codes(location_id):
+        raw = os.getenv(f"{YCLIENTS_SERVICE_IDS_PREFIX}{code}", "").strip()
+        if raw:
+            break
+    values: list[int] = []
+    for part in raw.replace(";", ",").replace(" ", ",").split(","):
+        item = part.strip()
+        if item.isdigit() and int(item) > 0 and int(item) not in values:
+            values.append(int(item))
+    return tuple(values)
+
+
+def yclients_export_dir() -> Path | None:
+    """Папка экспорта настроек YClients (``YCLIENTS_EXPORT_DIR``); иначе None.
+
+    Путь может содержать кириллицу и пробелы — читается через ``pathlib``.
+    Недоступная папка не ошибка: работаем без справочника.
+    """
+    raw = os.getenv("YCLIENTS_EXPORT_DIR", "").strip()
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except (TypeError, ValueError):  # некорректный путь — без справочника
+        return None
+
+
+def slots_yclients_cache_seconds() -> int:
+    """TTL кеша ответов YClients в памяти (по умолчанию 300 секунд)."""
+    raw = os.getenv("SLOTS_YCLIENTS_CACHE_SECONDS", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_SLOTS_YCLIENTS_CACHE_SECONDS
+    except ValueError:
+        value = DEFAULT_SLOTS_YCLIENTS_CACHE_SECONDS
+    return max(0, value)
+
+
+def schedule_max_age_hours() -> float:
+    """Максимальный возраст файла расписания в часах (по умолчанию 6)."""
+    raw = os.getenv("SCHEDULE_MAX_AGE_HOURS", "").strip().replace(",", ".")
+    try:
+        value = float(raw) if raw else DEFAULT_SCHEDULE_MAX_AGE_HOURS
+    except ValueError:
+        value = DEFAULT_SCHEDULE_MAX_AGE_HOURS
+    return max(0.0, value)
 
 
 def require_api_key() -> str:

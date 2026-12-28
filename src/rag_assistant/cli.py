@@ -191,7 +191,6 @@ def run_generate_free_slots_post(
     Беляево — из таблицы расписания по филиалу локации.
     """
     from datetime import date as date_cls
-    from datetime import timedelta
 
     from . import schedule as schedule_module
     from .content.facts import collect_facts
@@ -275,30 +274,35 @@ def run_generate_free_slots_post(
             tomorrow_report=tomorrow_report,
         )
     else:
-        try:
-            schedule_slots = collect_schedule_slots(resolved_location, target)
-        except schedule_module.ScheduleError as exc:
-            print(f"Не удалось получить расписание: {exc}")
+        from datetime import datetime as datetime_cls
+        from datetime import timezone as timezone_cls
+
+        from .content import yclients_slots as yclients_slots_data
+
+        resolution = yclients_slots_data.resolve_slots(
+            resolved_location,
+            target,
+            file_loader=collect_schedule_slots,
+            use_morning=target == project_today(),
+            now=datetime_cls.now(timezone_cls.utc),
+        )
+        for note in resolution.admin_warnings:
+            print(f"Предупреждение: {note}")
+        if resolution.slots is None:
+            print(resolution.message or yclients_slots_data.SLOTS_UNAVAILABLE_TEXT)
             return None
-        if schedule_slots is None:
+        if resolution.stale:
+            print(resolution.message or yclients_slots_data.SLOTS_STALE_TEXT)
             print(
-                schedule_module.SCHEDULE_NO_BRANCH_TEXT
-                if schedule_module.is_configured()
-                else schedule_module.SCHEDULE_NOT_CONNECTED_TEXT
+                "Публикация по устаревшему файлу формируется только по "
+                "подтверждению владельца."
             )
             return None
+        schedule_slots = resolution.slots
+        tomorrow_slots = resolution.tomorrow_slots
         if not schedule_slots.has_rows:
             print(schedule_module.SCHEDULE_NO_DATA_TEXT)
             return None
-        tomorrow_slots = None
-        if target == project_today():
-            # Пост на сегодня показывает и завтрашнее утро до 12:00.
-            try:
-                tomorrow_slots = collect_schedule_slots(
-                    resolved_location, target + timedelta(days=1)
-                )
-            except schedule_module.ScheduleError:
-                tomorrow_slots = None
         if not has_display_windows(
             schedule_slots, tomorrow_slots=tomorrow_slots, today=target
         ):
@@ -319,6 +323,11 @@ def run_generate_free_slots_post(
             slots=schedule_slots,
             tomorrow_slots=tomorrow_slots,
         )
+        source_note = yclients_slots_data.admin_source_line(
+            resolution.source, schedule_slots.fetched_at
+        )
+        if source_note:
+            print(source_note)
     report = validate_post_draft(
         draft,
         plan_row=plan_row,

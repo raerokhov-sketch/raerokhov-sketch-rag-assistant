@@ -6,6 +6,7 @@
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import inspect
 import json
 import logging
@@ -28,6 +29,7 @@ from ..knowledge.locations import (
 from .. import schedule as schedule_data
 from ..config import (
     IMAGE_MODEL,
+    PROJECT_TIMEZONE,
     SLOTS_AI_MAX_RETRIES,
     SLOTS_AI_ON_UNVERIFIED,
     SLOTS_BG_MAX_RETRIES,
@@ -60,6 +62,8 @@ from ..content.free_slots_schedule import (
     slots_sections,
     start_times_answer,
 )
+from ..content import yclients_slots as yclients_slots_data
+from ..content.yclients_slots import admin_source_line, resolve_slots
 from ..content.media_bank import (
     MEDIA_CACHE_DIR,
     MediaResolution,
@@ -1737,6 +1741,9 @@ class TelegramBot:
             return self._handle_post_format_callback(int(chat_id), session, data)
         if data.startswith("clar:"):
             return self._handle_clarification_callback(int(chat_id), session, data)
+        if data == "slots:stale":
+            # Пост по устаревшему файлу расписания — только по подтверждению.
+            return self._confirm_stale_slots(int(chat_id), session)
         if data == "menu":
             replies: list[OutgoingMessage] = []
             if session.pending_post is not None:
@@ -2327,6 +2334,40 @@ class TelegramBot:
 
     def _today(self):
         return project_today()
+
+    def _slots_now(self):
+        """Момент времени проекта для слотов: дата бота и текущее время МСК.
+
+        В тестах «сегодня» бота фиксируется (``project_today``), поэтому время
+        берётся с той же датой: возраст файла не зависит от реальной даты, а
+        прошедшее сегодня время отбрасывается по времени проекта.
+        """
+        day = self._today()
+        current = datetime.now(timezone.utc).astimezone(ZoneInfo(PROJECT_TIMEZONE))
+        return current.replace(year=day.year, month=day.month, day=day.day)
+
+    def _slots_admin_messages(self, chat_id: int, notes) -> list[OutgoingMessage]:
+        """Предупреждения администратору отдельными сообщениями (без деталей)."""
+        return [
+            OutgoingMessage(chat_id, str(note))
+            for note in notes or ()
+            if str(note or "").strip()
+        ]
+
+    def _confirm_stale_slots(self, chat_id: int, session) -> list[OutgoingMessage]:
+        """Явное подтверждение владельца: пост по устаревшему файлу расписания."""
+        pending = getattr(session, "pending_stale_slots", None) or {}
+        session.pending_stale_slots = None
+        location_id = str(pending.get("location_id") or session.location_id or "")
+        if not location_id:
+            return [OutgoingMessage(chat_id, MENU_TEXT, keyboards.main_menu())]
+        return self._start_free_slots_post(
+            chat_id,
+            session,
+            location_id,
+            str(pending.get("text") or ""),
+            allow_stale=True,
+        )
 
     def _drop_pending_post(self, chat_id: int, session) -> str | None:
         """Сбрасывает неутверждённый черновик и состояние визуала этого чата.
@@ -3908,9 +3949,20 @@ class TelegramBot:
         ]
 
     def _start_free_slots_post(
-        self, chat_id: int, session, location_id: str, text: str
+        self,
+        chat_id: int,
+        session,
+        location_id: str,
+        text: str,
+        *,
+        allow_stale: bool = False,
     ) -> list[OutgoingMessage]:
-        """Действие «Свободные окна на сегодня/дату»: салоны Бабушкинская и Беляево."""
+        """Действие «Свободные окна на сегодня/дату»: салоны Бабушкинская и Беляево.
+
+        Источник окон — цепочка «YClients → файл расписания» (``SLOTS_SOURCE``).
+        ``allow_stale`` — явное подтверждение владельца: пост по устаревшему
+        файлу формируется, клиентам такие окна без подтверждения не показываются.
+        """
         if location_id not in FREE_SLOTS_LOCATIONS:
             session.awaiting_text = True
             return [
@@ -3929,24 +3981,60 @@ class TelegramBot:
         uses_legacy_report = same_location(location_id, LOCATION_TK_BB)
         schedule_slots = None
         tomorrow_slots = None
+        slot_source = ""
+        admin_notes: list[str] = []
         if self._schedule_loader_factory is None or not uses_legacy_report:
             # Явно заданный загрузчик отчёта (тесты, интеграции) — приоритетный
             # источник для Бабушкинской: таблица расписания используется по
             # умолчанию, а для Беляево — всегда.
-            try:
-                schedule_slots = collect_schedule_slots(location_id, target)
-                if use_morning:
-                    try:
-                        tomorrow_slots = collect_schedule_slots(
-                            location_id, target + timedelta(days=1)
-                        )
-                    except schedule_data.ScheduleError:
-                        tomorrow_slots = None
-            except schedule_data.ScheduleError as exc:
+            resolution = resolve_slots(
+                location_id,
+                target,
+                file_loader=collect_schedule_slots,
+                use_morning=use_morning,
+                now=self._slots_now(),
+                allow_stale=allow_stale,
+            )
+            admin_notes.extend(resolution.admin_warnings)
+            for note in resolution.admin_warnings:
+                logger.warning("Свободные окошки: %s", note)
+            if resolution.yclients_error:
+                logger.warning(
+                    "Источник слотов (%s): %s",
+                    resolution.source or "нет",
+                    resolution.yclients_error,
+                )
+            if resolution.stale and not allow_stale:
+                # Клиентам устаревшие окна не показываем: только подтверждение.
+                session.pending_stale_slots = {
+                    "location_id": location_id,
+                    "target": target,
+                    "text": text,
+                }
                 session.awaiting_text = True
                 return [
-                    OutgoingMessage(chat_id, str(exc), keyboards.after_reply_menu())
+                    OutgoingMessage(
+                        chat_id,
+                        resolution.message or yclients_slots_data.SLOTS_STALE_TEXT,
+                        keyboards.stale_slots_actions(),
+                    ),
+                    *self._slots_admin_messages(chat_id, admin_notes),
                 ]
+            if resolution.slots is None:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        resolution.message
+                        or yclients_slots_data.SLOTS_UNAVAILABLE_TEXT,
+                        keyboards.after_reply_menu(),
+                    ),
+                    *self._slots_admin_messages(chat_id, admin_notes),
+                ]
+            schedule_slots = resolution.slots
+            tomorrow_slots = resolution.tomorrow_slots
+            slot_source = resolution.source
+            session.pending_stale_slots = None
         story_text = None
         if schedule_slots is not None:
             # Источник — таблица расписания (SCHEDULE_SHEET_ID и филиал
@@ -3958,7 +4046,7 @@ class TelegramBot:
                 # «Нет данных» — только если нет ни сегодняшних окон, ни
                 # завтрашнего утра; строки без окон — «свободных окон нет».
                 session.awaiting_text = True
-                text_error = (
+                text_error = resolution.message or (
                     schedule_data.SCHEDULE_NO_WINDOWS_TEXT
                     if schedule_slots.has_rows
                     else schedule_data.SCHEDULE_NO_DATA_TEXT
@@ -3966,7 +4054,8 @@ class TelegramBot:
                 return [
                     OutgoingMessage(
                         chat_id, text_error, keyboards.after_reply_menu()
-                    )
+                    ),
+                    *self._slots_admin_messages(chat_id, admin_notes),
                 ]
             if self._visual_gate and not session.visual_mode:
                 return self._ask_visual_question(
@@ -4000,6 +4089,9 @@ class TelegramBot:
                 slots=schedule_slots,
                 tomorrow_slots=tomorrow_slots,
             )
+            # Основание CQG хранит и источник слотов (YClients/файл).
+            if slot_source:
+                plan_row["slots_source"] = slot_source
             # Сторис получает поля из окон, без отдельной генерации текста.
             story_text = build_schedule_slots_story(
                 schedule_slots,
@@ -4217,6 +4309,17 @@ class TelegramBot:
                 photo_paths=photo_paths,
             )
         ]
+        # Источник слотов и предупреждения — администратору, без технических
+        # подробностей и без персональных данных (детали уже в логе).
+        source_note = admin_source_line(
+            slot_source,
+            getattr(schedule_slots, "fetched_at", None)
+            if schedule_slots is not None
+            else None,
+        )
+        if source_note:
+            admin_notes.append(source_note)
+        replies.extend(self._slots_admin_messages(chat_id, admin_notes))
         for text, markup in outcome.extra_messages:
             replies.append(OutgoingMessage(chat_id, text, markup))
         if session.post_format == STORY_FORMAT_STORY:

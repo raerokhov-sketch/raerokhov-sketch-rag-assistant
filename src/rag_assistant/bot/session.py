@@ -42,6 +42,9 @@ class Session:
     # (ScheduleSlots, tomorrow_slots, дата) — нужен, чтобы перерисовать карточку
     # на фирменном фоне без повторного чтения таблицы.
     slots_context: object | None = None
+    # Запрос «Свободных окошек», отложенный из-за устаревшего файла расписания:
+    # пост по устаревшим окнам формируется только по явному подтверждению.
+    pending_stale_slots: dict | None = None
     # Контакты карточки окошек (адрес, телефон, Telegram, запись, часы) из
     # профиля локации: строки готовит обработчик, когда факты уже под рукой.
     slots_contacts: tuple[str, ...] = ()
@@ -107,6 +110,7 @@ class Session:
         self.pending_post_report = None
         self.pending_post_path = None
         self.slots_context = None
+        self.pending_stale_slots = None
         self.slots_contacts = ()
         self.post_format = "post"
         self.awaiting_post_confirmation = False
