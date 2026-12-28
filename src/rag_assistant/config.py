@@ -116,6 +116,37 @@ SLOTS_AI_ON_UNVERIFIED = (
 if SLOTS_AI_ON_UNVERIFIED not in {"warn", "plain"}:
     SLOTS_AI_ON_UNVERIFIED = "warn"
 
+# Сторис карточки «Свободные окошки» (запуск 14). Картинка сама не кликается:
+# бот сохраняет прямоугольные области строк телефона, Telegram и онлайн-записи
+# (доли 0..1 от размера картинки) и ссылки, чтобы администратор поставил на эти
+# строки стикеры «Ссылка» в редакторе сторис (нужен Premium), а будущая
+# автопубликация возьмёт области из черновика.
+# STORY_LINK_LOCATIONS — ID локаций через запятую, для которых области
+# сохраняются (значения задаются в .env, в коде их нет). Пусто — области не
+# сохраняются; строки «Свободные окна сформированы на ЧЧ:ММ МСК» и
+# «Актуальность уточняйте у администратора» рисуются на карточке окошек всегда.
+STORY_LINK_LOCATIONS = os.getenv("STORY_LINK_LOCATIONS", "").strip()
+# Схема ссылки телефона в области-стикере: tel — tel:+7XXXXXXXXXX, tme —
+# https://t.me/+7XXXXXXXXXX, none — область телефона не сохраняется (строка
+# остаётся текстом). Телефон берётся только из профиля локации, отдельной
+# настройки номера нет. Поддержку схемы tel:/t.me/+… в стикере «Ссылка» сторис
+# нужно проверить вручную в приложении Telegram.
+STORY_PHONE_LINK_MODES = frozenset({"tel", "tme", "none"})
+STORY_PHONE_LINK_MODE = (
+    os.getenv("STORY_PHONE_LINK_MODE", "tel").strip().lower() or "tel"
+)
+if STORY_PHONE_LINK_MODE not in STORY_PHONE_LINK_MODES:
+    STORY_PHONE_LINK_MODE = "tel"
+# Аккаунт сторис локации (@username салона) и необязательные переопределения
+# ссылок живут в переменных с ID в имени: STORY_ACCOUNT_<LOCATION_ID>,
+# STORY_LINK_BOOKING_<LOCATION_ID>, STORY_LINK_TELEGRAM_<LOCATION_ID>. Имена
+# зависят от локации, поэтому читаются функциями ниже, а не константами.
+STORY_ACCOUNT_PREFIX = "STORY_ACCOUNT_"
+STORY_LINK_PREFIXES = {
+    "booking": "STORY_LINK_BOOKING_",
+    "telegram": "STORY_LINK_TELEGRAM_",
+}
+
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
 GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()
 GOOGLE_SHEET_PLANS = os.getenv("GOOGLE_SHEET_PLANS", "12_Контент-планы").strip()
@@ -148,6 +179,48 @@ PUBLISH_DRY_RUN = os.getenv("PUBLISH_DRY_RUN", "true").strip().lower() not in {
     "no",
     "off",
 }
+
+
+def story_link_locations() -> tuple[str, ...]:
+    """ID локаций, для которых на карточке окошек сохраняются активные области.
+
+    Читается из окружения при каждом вызове (как ``content.alcohol``), поэтому
+    тесты и рантайм видят одно и то же значение без перезагрузки модуля.
+    """
+    raw = os.getenv("STORY_LINK_LOCATIONS", "").strip()
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def story_link_enabled(location_id: str) -> bool:
+    """True, если для локации сохраняются активные области сторис."""
+    code = str(location_id or "").strip().upper()
+    if not code:
+        return False
+    return any(code == item.upper() for item in story_link_locations())
+
+
+def story_account(location_id: str) -> str:
+    """Аккаунт сторис локации из ``STORY_ACCOUNT_<LOCATION_ID>`` (пусто — нет)."""
+    code = str(location_id or "").strip().upper()
+    if not code:
+        return ""
+    return os.getenv(f"{STORY_ACCOUNT_PREFIX}{code}", "").strip()
+
+
+def story_link_override(location_id: str, kind: str) -> str:
+    """Переопределение ссылки из ``STORY_LINK_<KIND>_<LOCATION_ID>`` (или "")."""
+    code = str(location_id or "").strip().upper()
+    prefix = STORY_LINK_PREFIXES.get(str(kind or "").strip().lower())
+    if not code or not prefix:
+        return ""
+    return os.getenv(f"{prefix}{code}", "").strip()
+
+
+def story_phone_link_mode() -> str:
+    """Схема ссылки телефона: ``tel`` (по умолчанию), ``tme`` или ``none``."""
+    value = os.getenv("STORY_PHONE_LINK_MODE", STORY_PHONE_LINK_MODE)
+    value = str(value or "").strip().lower()
+    return value if value in STORY_PHONE_LINK_MODES else "tel"
 
 
 def require_api_key() -> str:

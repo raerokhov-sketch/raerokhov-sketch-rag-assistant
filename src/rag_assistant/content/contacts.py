@@ -114,6 +114,24 @@ def format_phone(value: object) -> str | None:
     return raw
 
 
+def first_phone(value: object) -> str | None:
+    """Первый телефон из значения профиля: несколько номеров — берём первый.
+
+    В профиле номер может лежать числом с «.0» (``9853330869.0``), а несколько
+    номеров — через запятую, точку с запятой или «/». Активной областью сторис
+    становится только первый номер: второй и остальные остаются текстом, чтобы
+    бот не выдумывал ссылку. Пустое значение → ``None``.
+    """
+    raw = _raw_phone_text(value)
+    if not raw:
+        return None
+    head = _raw_phone_text(re.split(r"[,;/]|\s+или\s+", raw, maxsplit=1)[0].strip())
+    match = _PHONE.search(head) or _PHONE.search(raw)
+    if match is not None:
+        return match.group(0).strip()
+    return head or raw
+
+
 def display_phone(value: object) -> str:
     """Телефон для текста промпта: без кода страны — форматируем, готовый — как есть."""
     raw = _raw_phone_text(value)

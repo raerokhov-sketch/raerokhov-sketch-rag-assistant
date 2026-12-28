@@ -160,6 +160,12 @@ class PostDraft:
     # текст карточки со слотами (запуск 12В).
     visual_wish: str = ""
     post_format: str = "post"
+    # Сторис карточки «Свободные окошки» (запуск 14): активные области строк
+    # телефона, Telegram и онлайн-записи (доли 0..1 от размера картинки) и
+    # аккаунт, на который выкладываются сторис локации. Картинка не кликается:
+    # области нужны для стикеров «Ссылка» и будущей автопубликации.
+    story_link_areas: tuple[dict, ...] = ()
+    story_account: str = ""
 
     @property
     def content_hash(self) -> str:
@@ -183,7 +189,7 @@ class PostDraft:
                 raise ValueError(f"В черновике поста не заполнено поле {name}")
         _require_iso_date(self.date, "date")
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "plan_id": self.plan_id,
             "publication_id": self.publication_id,
@@ -205,6 +211,8 @@ class PostDraft:
             "visual_paths": list(self.visual_paths),
             "visual_wish": self.visual_wish,
             "post_format": self.post_format,
+            "story_link_areas": [dict(item) for item in self.story_link_areas],
+            "story_account": self.story_account,
         }
 
     @classmethod
@@ -230,6 +238,12 @@ class PostDraft:
             ),
             visual_wish=str(data.get("visual_wish", "") or ""),
             post_format=str(data.get("post_format", "") or "post"),
+            story_link_areas=tuple(
+                dict(item)
+                for item in (data.get("story_link_areas") or ())
+                if isinstance(item, dict)
+            ),
+            story_account=str(data.get("story_account", "") or ""),
         )
 
 

@@ -352,15 +352,28 @@ def has_display_windows(
     )
 
 
+def moscow_clock(moment: datetime | None) -> str:
+    """«ЧЧ:ММ» по Москве из момента времени проекта (пусто — время неизвестно).
+
+    Единая точка времени: этим же значением пользуется строка «По данным на
+    ЧЧ:ММ» в тексте поста и строка «Свободные окна сформированы на ЧЧ:ММ МСК»
+    на карточке окошек (запуск 14), поэтому время на картинке и в тексте не
+    может разойтись.
+    """
+    if moment is None:
+        return ""
+    value = moment
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(ZoneInfo(PROJECT_TIMEZONE)).strftime("%H:%M")
+
+
 def _data_note(slots: ScheduleSlots) -> str:
     """«По данным на ЧЧ:ММ» — время получения расписания (Europe/Moscow)."""
-    if slots.fetched_at is None:
+    clock = moscow_clock(slots.fetched_at)
+    if not clock:
         return ""
-    moment = slots.fetched_at
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    local = moment.astimezone(ZoneInfo(PROJECT_TIMEZONE))
-    return DATA_NOTE_TEMPLATE.format(time=local.strftime("%H:%M"))
+    return DATA_NOTE_TEMPLATE.format(time=clock)
 
 
 def cta_for(facts: Facts | None) -> str:

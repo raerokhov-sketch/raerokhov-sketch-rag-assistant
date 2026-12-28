@@ -18,7 +18,12 @@
 * шрифты DejaVuSans / DejaVuSans-Bold, кегль не ниже ``CARD_MIN_FONT``;
   контакты и часы работы рисует бот отдельным блоком под панелью
   (:func:`card_contact_lines`): адрес, телефон, Telegram, онлайн-запись и
-  часы — только из профиля локации, модель их не придумывает.
+  часы — только из профиля локации, модель их не придумывает;
+* под блоком контактов — строки «Свободные окна сформированы на ЧЧ:ММ МСК» и
+  «Актуальность уточняйте у администратора» (:func:`freshness_note_lines`);
+* телефон, Telegram и онлайн-запись получают активные области сторис
+  (``SlotsCard.link_areas``, доли 0..1): картинка не кликается, области нужны
+  для стикеров «Ссылка» и будущей автопубликации.
 
 Исходный файл не изменяется, рядом сохраняется ``<имя>-slots-vN.png``.
 """
@@ -30,6 +35,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .branding import paste_brand, post_brand_box
+from .story_links import contact_line_kind, link_areas
 
 SLOTS_CARD_TITLE = "Свободные окошки"
 CARD_SIDE_MARGIN_RATIO = 0.06
@@ -55,6 +61,20 @@ CARD_CONTACT_RATIO = 0.028
 CARD_CONTACT_MIN_FONT = 22
 CARD_CONTACT_GAP_RATIO = 0.012
 CONTACT_BOX_ALPHA = 165
+# Строки под блоком контактов (запуск 14): «Свободные окна сформированы на
+# ЧЧ:ММ МСК» и «Актуальность уточняйте у администратора». Мелкий, но читаемый
+# шрифт; контраст белого текста на вуали ``CONTACT_BOX_ALPHA`` выше AA.
+CARD_NOTE_RATIO = 0.026
+CARD_NOTE_MIN_FONT = 24
+CARD_NOTE_GAP_RATIO = 0.008
+SLOTS_FRESHNESS_TEMPLATE = "Свободные окна сформированы на {time} МСК"
+SLOTS_RELEVANCE_LINE = "Актуальность уточняйте у администратора"
+# Запас активной области вокруг строки и минимальный зазор между областями
+# (доли шага строки): области не должны пересекаться между собой.
+CONTACT_AREA_PAD_RATIO = 0.05
+CONTACT_AREA_MIN_PAD = 2
+CONTACT_AREA_SIDE_PAD_RATIO = 0.006
+CONTACT_AREA_SIDE_MIN_PAD = 4
 # Лёгкая светлая полупрозрачная плашка под логотипом (запуск 12А): рисуется на
 # любом фоне, чтобы бренд читался на светлом интерьере и на тёмной текстуре.
 BRAND_PLATE_ALPHA = 170
@@ -65,7 +85,13 @@ BRAND_PLATE_RADIUS_RATIO = 0.015
 
 @dataclass(frozen=True)
 class SlotsCard:
-    """Готовая карточка окошек: путь, границы текста, панели и область бренда."""
+    """Готовая карточка окошек: путь, границы текста, панели и область бренда.
+
+    ``link_areas`` — активные области сторис (телефон, Telegram, онлайн-запись)
+    в долях 0..1 от размера картинки: картинка не кликается, области нужны для
+    стикеров «Ссылка» и будущей автопубликации. ``note_lines`` — строки
+    актуальности под блоком контактов.
+    """
 
     path: Path
     width: int
@@ -77,6 +103,9 @@ class SlotsCard:
     panel_box: tuple[int, int, int, int] | None = None
     contacts_box: tuple[int, int, int, int] | None = None
     contact_lines: tuple[str, ...] = ()
+    note_lines: tuple[str, ...] = ()
+    link_areas: tuple[dict, ...] = ()
+    brand_applied: str = ""
 
 
 def _next_card_path(source: Path, directory: Path) -> Path:
@@ -191,13 +220,16 @@ def _trim_sections(sections, limit: int) -> list:
     return trimmed
 
 
-def card_contact_lines(contacts, *, hours: str = "") -> tuple[str, ...]:
-    """Строки контактов для карточки: адрес, телефон, Telegram, запись, часы.
+def card_contact_entries(contacts, *, hours: str = "") -> tuple[tuple[str, str], ...]:
+    """Строки контактов карточки с видом: ``(kind, текст)``.
 
-    Значения приходят только из профиля локации (``content.contacts``): модель
-    контакты не рисует, их добавляет бот — тем же способом, что и панель слотов.
+    Виды: ``address``, ``phone``, ``telegram``, ``booking`` (онлайн-запись) и
+    ``hours``. Значения приходят только из профиля локации
+    (``content.contacts``): модель контакты не рисует, их добавляет бот — тем же
+    способом, что и панель слотов. Вид нужен, чтобы телефон, Telegram и ссылку
+    онлайн-записи можно было сделать активными областями сторис.
     """
-    lines: list[str] = []
+    entries: list[tuple[str, str]] = []
 
     def _value(source: object, name: str) -> str:
         return " ".join(str(getattr(source, name, "") or "").split())
@@ -205,35 +237,168 @@ def card_contact_lines(contacts, *, hours: str = "") -> tuple[str, ...]:
     if contacts is not None:
         address = _value(contacts, "address")
         if address:
-            lines.append(f"Адрес: {address}")
+            entries.append(("address", f"Адрес: {address}"))
         phone = _value(contacts, "phone")
         if phone:
-            lines.append(f"Телефон: {phone}")
+            entries.append(("phone", f"Телефон: {phone}"))
         telegram = _value(contacts, "telegram")
         if telegram:
-            lines.append(f"Telegram: {telegram}")
+            entries.append(("telegram", f"Telegram: {telegram}"))
         booking = _value(contacts, "booking_url")
         if booking:
-            lines.append(f"Онлайн-запись: {booking}")
+            entries.append(("booking", f"Онлайн-запись: {booking}"))
     hours_text = " ".join(str(hours or "").split())
     if hours_text:
-        lines.append(f"Часы работы: {hours_text}")
+        entries.append(("hours", f"Часы работы: {hours_text}"))
+    return tuple(entries)
+
+
+def card_contact_lines(contacts, *, hours: str = "") -> tuple[str, ...]:
+    """Строки контактов для карточки: адрес, телефон, Telegram, запись, часы.
+
+    Значения приходят только из профиля локации (``content.contacts``): модель
+    контакты не рисует, их добавляет бот — тем же способом, что и панель слотов.
+    """
+    return tuple(text for _kind, text in card_contact_entries(contacts, hours=hours))
+
+
+@dataclass(frozen=True)
+class FooterPlan:
+    """Раскладка нижнего блока карточки: контакты и строки актуальности."""
+
+    font: object
+    lines: tuple[tuple[str, str], ...]
+    step: int
+    note_font: object
+    note_lines: tuple[str, ...]
+    note_step: int
+    padding: int
+    gap: int
+    height: int
+
+    @property
+    def note_height(self) -> int:
+        """Высота строк актуальности вместе с отступом от контактов."""
+        if not self.note_lines:
+            return 0
+        return self.gap + self.note_step * len(self.note_lines)
+
+
+def _raw_font(path: Path, size: int):
+    """Шрифт точного кегля: строки актуальности мельче контактов и слотов."""
+    from PIL import ImageFont
+
+    return ImageFont.truetype(str(path), size=max(8, int(size)))
+
+
+def freshness_note_lines(
+    prepared_at=None, *, reserve_time: bool = False
+) -> tuple[str, ...]:
+    """Строки под блоком контактов: время подготовки (МСК) и актуальность.
+
+    Время берётся из единой точки времени проекта — тем же значением, что и
+    «По данным на ЧЧ:ММ» в тексте поста (``free_slots_schedule.moscow_clock``).
+    Если время неизвестно, остаётся только строка актуальности; для расчёта
+    зоны карточки место под строку времени резервируется заранее
+    (``reserve_time``), чтобы подпись не сдвигала раскладку.
+    """
+    from .free_slots_schedule import moscow_clock
+
+    clock = moscow_clock(prepared_at)
+    if not clock and reserve_time:
+        clock = "00:00"
+    lines: list[str] = []
+    if clock:
+        lines.append(SLOTS_FRESHNESS_TEMPLATE.format(time=clock))
+    lines.append(SLOTS_RELEVANCE_LINE)
     return tuple(lines)
 
 
-def _contacts_plan(draw, lines, regular: Path, width: int, content_width: int):
-    """Раскладка блока контактов: шрифт, перенесённые строки, шаг и высота."""
-    texts = [str(line).strip() for line in (lines or ()) if str(line).strip()]
+def card_story_safe_zone(width: int, height: int) -> tuple[int, int, int, int]:
+    """Безопасная зона сторис в пикселях карточки: ``(left, top, right, bottom)``.
+
+    Карточка окошек — вертикаль 2:3, которая публикуется как сторис 9:16.
+    Зона считается по полям сторис (``story.SAFE_MARGIN_TOP`` /
+    ``SAFE_MARGIN_BOTTOM`` / ``SIDE_MARGIN``) при вписывании без обрезки:
+    в этой полосе строки карточки не перекрываются интерфейсом Telegram.
+    """
+    from .story import (
+        SAFE_MARGIN_BOTTOM,
+        SAFE_MARGIN_TOP,
+        SIDE_MARGIN,
+        STORY_HEIGHT,
+        STORY_WIDTH,
+    )
+
+    width = max(1, int(width))
+    height = max(1, int(height))
+    scale = min(STORY_WIDTH / width, STORY_HEIGHT / height)
+    offset_y = (STORY_HEIGHT - height * scale) / 2
+    left = SIDE_MARGIN / scale if scale > 0 else 0
+    right = width - left
+    top = (SAFE_MARGIN_TOP - offset_y) / scale if scale > 0 else 0
+    bottom = (STORY_HEIGHT - SAFE_MARGIN_BOTTOM - offset_y) / scale if scale > 0 else height
+    return (
+        int(round(left)),
+        int(round(max(0, top))),
+        int(round(min(width, right))),
+        int(round(min(height, max(0, bottom)))),
+    )
+
+
+def card_story_safe_zone_ratios(
+    width: int, height: int
+) -> tuple[float, float, float, float]:
+    """Та же безопасная зона в долях 0..1: ``(left, top, right, bottom)``."""
+    left, top, right, bottom = card_story_safe_zone(width, height)
+    return (left / width, top / height, right / width, bottom / height)
+
+
+def _footer_plan(
+    draw, lines, note_lines, regular: Path, width: int, content_width: int
+) -> FooterPlan | None:
+    """Раскладка нижнего блока: контакты с видами строк и строки актуальности."""
+    texts = [(contact_line_kind(line), str(line).strip()) for line in (lines or ())]
+    texts = [(kind, text) for kind, text in texts if text]
     if not texts:
-        return None, [], 0, 0
+        return None
     size = max(CARD_CONTACT_MIN_FONT, int(width * CARD_CONTACT_RATIO))
     font = _font(regular, size)
-    wrapped: list[str] = []
-    for text in texts:
-        wrapped.extend(_wrap(draw, text, font, content_width))
-    step = int(size * (1 + CARD_LINE_GAP_RATIO))
+    row_size = max(CARD_MIN_FONT, int(size))
+    wrapped: list[tuple[str, str]] = []
+    for kind, text in texts:
+        wrapped.extend((kind, part) for part in _wrap(draw, text, font, content_width))
+    step = int(row_size * (1 + CARD_LINE_GAP_RATIO))
+    notes = tuple(str(text).strip() for text in (note_lines or ()) if str(text).strip())
+    note_font = _raw_font(regular, max(CARD_NOTE_MIN_FONT, int(width * CARD_NOTE_RATIO)))
+    note_step = int(note_font.size * (1 + CARD_LINE_GAP_RATIO))
+    note_wrapped: list[str] = []
+    for text in notes:
+        note_wrapped.extend(_wrap(draw, text, note_font, content_width))
     padding = max(12, int(width * PANEL_PADDING_RATIO))
-    return font, wrapped, step, step * len(wrapped) + 2 * padding
+    gap = max(6, int(width * CARD_NOTE_GAP_RATIO))
+    height = 2 * padding + step * len(wrapped)
+    if note_wrapped:
+        height += gap + note_step * len(note_wrapped)
+    return FooterPlan(
+        font=font,
+        lines=tuple(wrapped),
+        step=step,
+        note_font=note_font,
+        note_lines=tuple(note_wrapped),
+        note_step=note_step,
+        padding=padding,
+        gap=gap,
+        height=height,
+    )
+
+
+def _contacts_plan(draw, lines, regular: Path, width: int, content_width: int):
+    """Раскладка блока контактов без строк актуальности: прежний формат."""
+    plan = _footer_plan(draw, lines, (), regular, width, content_width)
+    if plan is None:
+        return None, [], 0, 0
+    return plan.font, [text for _kind, text in plan.lines], plan.step, plan.height
 
 
 def _content_width(width: int) -> int:
@@ -257,11 +422,15 @@ def _size_tuple(size) -> tuple[int, int]:
 
 
 def contacts_zone(size, lines) -> tuple[int, int] | None:
-    """Полоса карточки под блок контактов: ``(верх, низ)`` или ``None``.
+    """Полоса карточки под блок контактов и строки актуальности: ``(верх, низ)``.
 
     Один и тот же расчёт идёт и в отрисовку блока (Pillow), и в промпт
     AI-карточки: модель получает ровно ту пустую зону, которую бот потом
     закрашивает контактами, поэтому текст модели и контакты не пересекаются.
+    Место под строку времени резервируется по худшему случаю (время известно):
+    фактическая подпись может быть короче, но не длиннее.
+
+    ``None`` — контактов нет: блок и строки актуальности не рисуются.
     """
     from PIL import Image, ImageDraw
 
@@ -272,14 +441,19 @@ def contacts_zone(size, lines) -> tuple[int, int] | None:
     if not texts:
         return None
     draw = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    _font_obj, wrapped, _step, box_height = _contacts_plan(
-        draw, texts, Path(FONT_REGULAR), width, _content_width(width)
+    plan = _footer_plan(
+        draw,
+        texts,
+        freshness_note_lines(None, reserve_time=True),
+        Path(FONT_REGULAR),
+        width,
+        _content_width(width),
     )
-    if not wrapped or box_height <= 0:
+    if plan is None or plan.height <= 0:
         return None
     bottom = height - max(12, int(height * CARD_BOTTOM_MARGIN_RATIO))
     gap = max(8, int(height * CARD_CONTACT_GAP_RATIO))
-    top = max(0, bottom - box_height - gap)
+    top = max(0, bottom - plan.height - gap)
     return top, bottom
 
 
@@ -294,28 +468,48 @@ def contacts_zone_percent(size, lines, *, default: int = 0) -> int:
     return max(0, min(100, round(100 * (height - zone[0]) / height)))
 
 
-def _draw_contacts_box(canvas, lines, *, bottom: int, top_limit: int = 0):
-    """Рисует блок контактов «матовым стеклом» у нижнего края карточки."""
+def _draw_contacts_box(
+    canvas,
+    lines,
+    *,
+    bottom: int,
+    top_limit: int = 0,
+    note_lines=(),
+    story_links=None,
+):
+    """Рисует контакты и строки актуальности «матовым стеклом» у нижнего края.
+
+    Возвращает ``(canvas, box, boxes)``: ``boxes`` — прямоугольники активных
+    строк сторис в пикселях карточки (``kind, left, top, right, bottom``) для
+    строк, у которых есть ссылка в ``story_links``. Телефон, Telegram и
+    онлайн-запись становятся активными только наличием ссылки: сама картинка
+    не кликается.
+    """
     from PIL import Image, ImageDraw, ImageFilter
 
     from .story import FONT_REGULAR
 
     width, height = canvas.size
     side = max(12, int(width * CARD_SIDE_MARGIN_RATIO))
-    padding = max(12, int(width * PANEL_PADDING_RATIO))
     radius = max(10, int(width * PANEL_RADIUS_RATIO))
     blur = max(2, int(width * PANEL_BLUR_RATIO))
     left, right = side, width - side
-    content_left = left + padding
+    content_left = left + max(12, int(width * PANEL_PADDING_RATIO))
     content_width = _content_width(width)
     draw = ImageDraw.Draw(canvas, "RGBA")
-    font, wrapped, step, box_height = _contacts_plan(
-        draw, lines, Path(FONT_REGULAR), width, content_width
+    plan = _footer_plan(
+        draw,
+        lines,
+        note_lines,
+        Path(FONT_REGULAR),
+        width,
+        content_width,
     )
-    if not wrapped or box_height <= 0:
-        return canvas, None
-    top = max(int(top_limit), bottom - box_height)
-    box = (left, top, right, min(bottom, top + box_height))
+    if plan is None or plan.height <= 0:
+        return canvas, None, ()
+    padding = plan.padding
+    top = max(int(top_limit), bottom - plan.height)
+    box = (left, top, right, min(bottom, top + plan.height))
     base = canvas.copy()
     mask = Image.new("L", (box[2] - box[0], box[3] - box[1]), 0)
     ImageDraw.Draw(mask).rounded_rectangle(
@@ -331,13 +525,50 @@ def _draw_contacts_box(canvas, lines, *, bottom: int, top_limit: int = 0):
     )
     canvas = Image.alpha_composite(canvas, veil)
     draw = ImageDraw.Draw(canvas, "RGBA")
+    # Прямоугольники активных строк: собираем по видам, чтобы объединить
+    # перенесённые строки одного вида и не пересечь соседние области.
+    found: dict[str, list[tuple[int, int, int, int]]] = {}
     cursor = box[1] + padding
-    for line in wrapped:
-        if cursor + step > box[3] + 1:
+    for kind, text in plan.lines:
+        if cursor + plan.step > box[3] + 1:
             break
-        draw.text((content_left, cursor), line, font=font, fill=TEXT_COLOR)
-        cursor += step
-    return canvas, box
+        draw.text((content_left, cursor), text, font=plan.font, fill=TEXT_COLOR)
+        if kind:
+            found.setdefault(kind, []).append(
+                draw.textbbox((content_left, cursor), text, font=plan.font)
+            )
+        cursor += plan.step
+    if plan.note_lines:
+        cursor += plan.gap
+        for text in plan.note_lines:
+            if cursor + plan.note_step > box[3] + 1:
+                break
+            draw.text((content_left, cursor), text, font=plan.note_font, fill=TEXT_COLOR)
+            cursor += plan.note_step
+    boxes: list[tuple[str, float, float, float, float]] = []
+    wanted = {str(key) for key in (story_links or {})}
+    area_gap = max(CONTACT_AREA_MIN_PAD, int(plan.step * CONTACT_AREA_PAD_RATIO))
+    side_pad = max(CONTACT_AREA_SIDE_MIN_PAD, int(width * CONTACT_AREA_SIDE_PAD_RATIO))
+    for kind in ("phone", "telegram", "booking"):
+        if kind not in wanted:
+            continue
+        rects = found.get(kind) or []
+        if not rects:
+            continue
+        x0 = min(rect[0] for rect in rects) - side_pad
+        x1 = max(rect[2] for rect in rects) + side_pad
+        y0 = min(rect[1] for rect in rects) - area_gap / 2
+        y1 = max(rect[3] for rect in rects) + area_gap / 2
+        x0 = max(0.0, min(float(width), x0))
+        x1 = max(0.0, min(float(width), x1))
+        y0 = max(0.0, min(float(height), y0))
+        y1 = max(0.0, min(float(height), y1))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        # Область покрывает строку с небольшим запасом по высоте, но соседние
+        # области не накладываются друг на друга (запас меньше шага строки).
+        boxes.append((kind, x0 / width, y0 / height, (x1 - x0) / width, (y1 - y0) / height))
+    return canvas, box, tuple(boxes)
 
 
 def _title_size(draw, text: str, font_path: Path, max_width: int, start: int) -> int:
@@ -411,13 +642,19 @@ def render_slots_card(
     plate: bool | None = None,
     contacts_lines=(),
     output_dir: Path | str | None = None,
+    story_links=None,
+    prepared_at=None,
 ) -> SlotsCard:
     """Рисует карточку окошек на копии ``source`` и возвращает её описание.
 
     ``plate=False``/``brand=False`` позволяют наложить только плашку под уже
     нарисованным логотипом (режим plain: фон брендирует ``plain_visual``).
     ``contacts_lines`` — готовые строки контактов из профиля локации
-    (:func:`card_contact_lines`): блок рисуется под панелью слотов.
+    (:func:`card_contact_lines`): блок рисуется под панелью слотов, под ним —
+    строки актуальности. ``story_links`` — ``{kind: url}`` для активных областей
+    сторис (телефон, Telegram, онлайн-запись): области сохраняются в
+    ``SlotsCard.link_areas``, сама картинка не кликается. ``prepared_at`` —
+    момент подготовки материала для строки «Свободные окна сформированы на …».
     """
     from PIL import Image, ImageDraw, ImageFilter
 
@@ -538,15 +775,22 @@ def render_slots_card(
     else:
         text_bbox = (content_left, panel_top + padding, content_left, panel_top)
 
-    # Блок контактов — под панелью слотов, тоже «матовым стеклом».
+    # Блок контактов и строки актуальности — под панелью слотов, «матовым
+    # стеклом»; телефон, Telegram и онлайн-запись получают активные области.
     contacts_box: tuple[int, int, int, int] | None = None
+    note_lines: tuple[str, ...] = ()
+    areas: tuple[dict, ...] = ()
     if zone is not None:
-        canvas, contacts_box = _draw_contacts_box(
+        note_lines = freshness_note_lines(prepared_at)
+        canvas, contacts_box, raw_boxes = _draw_contacts_box(
             canvas,
             contacts_lines,
             bottom=zone[1],
             top_limit=zone[0],
+            note_lines=note_lines,
+            story_links=story_links,
         )
+        areas = link_areas(story_links or {}, raw_boxes)
 
     # Бренд — правый верхний угол, ПОСЛЕ панели и поверх всего; под логотипом
     # всегда светлая полупрозрачная плашка, чтобы он читался на любом фоне.
@@ -573,22 +817,27 @@ def render_slots_card(
         contact_lines=tuple(
             str(line).strip() for line in (contacts_lines or ()) if str(line).strip()
         ),
+        note_lines=note_lines,
+        link_areas=areas,
     )
 
 
-def brand_slots_card(
+def render_branded_slots_card(
     source: Path | str,
     location_id: str,
     *,
     output_dir: Path | str | None = None,
     contacts_lines=(),
-) -> tuple[Path, str]:
-    """Плашка бренда, логотип и контакты на готовой AI-карточке: ``(путь, способ)``.
+    story_links=None,
+    prepared_at=None,
+) -> SlotsCard:
+    """Бренд, контакты и активные области на готовой AI-карточке.
 
     Панель со временами на AI-карточку НЕ накладывается (список уже нарисован
-    моделью), поэтому здесь только бренд — правый верхний угол с светлой
-    полупрозрачной плашкой, как в 10–10е, — и блок контактов из профиля локации
-    у нижнего края (:func:`card_contact_lines`).
+    моделью), поэтому здесь только бренд — правый верхний угол со светлой
+    полупрозрачной плашкой, — блок контактов из профиля локации у нижнего края
+    (:func:`card_contact_lines`) и строки актуальности под ним. Возвращает
+    описание карточки, включая ``link_areas`` для сторис.
     """
     from PIL import Image
 
@@ -603,18 +852,66 @@ def brand_slots_card(
         canvas, method = paste_brand(canvas, location_id, kind="post")
     # Блок контактов — в той же полосе, что резервирует промпт AI-карточки.
     zone = contacts_zone((width, height), contacts_lines)
+    contacts_box: tuple[int, int, int, int] | None = None
+    note_lines: tuple[str, ...] = ()
+    areas: tuple[dict, ...] = ()
     if zone is not None:
-        canvas, _contacts_box = _draw_contacts_box(
+        note_lines = freshness_note_lines(prepared_at)
+        canvas, contacts_box, raw_boxes = _draw_contacts_box(
             canvas,
             contacts_lines,
             bottom=zone[1],
             top_limit=zone[0],
+            note_lines=note_lines,
+            story_links=story_links,
         )
+        areas = link_areas(story_links or {}, raw_boxes)
     directory = Path(output_dir) if output_dir is not None else source_path.parent
     directory.mkdir(parents=True, exist_ok=True)
     target = _next_card_path(source_path, directory)
     canvas.convert("RGB").save(target, format="PNG")
-    return target, method
+    return SlotsCard(
+        path=target,
+        width=width,
+        height=height,
+        text_bbox=(0, 0, 0, 0),
+        brand_box=brand_box,
+        source=source_path,
+        lines=(),
+        panel_box=None,
+        contacts_box=contacts_box,
+        contact_lines=tuple(
+            str(line).strip() for line in (contacts_lines or ()) if str(line).strip()
+        ),
+        note_lines=note_lines,
+        link_areas=areas,
+        brand_applied=method,
+    )
+
+
+def brand_slots_card(
+    source: Path | str,
+    location_id: str,
+    *,
+    output_dir: Path | str | None = None,
+    contacts_lines=(),
+    story_links=None,
+    prepared_at=None,
+) -> tuple[Path, str]:
+    """Плашка бренда, логотип и контакты на готовой AI-карточке: ``(путь, способ)``.
+
+    Тонкая обёртка над :func:`render_branded_slots_card` для прежних вызовов;
+    активные области сторис доступны через полное описание карточки.
+    """
+    card = render_branded_slots_card(
+        source,
+        location_id,
+        output_dir=output_dir,
+        contacts_lines=contacts_lines,
+        story_links=story_links,
+        prepared_at=prepared_at,
+    )
+    return card.path, card.brand_applied
 
 
 def render_plain_slots_card(
@@ -626,12 +923,15 @@ def render_plain_slots_card(
     contacts_lines=(),
     output_dir: Path | str | None = None,
     size: tuple[int, int] | None = None,
+    story_links=None,
+    prepared_at=None,
 ) -> SlotsCard:
     """Карточка окошек целиком на фирменном фоне Pillow — без обращения к модели.
 
     Фон рисует ``plain_visual`` (градиент бренда и логотип), текст — эта же
     функция ``render_slots_card``; под логотип добавляется светлая плашка, второй
-    логотип не накладывается.
+    логотип не накладывается. ``story_links`` и ``prepared_at`` те же, что у
+    ``render_slots_card``: активные области сторис и строка времени подготовки.
     """
     from .plain_visual import PLAIN_SIZE, render_plain_background
 
@@ -652,4 +952,6 @@ def render_plain_slots_card(
         plate=True,
         contacts_lines=contacts_lines,
         output_dir=directory,
+        story_links=story_links,
+        prepared_at=prepared_at,
     )

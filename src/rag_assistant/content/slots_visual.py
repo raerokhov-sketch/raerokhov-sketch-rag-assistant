@@ -25,10 +25,11 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import slots_card, visual_text_check
+from ..config import story_account as location_story_account
+from . import slots_card, story_links, visual_text_check
 from .branding import apply_brand
 from .contacts import contacts_from_profile
 from .facts import collect_profile
@@ -49,6 +50,39 @@ AI_UNVERIFIED_PLAIN_TEXT = (
 )
 EXPECTED_SLOTS_PREFIX = "Ожидаемые окошки:"
 DEFAULT_RETRIES = 2
+MISSING_TIME_WARNING = (
+    "Время подготовки окон неизвестно: на карточке только строка актуальности."
+)
+
+
+def story_meta(
+    location_id: str, contacts, prepared_at=None
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Ссылки активных областей сторис и предупреждения администратору.
+
+    Ссылки собираются из строк контактов (профиль локации) и настроек
+    ``STORY_LINK_*``; если локации нет в ``STORY_LINK_LOCATIONS``, ссылок нет и
+    предупреждений о них тоже. Отдельное предупреждение — неизвестное время
+    подготовки: тогда на карточке остаётся только строка актуальности.
+    """
+    urls = story_links.story_link_urls(contacts or (), location_id=location_id)
+    warnings: list[str] = []
+    if story_links.story_links_enabled(location_id):
+        warnings.extend(story_links.missing_link_warnings(urls, contacts or ()))
+    if prepared_at is None:
+        warnings.append(MISSING_TIME_WARNING)
+    return urls, tuple(warnings)
+
+
+def with_story_links(draft, build: "SlotsCardBuild | None"):
+    """Черновик с областями и аккаунтом сторис из построенной карточки."""
+    if build is None:
+        return draft
+    return replace(
+        draft,
+        story_link_areas=tuple(build.story_link_areas),
+        story_account=str(build.story_account or ""),
+    )
 
 
 class SlotsCardError(RuntimeError):
@@ -57,7 +91,14 @@ class SlotsCardError(RuntimeError):
 
 @dataclass(frozen=True)
 class SlotsCardBuild:
-    """Готовая карточка: путь, режим, строки и что показать пользователю."""
+    """Готовая карточка: путь, режим, строки и что показать пользователю.
+
+    ``story_link_areas`` — активные области сторис (телефон, Telegram,
+    онлайн-запись) в долях 0..1 с ссылками; ``story_account`` — аккаунт из
+    ``STORY_ACCOUNT_<LOCATION_ID>``; ``note_lines`` — строки актуальности под
+    блоком контактов; ``admin_warnings`` — предупреждения администратору
+    (нет времени подготовки, нет данных для активной ссылки).
+    """
 
     path: Path
     mode: str
@@ -69,6 +110,10 @@ class SlotsCardBuild:
     unverified: bool = False
     warning: str = ""
     contacts: tuple[str, ...] = ()
+    note_lines: tuple[str, ...] = ()
+    story_link_areas: tuple[dict, ...] = ()
+    story_account: str = ""
+    admin_warnings: tuple[str, ...] = ()
 
 
 def resolve_mode(mode: str | None) -> str:
@@ -124,14 +169,18 @@ def _plain_card(
     warning: str = "",
     unverified: bool = False,
     contacts: tuple[str, ...] = (),
+    prepared_at=None,
 ) -> SlotsCardBuild:
     """Точная карточка Pillow: фирменный фон, плашка, панель, окна и контакты."""
+    urls, admin_warnings = story_meta(location_id, contacts, prepared_at)
     card = slots_card.render_plain_slots_card(
         sections,
         location_id=location_id,
         name=str(getattr(draft, "publication_id", "") or "slots"),
         contacts_lines=contacts,
         output_dir=output_dir,
+        story_links=urls,
+        prepared_at=prepared_at,
     )
     return SlotsCardBuild(
         path=card.path,
@@ -143,6 +192,10 @@ def _plain_card(
         unverified=unverified,
         warning=warning,
         contacts=tuple(card.contact_lines),
+        note_lines=tuple(card.note_lines),
+        story_link_areas=tuple(card.link_areas),
+        story_account=location_story_account(location_id),
+        admin_warnings=admin_warnings,
     )
 
 
@@ -161,6 +214,7 @@ def build_slots_card(
     contacts_lines: tuple[str, ...] | None = None,
     max_retries: int = DEFAULT_RETRIES,
     on_unverified: str = "warn",
+    prepared_at=None,
 ) -> SlotsCardBuild:
     """Строит карточку окошек в нужном режиме — единственный путь к карточке.
 
@@ -168,6 +222,8 @@ def build_slots_card(
     ``verifier`` — ``callable(path, expected) -> True/False/None`` для ai.
     ``contacts_lines`` — строки контактов из профиля локации; ``None`` — взять
     из профиля по ``location_id``, пустая последовательность — не рисовать.
+    ``prepared_at`` — момент подготовки материала (единая точка времени
+    проекта): из него строка «Свободные окна сформированы на ЧЧ:ММ МСК».
     """
     resolved = resolve_mode(mode)
     expectation = slots_card.slots_expectation(sections)
@@ -182,7 +238,13 @@ def build_slots_card(
 
     if resolved == SLOTS_MODE_PLAIN:
         return _plain_card(
-            draft, sections, expectation, where, output_dir, contacts=contacts
+            draft,
+            sections,
+            expectation,
+            where,
+            output_dir,
+            contacts=contacts,
+            prepared_at=prepared_at,
         )
 
     if generator is None:
@@ -199,6 +261,7 @@ def build_slots_card(
             if branded is not None:
                 base = Path(str(branded.path))
                 brand_applied = branded.method
+        urls, admin_warnings = story_meta(where, contacts, prepared_at)
         card = slots_card.render_slots_card(
             base,
             sections,
@@ -206,6 +269,8 @@ def build_slots_card(
             brand=False,
             contacts_lines=contacts,
             output_dir=output_dir,
+            story_links=urls,
+            prepared_at=prepared_at,
         )
         return SlotsCardBuild(
             path=card.path,
@@ -215,6 +280,10 @@ def build_slots_card(
             expectation=expectation,
             brand_applied=brand_applied,
             contacts=tuple(card.contact_lines),
+            note_lines=tuple(card.note_lines),
+            story_link_areas=tuple(card.link_areas),
+            story_account=location_story_account(where),
+            admin_warnings=admin_warnings,
         )
 
     if verifier is None:
@@ -257,6 +326,7 @@ def build_slots_card(
             output_dir,
             warning=AI_FALLBACK_TEXT,
             contacts=contacts,
+            prepared_at=prepared_at,
         )
 
     if verdict is None and str(on_unverified or "").strip().lower() == "plain":
@@ -269,25 +339,36 @@ def build_slots_card(
             warning=AI_UNVERIFIED_PLAIN_TEXT,
             unverified=True,
             contacts=contacts,
+            prepared_at=prepared_at,
         )
 
     if generated_path is None:  # защита: цикл всегда делает хотя бы одну генерацию
         raise SlotsCardError("AI-карточка не сгенерирована.")
-    card_path, method = slots_card.brand_slots_card(
-        generated_path, where, output_dir=output_dir, contacts_lines=contacts
+    urls, admin_warnings = story_meta(where, contacts, prepared_at)
+    card = slots_card.render_branded_slots_card(
+        generated_path,
+        where,
+        output_dir=output_dir,
+        contacts_lines=contacts,
+        story_links=urls,
+        prepared_at=prepared_at,
     )
     warning = ""
     if verdict is None:
         warning = f"{AI_UNVERIFIED_LINE}\n{expected_slots_text(expectation)}"
     return SlotsCardBuild(
-        path=card_path,
+        path=card.path,
         mode=SLOTS_MODE_AI,
         source=generated_path,
         lines=expectation.lines,
         expectation=expectation,
-        brand_applied=method,
+        brand_applied=card.brand_applied,
         unverified=verdict is None,
         warning=warning,
         contacts=contacts,
+        note_lines=tuple(card.note_lines),
+        story_link_areas=tuple(card.link_areas),
+        story_account=location_story_account(where),
+        admin_warnings=admin_warnings,
     )
 

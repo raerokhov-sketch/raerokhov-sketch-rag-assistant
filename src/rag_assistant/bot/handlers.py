@@ -84,7 +84,9 @@ from ..content.slots_visual import (
     SlotsCardBuild,
     build_slots_card,
     resolve_mode as resolve_slots_card_mode,
+    with_story_links,
 )
+from ..content.story_links import links_instruction as story_links_instruction
 from ..content.slots_card import card_contact_lines as slots_card_contact_lines
 from ..content.visual_text_check import verify_slots_card
 from ..content.policies import (
@@ -3093,6 +3095,21 @@ class TelegramBot:
 
         return call
 
+    def _slots_prepared_at(self, session):
+        """Момент подготовки окон: единая точка времени проекта (fetched_at).
+
+        Он же даёт «По данным на ЧЧ:ММ» в тексте поста и «Свободные окна
+        сформированы на ЧЧ:ММ МСК» на карточке — значения не расходятся.
+        """
+        context = getattr(session, "slots_context", None)
+        if not context:
+            return None
+        try:
+            slots = context[0]
+        except (TypeError, IndexError, KeyError):
+            return None
+        return getattr(slots, "fetched_at", None)
+
     def _slots_card_build(
         self,
         draft,
@@ -3128,6 +3145,7 @@ class TelegramBot:
             contacts_lines=contacts,
             max_retries=SLOTS_AI_MAX_RETRIES,
             on_unverified=SLOTS_AI_ON_UNVERIFIED,
+            prepared_at=self._slots_prepared_at(session),
         )
 
     def _slots_generated_outcome(self, chat_id: int, draft, session) -> VisualOutcome:
@@ -3172,18 +3190,30 @@ class TelegramBot:
                 ),
                 bg_warning,
             )
+            extra_photo = [
+                (
+                    text,
+                    keyboards.visual_actions(has_image=True, allow_style=True),
+                )
+            ]
+            if build is not None:
+                for warning in build.admin_warnings:
+                    extra_photo.append(
+                        (
+                            warning,
+                            keyboards.visual_actions(has_image=True, allow_style=True),
+                        )
+                    )
             return VisualOutcome(
-                draft=replace(
-                    draft, visual_source=SOURCE_GENERATED, visual_paths=(path,)
+                draft=with_story_links(
+                    replace(
+                        draft, visual_source=SOURCE_GENERATED, visual_paths=(path,)
+                    ),
+                    build,
                 ),
                 photo_paths=(card_path,),
                 brand_applied=build.brand_applied if build is not None else "",
-                extra_messages=(
-                    (
-                        text,
-                        keyboards.visual_actions(has_image=True, allow_style=True),
-                    ),
-                ),
+                extra_messages=tuple(extra_photo),
             )
         try:
             build = self._slots_card_build(draft, session, mode=mode)
@@ -3220,11 +3250,21 @@ class TelegramBot:
                     keyboards.visual_actions(has_image=True, allow_style=True),
                 )
             )
+        for warning in build.admin_warnings:
+            messages.append(
+                (
+                    warning,
+                    keyboards.visual_actions(has_image=True, allow_style=True),
+                )
+            )
         return VisualOutcome(
-            draft=replace(
-                draft,
-                visual_source=visual_source,
-                visual_paths=(str(build.path),),
+            draft=with_story_links(
+                replace(
+                    draft,
+                    visual_source=visual_source,
+                    visual_paths=(str(build.path),),
+                ),
+                build,
             ),
             photo_paths=(str(build.path),),
             brand_applied=build.brand_applied,
@@ -3299,18 +3339,32 @@ class TelegramBot:
             message = VISUAL_TEMPLATE_FOUND_NO_FILE_TEXT.format(
                 rows=len(resolution.entries)
             )
+        bank_messages: list[tuple[str, dict | None]] = [
+            (
+                message,
+                keyboards.visual_actions(has_image=True, allow_style=True),
+            )
+        ]
+        if build is not None:
+            for warning in build.admin_warnings:
+                bank_messages.append(
+                    (
+                        warning,
+                        keyboards.visual_actions(has_image=True, allow_style=True),
+                    )
+                )
         return VisualOutcome(
-            draft=replace(
-                draft, visual_source=SOURCE_DRIVE, visual_paths=tuple(draft_paths)
+            draft=with_story_links(
+                replace(
+                    draft,
+                    visual_source=SOURCE_DRIVE,
+                    visual_paths=tuple(draft_paths),
+                ),
+                build,
             ),
             photo_paths=card_paths,
             brand_applied=brand_methods[0] if brand_methods else "",
-            extra_messages=(
-                (
-                    message,
-                    keyboards.visual_actions(has_image=True, allow_style=True),
-                ),
-            ),
+            extra_messages=tuple(bank_messages),
         )
 
     def _apply_slots_visual(self, chat_id: int, draft, session):
@@ -3740,21 +3794,30 @@ class TelegramBot:
                 build = None
             if build is not None:
                 photo_paths = (str(build.path),)
+                plain_messages: list[tuple[str, dict | None]] = [
+                    (
+                        VISUAL_PLAIN_TEXT,
+                        keyboards.visual_actions(has_image=True, allow_style=True),
+                    )
+                ]
+                for warning in build.admin_warnings:
+                    plain_messages.append(
+                        (
+                            warning,
+                            keyboards.visual_actions(has_image=True, allow_style=True),
+                        )
+                    )
                 return VisualOutcome(
-                    draft=replace(
-                        draft,
-                        visual_source=SOURCE_PLAIN,
-                        visual_paths=photo_paths,
+                    draft=with_story_links(
+                        replace(
+                            draft,
+                            visual_source=SOURCE_PLAIN,
+                            visual_paths=photo_paths,
+                        ),
+                        build,
                     ),
                     photo_paths=photo_paths,
-                    extra_messages=(
-                        (
-                            VISUAL_PLAIN_TEXT,
-                            keyboards.visual_actions(
-                                has_image=True, allow_style=True
-                            ),
-                        ),
-                    ),
+                    extra_messages=tuple(plain_messages),
                 )
         background = str(
             render_plain_background(
@@ -4874,6 +4937,19 @@ class TelegramBot:
             self._story_fields_text(story, report),
             markup,
         )
+        # Активные области карточки окошек (запуск 14): картинка не кликается,
+        # строки становятся активными только стикерами «Ссылка» в редакторе
+        # сторис. Сообщение выводится лишь для локаций из STORY_LINK_LOCATIONS.
+        instruction = story_links_instruction(
+            tuple(getattr(draft, "story_link_areas", ()) or ()),
+            account=str(getattr(draft, "story_account", "") or ""),
+        )
+        if instruction:
+            return [
+                image_message,
+                OutgoingMessage(chat_id, instruction, None),
+                fields_message,
+            ]
         return [image_message, fields_message]
 
     def _handle_post_format_callback(
