@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
@@ -43,6 +44,7 @@ from ..config import (
     SLOTS_STEP_MINUTES,
 )
 from .post_source import MONTHS_GENITIVE
+from .validators import WEEKDAY_NAMES
 
 STEP_MINUTES = SLOTS_STEP_MINUTES
 MIN_SERVICE_MINUTES = SLOTS_MIN_SERVICE_MINUTES
@@ -57,6 +59,10 @@ SECTION_TITLES = {
     SECTION_TODAY: "Сегодня",
     SECTION_TOMORROW: "Завтра утром",
 }
+# День без свободных окон остаётся в публикации отдельной секцией с этим текстом.
+EMPTY_DAY_TEXT = "Свободных окон нет."
+REL_LABELS = {0: "Сегодня", 1: "Завтра", 2: "Послезавтра"}
+WEEKDAYS_LOWER = tuple(name.lower() for name in WEEKDAY_NAMES)
 # Завтрашнее утро: окна обрезаются по 12:00; начало ровно в 12:00 не выводится,
 # потому что запись должна закончиться не позже границы (12:00 + услуга).
 MORNING_END_MINUTES = 12 * 60
@@ -71,6 +77,36 @@ def clock_text(minutes: int) -> str:
     """Минуты от начала суток → «ЧЧ:ММ»."""
     value = max(0, int(minutes))
     return f"{value // 60:02d}:{value % 60:02d}"
+
+
+def parse_hours_close_minutes(hours: object) -> int | None:
+    """Часы работы «10:00–22:00» → 1320 (минуты закрытия); не распознано — None.
+
+    Берётся последнее время из строки профиля локации: правило закрытия —
+    последнее показываемое начало не позже (закрытие − ``MIN_SERVICE_MINUTES``).
+    """
+    times = re.findall(r"(\d{1,2})[:.](\d{2})", str(hours or ""))
+    parsed: list[int] = []
+    for raw_hour, raw_minute in times:
+        hour, minute = int(raw_hour), int(raw_minute)
+        if 0 <= hour <= 24 and 0 <= minute < 60:
+            parsed.append(hour * 60 + minute)
+    if len(parsed) < 2:
+        return None
+    closing = parsed[-1]
+    return closing if closing > 0 else None
+
+
+def day_section_label(day: date, today: date | None) -> str:
+    """Метка секции даты: «Сегодня, 28 декабря», «Завтра, 29 декабря»,
+    «Послезавтра, 30 декабря», иначе «31 декабря, четверг»."""
+    month = MONTHS_GENITIVE[day.month]
+    if today is not None:
+        delta = (day - today).days
+        relative = REL_LABELS.get(delta)
+        if relative:
+            return f"{relative}, {day.day} {month}"
+    return f"{day.day} {month}, {WEEKDAYS_LOWER[day.weekday()]}"
 
 
 def position_title(value: object) -> str:
@@ -175,6 +211,11 @@ class SlotsSection:
     key: str = SECTION_TODAY
     day: date | None = None
     groups: tuple[SlotGroup, ...] = ()
+    # Готовая метка даты («Сегодня, 28 декабря», «31 декабря, четверг»);
+    # пусто — прежний заголовок по key («Сегодня» / «Завтра утром»).
+    label: str = ""
+    # Текст дня без свободных окон: секция остаётся в публикации.
+    empty_note: str = ""
 
     @property
     def starts(self) -> tuple[int, ...]:
@@ -186,8 +227,20 @@ class SlotsSection:
     def has_windows(self) -> bool:
         return bool(self.starts)
 
+    @property
+    def has_empty_note(self) -> bool:
+        """День без окон: секция показывается с текстом «Свободных окон нет.»."""
+        return not self.has_windows and bool(self.empty_note)
+
+    @property
+    def shown(self) -> bool:
+        """Секция попадает в публикацию (окна или текст пустого дня)."""
+        return self.has_windows or self.has_empty_note
+
     def header(self) -> str:
         """«Сегодня, 24 декабря:» / «Завтра утром, 25 декабря:» / «Сегодня:»."""
+        if self.label:
+            return f"{self.label}:"
         title = SECTION_TITLES.get(self.key, "")
         if self.day is None:
             return f"{title}:"
@@ -200,6 +253,9 @@ class SlotsSection:
 
     def lines(self) -> list[str]:
         lines = [self.header()]
+        if not self.groups and self.empty_note:
+            lines.append(self.empty_note)
+            return lines
         for group in self.groups:
             lines.extend(group.lines())
         return lines
@@ -208,8 +264,11 @@ class SlotsSection:
 def _spread(values: Sequence[int], limit: int) -> tuple[int, ...]:
     """Не больше ``limit`` значений, равномерно разнесённых по дню.
 
-    Первое и последнее значения сохраняются, промежуточные берутся ближайшими
-    к равномерным позициям: варианты остаются «утро / день / вечер».
+    Сохраняются самое раннее и самое позднее из допустимых времён (после
+    правила закрытия), промежуточные берутся ближайшими к равномерным
+    позициям: варианты остаются «утро / день / вечер», порядок — по
+    возрастанию. Крайние значения — только допустимые, а не «крайние ради
+    крайних».
     """
     ordered = tuple(sorted(values))
     if limit <= 0:
@@ -254,7 +313,8 @@ def _apply_total_limit(
     Сначала сокращаются слоты у мастеров, у которых их больше
     ``MIN_MASTER_WINDOWS`` (равномерно по дню), затем по кругу между группами
     уменьшается число мастеров — у группы удаляется последний по порядку
-    таблицы мастер. Группа без мастеров исчезает из публикации.
+    таблицы мастер. Если у мастеров уже по одному слоту, убираются целые
+    группы (последние по порядку); группа без мастеров исчезает из публикации.
     """
     if limit <= 0:
         return ()
@@ -296,7 +356,9 @@ def _apply_total_limit(
             changed = True
         if changed:
             continue
-        # Осталось по одному мастеру в группе: сокращаем слоты до одного.
+        # Осталось по одному слоту у мастеров: убираем целую группу, чтобы
+        # лимит соблюдался и на карточке с двумя днями (секции сокращаются
+        # равномерно, внутри секции может остаться меньше должностей).
         candidates = [
             (len(master.starts), group_index, master_index)
             for group_index, group in enumerate(work)
@@ -304,7 +366,14 @@ def _apply_total_limit(
             if len(master.starts) > 1
         ]
         if not candidates:
-            break
+            for index in range(len(work) - 1, -1, -1):
+                if not work[index]:
+                    continue
+                work[index] = []
+                break
+            else:
+                break
+            continue
         candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
         _count, group_index, master_index = candidates[0]
         master = work[group_index][master_index]
@@ -346,6 +415,8 @@ def build_section(
     limit_windows: int | None = None,
     limit_total: int | None = None,
     exact_starts: bool = False,
+    close_minutes: int | None = None,
+    label: str = "",
 ) -> SlotsSection:
     """Секция из строк расписания: ``(должность, мастер, [(начало, конец), ...])``.
 
@@ -356,10 +427,18 @@ def build_section(
     ``exact_starts=True`` — окна уже являются готовыми временами начала записи
     (YClients): из окна берётся только начало, ``STEP_MINUTES`` и
     ``MIN_SERVICE_MINUTES`` не применяются. Для файла расписания флаг не нужен.
+
+    ``close_minutes`` — минуты закрытия из часов работы локации (запуск 12Б-4):
+    последнее показываемое начало не позже ``close_minutes -
+    MIN_SERVICE_MINUTES``; правило применяется к обоим источникам ДО лимитов.
+    ``label`` — готовая метка даты секции («Сегодня, 28 декабря» и т.п.).
     """
     titles: list[str] = []
     grouped: dict[str, list[list]] = {}
     untitled: list[list] = []
+    last_allowed = (
+        close_minutes - MIN_SERVICE_MINUTES if close_minutes is not None else None
+    )
     for row in rows:
         title, name, windows = _row_parts(row)
         starts: set[int] = set()
@@ -369,6 +448,8 @@ def build_section(
                 starts.add(int(start))
             else:
                 starts.update(start_variants(start, end))
+        if last_allowed is not None:
+            starts = {value for value in starts if value <= last_allowed}
         if not starts:
             continue
         if not title:
@@ -405,7 +486,7 @@ def build_section(
     limited = _apply_total_limit(
         limited, MAX_WINDOWS_TOTAL if limit_total is None else limit_total
     )
-    return SlotsSection(key=key, day=day, groups=limited)
+    return SlotsSection(key=key, day=day, groups=limited, label=label)
 
 
 def limit_total_slots(
@@ -421,9 +502,13 @@ def format_section(section: SlotsSection) -> str:
 
 
 def format_sections(sections: Iterable[SlotsSection]) -> str:
-    """Текст всех секций публикации (пустые секции пропускаются)."""
+    """Текст всех секций публикации (пустые секции пропускаются).
+
+    Секция дня без окон показывается с текстом «Свободных окон нет.»
+    (``empty_note``) и не пропускается молча.
+    """
     return "\n".join(
-        format_section(section) for section in sections if section.has_windows
+        format_section(section) for section in sections if section.shown
     )
 
 

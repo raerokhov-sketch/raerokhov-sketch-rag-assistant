@@ -36,6 +36,7 @@ company_id): в этих случаях бот берёт файл распис�
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -537,6 +538,172 @@ def _age_hours(fetched_at: datetime | None, now: datetime) -> float | None:
     if fetched_at is None:
         return None
     return (_local_now(now) - _local_now(fetched_at)).total_seconds() / 3600.0
+
+
+def _resolve_file_day(
+    location_id: str, day: date, file_loader
+) -> tuple[ScheduleSlots | None, str]:
+    """Окна файла расписания на дату; ошибка чтения не скрывается (пусто, текст)."""
+    try:
+        slots = file_loader(location_id, day)
+    except schedule.ScheduleError as exc:
+        logger.warning("Файл расписания недоступен: %s", exc)
+        return None, f"file: {exc}"
+    return slots, ""
+
+
+@dataclass(frozen=True)
+class SlotsDaysResolution:
+    """Итог выбора источника для нескольких дат (запуск 12Б-4).
+
+    ``days`` — по одной структуре ``ScheduleSlots`` на каждую запрошенную
+    дату (в порядке дат); день без данных/окон остаётся пустой секцией.
+    Источник и время получения — одни на весь пост.
+    """
+
+    days: tuple[ScheduleSlots, ...] = ()
+    source: str = ""
+    admin_warnings: tuple[str, ...] = ()
+    message: str = ""
+    failure_kind: str = ""
+    yclients_error: str = ""
+    stale: bool = False
+
+    @property
+    def has_slots(self) -> bool:
+        return bool(self.days)
+
+
+def resolve_slots_days(
+    location_id: str,
+    days: Sequence[date],
+    *,
+    file_loader,
+    now: datetime | None = None,
+    client: client_module.YClientsClient | None = None,
+    allow_stale: bool = False,
+    source_mode: str | None = None,
+) -> SlotsDaysResolution:
+    """Цепочка источников для списка дат: один источник на все даты поста.
+
+    Сначала YClients (если режим это разрешает) — запросы и кеш по
+    ``(company_id, дата)``; если хотя бы одна дата не получена (ошибка,
+    неполные данные), по правилам цепочки весь пост берёт файл расписания.
+    Затем файл расписания для каждой даты; день без данных остаётся пустой
+    секцией «Свободных окон нет.».
+    """
+    moment = now or datetime.now(timezone.utc)
+    dates = tuple(days)
+    mode = source_mode or config.slots_source()
+    admin: list[str] = []
+    yclients_error = ""
+    if mode in {"yclients_then_file", SOURCE_YCLIENTS}:
+        try:
+            collected = []
+            for day in dates:
+                slots_day, _tomorrow = _yclients_pair(
+                    location_id,
+                    day,
+                    use_morning=False,
+                    now=moment,
+                    client=client,
+                )
+                collected.append(slots_day)
+        except client_module.YClientsError as exc:
+            yclients_error = f"{exc.kind}: {exc}"
+            logger.warning("YClients недоступен (%s): %s", exc.kind, exc)
+            if mode == SOURCE_YCLIENTS:
+                return SlotsDaysResolution(
+                    admin_warnings=(ADMIN_NO_SLOTS_WARNING,),
+                    message=SLOTS_UNAVAILABLE_TEXT,
+                    failure_kind=exc.kind,
+                    yclients_error=yclients_error,
+                )
+            admin.append(YCLIENTS_FILE_FALLBACK_WARNING)
+            if exc.kind == "incomplete":
+                admin.append(YCLIENTS_INCOMPLETE_WARNING)
+            reason = fallback_reason_text(exc.kind)
+            if reason:
+                admin.append(reason)
+        else:
+            return SlotsDaysResolution(
+                days=tuple(collected),
+                source=SOURCE_YCLIENTS,
+                message=(
+                    ""
+                    if any(day.visible for day in collected)
+                    else schedule.SCHEDULE_NO_WINDOWS_TEXT
+                ),
+            )
+    loaded: list[ScheduleSlots | None] = []
+    fetched_at: datetime | None = None
+    from_cache = False
+    for day in dates:
+        slots, error = _resolve_file_day(location_id, day, file_loader)
+        if error:
+            yclients_error = yclients_error or error
+        loaded.append(slots)
+        if slots is None:
+            continue
+        fetched_at = fetched_at or slots.fetched_at
+        from_cache = from_cache or bool(getattr(slots, "from_cache", False))
+    found_any = any(slots is not None for slots in loaded)
+    if not found_any:
+        logger.warning(
+            "Слоты не получены: файл расписания не дал строк (YClients: %s).",
+            yclients_error or "нет",
+        )
+        return SlotsDaysResolution(
+            admin_warnings=(*admin, ADMIN_NO_SLOTS_WARNING),
+            message=_file_unavailable_message(),
+            failure_kind="file_unavailable",
+            yclients_error=yclients_error,
+        )
+    first = next(slots for slots in loaded if slots is not None)
+    source = str(getattr(first, "source", "") or SOURCE_FILE) or SOURCE_FILE
+    max_age = config.schedule_max_age_hours()
+    age = _age_hours(fetched_at, moment)
+    # Как и для одного дня: правило 6 часов относится к сохранённой копии.
+    if from_cache and age is not None and age > max_age:
+        logger.warning(
+            "Файл расписания старше %.0f ч (%.1f ч): клиентам не показываем.",
+            max_age,
+            age,
+        )
+        if not allow_stale:
+            return SlotsDaysResolution(
+                days=tuple(slots for slots in loaded if slots is not None),
+                source=source,
+                admin_warnings=(*admin, ADMIN_FILE_STALE_WARNING),
+                message=SLOTS_STALE_TEXT,
+                failure_kind="stale",
+                yclients_error=yclients_error,
+                stale=True,
+            )
+        admin.append(ADMIN_STALE_CONFIRMED_WARNING)
+    result: list[ScheduleSlots] = []
+    for day, slots in zip(dates, loaded):
+        if slots is None:
+            # День без данных остаётся секцией «Свободных окон нет.».
+            slots = ScheduleSlots(
+                day=day,
+                masters=(),
+                fetched_at=fetched_at or moment,
+                from_cache=from_cache,
+                source=source,
+            )
+        result.append(slots)
+    return SlotsDaysResolution(
+        days=tuple(result),
+        source=source,
+        admin_warnings=tuple(admin),
+        message=(
+            ""
+            if any(day.has_rows for day in result)
+            else schedule.SCHEDULE_NO_DATA_TEXT
+        ),
+        yclients_error=yclients_error,
+    )
 
 
 def resolve_slots(

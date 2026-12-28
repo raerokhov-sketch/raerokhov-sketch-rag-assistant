@@ -149,6 +149,10 @@ def _card_entries(sections) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
     for section in sections:
         if not section.has_windows:
+            empty_note = str(getattr(section, "empty_note", "") or "")
+            if empty_note:
+                entries.append(("date", section.date_line()))
+                entries.append(("line", empty_note))
             continue
         entries.append(("date", section.date_line()))
         for group in section.groups:
@@ -215,7 +219,8 @@ def _trim_sections(sections, limit: int) -> list:
     for section in sections:
         groups = display.limit_total_slots(section.groups, limit)
         updated = replace(section, groups=groups)
-        if updated.has_windows:
+        # День без окон (текст «Свободных окон нет.») не убирается с карточки.
+        if updated.has_windows or str(getattr(updated, "empty_note", "") or ""):
             trimmed.append(updated)
     return trimmed
 

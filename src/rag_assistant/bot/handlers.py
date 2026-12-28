@@ -54,16 +54,23 @@ from ..content.free_slots import (
     select_free_windows,
 )
 from ..content.free_slots_schedule import (
+    CLOSING_HOURS_WARNING,
     build_schedule_slots_draft,
     build_schedule_slots_plan_row,
     build_schedule_slots_story,
+    closing_minutes,
     collect_schedule_slots,
+    date_sections,
     has_display_windows,
     slots_sections,
     start_times_answer,
 )
 from ..content import yclients_slots as yclients_slots_data
-from ..content.yclients_slots import admin_source_line, resolve_slots
+from ..content.yclients_slots import (
+    admin_source_line,
+    resolve_slots,
+    resolve_slots_days,
+)
 from ..content.media_bank import (
     MEDIA_CACHE_DIR,
     MediaResolution,
@@ -137,7 +144,12 @@ from ..content.contacts import (
     get_contacts,
 )
 from ..content.safety import FREE_SLOTS_FORMAT
-from ..content.dates import MONTHS_GENITIVE
+from ..content.dates import (
+    MAX_POST_DATES,
+    MONTHS_GENITIVE,
+    DatesResult,
+    resolve_dates,
+)
 from ..content.visual_text_check import has_text as background_has_text
 from ..content.story import (
     FONT_MISSING_TEXT,
@@ -272,6 +284,13 @@ FREE_SLOTS_REPORT_ERROR_TEXT = (
 )
 FREE_SLOTS_EMPTY_TEXT = (
     "Свободных окон нет ни сегодня, ни завтра утром — публикация не создаётся."
+)
+# Диапазон/перечисление дат длиннее MAX_POST_DATES дней (запуск 12Б-4):
+# вежливый отказ с предложением уточнить даты.
+FREE_SLOTS_TOO_MANY_DATES_TEXT = (
+    f"За один пост можно показать не больше {MAX_POST_DATES} дней. "
+    "Уточните, пожалуйста, даты — например, «завтра-послезавтра» "
+    "или «29 и 30 декабря»."
 )
 # Обязательный вопрос о визуале: не входит в лимит уточняющих вопросов.
 VISUAL_QUESTION_TEXT = (
@@ -869,6 +888,16 @@ def _free_slots_named_date(text: str, *, today):
         if target is not None:
             return target
     return None
+
+
+def _free_slots_named_dates(text: str, *, today) -> DatesResult:
+    """Даты из фразы для поста «Свободные окошки» (диапазоны и перечисления).
+
+    Понимает «завтра-послезавтра», «сегодня и завтра», «на 29 и 30»,
+    «29-30 декабря», «на 29.12 и 30.12». Пусто — дата не названа; больше
+    ``MAX_POST_DATES`` дней — ``too_many`` (вежливый отказ с уточнением).
+    """
+    return resolve_dates(text, today=today, max_days=MAX_POST_DATES)
 
 
 def _free_slots_target_date(text: str, *, today):
@@ -3104,7 +3133,21 @@ class TelegramBot:
         return resolve_slots_card_mode(SLOTS_CARD_MODE)
 
     def _slots_sections(self, session):
-        """Секции окон последнего черновика: снимок ``session.slots_context``."""
+        """Секции окон последнего черновика: даты поста или снимок ``slots_context``."""
+        days = tuple(getattr(session, "slots_days", ()) or ())
+        close_minutes = getattr(session, "slots_close_minutes", None)
+        if days:
+            try:
+                return date_sections(
+                    days,
+                    today=self._today(),
+                    close_minutes=close_minutes,
+                )
+            except Exception:  # noqa: BLE001 — без секций карточку не рисуем
+                logger.warning(
+                    "Секции «Свободных окошек» недоступны.", exc_info=True
+                )
+                return ()
         context = getattr(session, "slots_context", None)
         if not context:
             return ()
@@ -3114,7 +3157,10 @@ class TelegramBot:
             return ()
         try:
             return slots_sections(
-                slots, tomorrow_slots=tomorrow_slots, today=target
+                slots,
+                tomorrow_slots=tomorrow_slots,
+                today=target,
+                close_minutes=close_minutes,
             )
         except Exception:  # noqa: BLE001 — без секций карточку не рисуем
             logger.warning("Секции «Свободных окошек» недоступны.", exc_info=True)
@@ -3971,19 +4017,91 @@ class TelegramBot:
                 )
             ]
         today = self._today()
-        named_date = _free_slots_named_date(text, today=today)
-        target = named_date or today
-        # Без даты и «на сегодня» публикация показывает и завтрашнее утро до 12:00.
-        use_morning = target == today
+        dates_result = _free_slots_named_dates(text, today=today)
+        if dates_result.too_many:
+            # Больше MAX_POST_DATES дней за один пост — вежливый отказ.
+            session.awaiting_text = True
+            return [
+                OutgoingMessage(
+                    chat_id,
+                    FREE_SLOTS_TOO_MANY_DATES_TEXT,
+                    keyboards.after_reply_menu(),
+                )
+            ]
+        explicit_dates = list(dates_result.dates)
+        explicit = bool(explicit_dates)
+        target = explicit_dates[0] if explicit else today
+        # Без названной даты публикация показывает «сегодня + завтра утром до
+        # 12:00» как раньше; для явно названных дат — полный список дат,
+        # правило «завтра до 12:00» не применяется.
+        use_morning = (not explicit) and target == today
         # Legacy-отчёт по занятости (data/free_slots/schedule.json) ведётся
         # только по Бабушкинской (TK/TK_BB); Беляево всегда берёт окна из
         # таблицы расписания по своему филиалу (99817).
         uses_legacy_report = same_location(location_id, LOCATION_TK_BB)
+        legacy_factory = (
+            self._schedule_loader_factory is not None and uses_legacy_report
+        )
         schedule_slots = None
         tomorrow_slots = None
+        days_slots: tuple = ()
+        resolution = None
+        resolved_days = None
+        close_minutes: int | None = None
         slot_source = ""
         admin_notes: list[str] = []
-        if self._schedule_loader_factory is None or not uses_legacy_report:
+        if not legacy_factory and explicit:
+            # Явно названные даты (1–3): один источник и одно время получения
+            # на все секции, запросы и кеш по (company_id, дата).
+            resolved_days = resolve_slots_days(
+                location_id,
+                tuple(explicit_dates),
+                file_loader=collect_schedule_slots,
+                now=self._slots_now(),
+                allow_stale=allow_stale,
+            )
+            admin_notes.extend(resolved_days.admin_warnings)
+            for note in resolved_days.admin_warnings:
+                logger.warning("Свободные окошки: %s", note)
+            if resolved_days.yclients_error:
+                logger.warning(
+                    "Источник слотов (%s): %s",
+                    resolved_days.source or "нет",
+                    resolved_days.yclients_error,
+                )
+            if resolved_days.stale and not allow_stale:
+                session.pending_stale_slots = {
+                    "location_id": location_id,
+                    "target": target,
+                    "dates": [value.isoformat() for value in explicit_dates],
+                    "text": text,
+                }
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        resolved_days.message
+                        or yclients_slots_data.SLOTS_STALE_TEXT,
+                        keyboards.stale_slots_actions(),
+                    ),
+                    *self._slots_admin_messages(chat_id, admin_notes),
+                ]
+            if not resolved_days.has_slots:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        resolved_days.message
+                        or yclients_slots_data.SLOTS_UNAVAILABLE_TEXT,
+                        keyboards.after_reply_menu(),
+                    ),
+                    *self._slots_admin_messages(chat_id, admin_notes),
+                ]
+            days_slots = tuple(resolved_days.days)
+            schedule_slots = days_slots[0]
+            slot_source = resolved_days.source
+            session.pending_stale_slots = None
+        if not legacy_factory and not explicit:
             # Явно заданный загрузчик отчёта (тесты, интеграции) — приоритетный
             # источник для Бабушкинской: таблица расписания используется по
             # умолчанию, а для Беляево — всегда.
@@ -4039,18 +4157,38 @@ class TelegramBot:
         if schedule_slots is not None:
             # Источник — таблица расписания (SCHEDULE_SHEET_ID и филиал
             # локации заданы): строки и окна проверяются ДО вопроса о макетах.
-            has_windows = has_display_windows(
-                schedule_slots, tomorrow_slots=tomorrow_slots, today=target
-            )
+            if explicit:
+                has_windows = has_display_windows(
+                    days_slots=days_slots, today=today
+                )
+            else:
+                has_windows = has_display_windows(
+                    schedule_slots, tomorrow_slots=tomorrow_slots, today=target
+                )
             if not has_windows:
                 # «Нет данных» — только если нет ни сегодняшних окон, ни
                 # завтрашнего утра; строки без окон — «свободных окон нет».
+                # Для диапазона дат хотя бы один день с окнами даёт пост
+                # (пустой день станет секцией «Свободных окон нет.»).
                 session.awaiting_text = True
-                text_error = resolution.message or (
-                    schedule_data.SCHEDULE_NO_WINDOWS_TEXT
-                    if schedule_slots.has_rows
-                    else schedule_data.SCHEDULE_NO_DATA_TEXT
-                )
+                if explicit:
+                    days_message = (
+                        resolved_days.message if resolved_days is not None else ""
+                    )
+                    first_has_rows = bool(
+                        days_slots and getattr(days_slots[0], "has_rows", False)
+                    )
+                    text_error = days_message or (
+                        schedule_data.SCHEDULE_NO_WINDOWS_TEXT
+                        if (len(days_slots) > 1 or first_has_rows)
+                        else schedule_data.SCHEDULE_NO_DATA_TEXT
+                    )
+                else:
+                    text_error = resolution.message or (
+                        schedule_data.SCHEDULE_NO_WINDOWS_TEXT
+                        if schedule_slots.has_rows
+                        else schedule_data.SCHEDULE_NO_DATA_TEXT
+                    )
                 return [
                     OutgoingMessage(
                         chat_id, text_error, keyboards.after_reply_menu()
@@ -4076,29 +4214,75 @@ class TelegramBot:
                         keyboards.after_reply_menu(),
                     )
                 ]
+            # Правило закрытия: последнее начало не позже закрытия минус
+            # SLOTS_MIN_SERVICE_MINUTES (часы работы из профиля локации).
+            close_minutes = closing_minutes(facts)
+            if close_minutes is None:
+                admin_notes.append(CLOSING_HOURS_WARNING)
+            if explicit:
+                display_windows = has_display_windows(
+                    days_slots=days_slots,
+                    today=today,
+                    close_minutes=close_minutes,
+                )
+            else:
+                display_windows = has_display_windows(
+                    schedule_slots,
+                    tomorrow_slots=tomorrow_slots,
+                    today=target,
+                    close_minutes=close_minutes,
+                )
+            if not display_windows:
+                session.awaiting_text = True
+                return [
+                    OutgoingMessage(
+                        chat_id,
+                        schedule_data.SCHEDULE_NO_WINDOWS_TEXT,
+                        keyboards.after_reply_menu(),
+                    ),
+                    *self._slots_admin_messages(chat_id, admin_notes),
+                ]
             draft = build_schedule_slots_draft(
                 location_id,
                 today=target,
                 slots=schedule_slots,
                 facts=facts,
                 tomorrow_slots=tomorrow_slots,
+                days_slots=days_slots or None,
+                reference_today=today,
             )
             plan_row = build_schedule_slots_plan_row(
                 location_id,
                 today=target,
                 slots=schedule_slots,
                 tomorrow_slots=tomorrow_slots,
+                days_slots=days_slots or None,
+                close_minutes=close_minutes,
+                reference_today=today,
             )
             # Основание CQG хранит и источник слотов (YClients/файл).
             if slot_source:
                 plan_row["slots_source"] = slot_source
             # Сторис получает поля из окон, без отдельной генерации текста.
-            story_text = build_schedule_slots_story(
-                schedule_slots,
-                today=self._today(),
-                caption=draft.text,
-                contacts=contacts_from_profile(location_id, facts.profile),
-            )
+            # Для нескольких дней — ближайший день с окошками (запуск 12Б-4).
+            story_slots = schedule_slots
+            if explicit:
+                story_slots = next(
+                    (
+                        item
+                        for item in days_slots
+                        if has_display_windows(item, close_minutes=close_minutes)
+                    ),
+                    None,
+                )
+            if story_slots is not None:
+                story_text = build_schedule_slots_story(
+                    story_slots,
+                    today=self._today(),
+                    caption=draft.text,
+                    contacts=contacts_from_profile(location_id, facts.profile),
+                    close_minutes=close_minutes,
+                )
         else:
             if not uses_legacy_report:
                 # У Беляево нет legacy-отчёта: таблица расписания не настроена
@@ -4248,6 +4432,12 @@ class TelegramBot:
             (schedule_slots, tomorrow_slots, target)
             if schedule_slots is not None
             else None
+        )
+        # Явно названные даты поста: своя секция на каждую (карточка строится
+        # по тем же секциям) и минуты закрытия из часов работы локации.
+        session.slots_days = tuple(days_slots) if schedule_slots is not None else ()
+        session.slots_close_minutes = (
+            close_minutes if schedule_slots is not None else None
         )
         # Контакты карточки: адрес, телефон, Telegram, онлайн-запись и часы из
         # профиля локации (модель их не рисует, блок добавляет бот).

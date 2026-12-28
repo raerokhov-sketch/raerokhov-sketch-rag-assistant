@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Sequence
 from zoneinfo import ZoneInfo
@@ -66,6 +66,15 @@ SOURCE_TITLES = {
 }
 SLOTS_POST_TITLE = "Свободные окошки"
 SLOTS_STORY_CTA = "Запись у администратора"
+# День без свободных окон в посте-диапазоне остаётся секцией с этим текстом.
+EMPTY_DAY_TEXT = display.EMPTY_DAY_TEXT
+# Часы работы не заданы в профиле локации — правило закрытия не применяется,
+# администратор получает предупреждение (запуск 12Б-4).
+CLOSING_HOURS_WARNING = (
+    "Часы работы не заданы в профиле локации: правило закрытия "
+    "(последнее начало не позже закрытия минус SLOTS_MIN_SERVICE_MINUTES) "
+    "не применено."
+)
 DATA_NOTE_TEMPLATE = "По данным на {time}."
 START_TIMES_PREFIX = "Свободные окна: "
 HOUSE_HOURS_PREFIX = "Часы работы: "
@@ -163,11 +172,24 @@ def _first_name(master: str) -> str:
     return parts[0] if parts else ""
 
 
-def _unique_starts(slots: ScheduleSlots) -> list[str]:
-    """Времена начала окон (по возрастанию, без повторов)."""
+def _unique_starts(
+    slots: ScheduleSlots, *, close_minutes: int | None = None
+) -> list[str]:
+    """Времена начала окон (по возрастанию, без повторов).
+
+    ``close_minutes`` — правило закрытия: последнее начало не позже закрытия
+    минус ``SLOTS_MIN_SERVICE_MINUTES``.
+    """
+    last_allowed = (
+        close_minutes - display.MIN_SERVICE_MINUTES
+        if close_minutes is not None
+        else None
+    )
     starts: list[str] = []
     for item in _ordered_visible(slots):
         for window in sorted(item.windows, key=lambda value: value.start_minute):
+            if last_allowed is not None and window.start_minute > last_allowed:
+                continue
             if window.start not in starts:
                 starts.append(window.start)
     return starts
@@ -244,13 +266,16 @@ def slots_sections(
     today: date | None = None,
     limit_windows: int | None = None,
     limit_total: int | None = None,
+    close_minutes: int | None = None,
 ) -> tuple[display.SlotsSection, ...]:
     """Секции публикации: «Сегодня» и (для поста на сегодня) «Завтра утром».
 
     Окна завтрашнего утра обрезаются по 12:00: последнее допустимое начало —
     11:00 при минимальной услуге 60 минут, само 12:00 не выводится.
     ``limit_windows``/``limit_total`` переопределяют лимиты вариантов (для
-    общего списка без имён они выше).
+    общего списка без имён они выше). ``close_minutes`` — минуты закрытия из
+    часов работы локации: последнее начало не позже закрытия минус
+    ``SLOTS_MIN_SERVICE_MINUTES``.
     """
     sections: list[display.SlotsSection] = []
     exact_starts = str(getattr(slots, "source", "") or "") == SOURCE_YCLIENTS
@@ -261,6 +286,7 @@ def slots_sections(
         limit_windows=limit_windows,
         limit_total=limit_total,
         exact_starts=exact_starts,
+        close_minutes=close_minutes,
     )
     if current.has_windows:
         sections.append(current)
@@ -272,17 +298,122 @@ def slots_sections(
             limit_windows=limit_windows,
             limit_total=limit_total,
             exact_starts=exact_starts,
+            close_minutes=close_minutes,
         )
         if morning.has_windows:
             sections.append(morning)
     return tuple(sections)
 
 
+def closing_minutes(facts: Facts | None) -> int | None:
+    """Минуты закрытия из часов работы профиля локации (None — не заданы)."""
+    profile = getattr(facts, "profile", None) or {}
+    hours = profile.get("hours", "") if hasattr(profile, "get") else ""
+    return display.parse_hours_close_minutes(hours)
+
+
+def dates_range_label(dates: Sequence[date]) -> str:
+    """Заголовок диапазона дат: «29–30.12», «29, 31.12», «31.12–02.01»."""
+    ordered = sorted(dates)
+    if not ordered:
+        return ""
+    runs: list[list[date]] = []
+    for value in ordered:
+        if runs and value == runs[-1][-1] + timedelta(days=1):
+            runs[-1].append(value)
+        else:
+            runs.append([value])
+    same_month = len({(value.year, value.month) for value in ordered}) == 1
+    parts: list[str] = []
+    for run in runs:
+        first, last = run[0], run[-1]
+        if same_month:
+            parts.append(
+                f"{first.day}" if first == last else f"{first.day}–{last.day}"
+            )
+        else:
+            parts.append(
+                f"{first:%d.%m}" if first == last else f"{first:%d.%m}–{last:%d.%m}"
+            )
+    label = ", ".join(parts)
+    if same_month:
+        label = f"{label}.{ordered[0].month:02d}"
+    return label
+
+
+def date_sections(
+    days_slots: Sequence[ScheduleSlots],
+    *,
+    today: date | None = None,
+    limit_windows: int | None = None,
+    limit_total: int | None = None,
+    close_minutes: int | None = None,
+) -> tuple[display.SlotsSection, ...]:
+    """Секции по явно названным датам: на каждую дату своя секция (полный день).
+
+    Метка — «Сегодня, 28 декабря», «Завтра, 29 декабря», «Послезавтра,
+    30 декабря», иначе «31 декабря, четверг». День без окон остаётся секцией
+    с текстом «Свободных окон нет.» и не пропускается молча. Правило
+    закрытия (``close_minutes``) применяется к каждой дате; лимиты показа —
+    к каждой секции отдельно.
+    """
+    sections: list[display.SlotsSection] = []
+    for slots in days_slots:
+        exact_starts = str(getattr(slots, "source", "") or "") == SOURCE_YCLIENTS
+        section = display.build_section(
+            f"day:{slots.day.isoformat()}",
+            slots.day,
+            _master_rows(slots),
+            limit_windows=limit_windows,
+            limit_total=limit_total,
+            exact_starts=exact_starts,
+            close_minutes=close_minutes,
+            label=display.day_section_label(slots.day, today),
+        )
+        if not section.has_windows:
+            section = replace(section, groups=(), empty_note=EMPTY_DAY_TEXT)
+        sections.append(section)
+    return tuple(sections)
+
+
+def _sections_for(
+    slots: ScheduleSlots | None,
+    *,
+    tomorrow_slots: ScheduleSlots | None,
+    today: date | None,
+    days_slots: Sequence[ScheduleSlots] | None,
+    limit_windows: int | None = None,
+    limit_total: int | None = None,
+    close_minutes: int | None = None,
+) -> tuple[display.SlotsSection, ...]:
+    """Секции публикации: явные даты (``days_slots``) или прежняя пара дней."""
+    if days_slots is not None:
+        return date_sections(
+            days_slots,
+            today=today,
+            limit_windows=limit_windows,
+            limit_total=limit_total,
+            close_minutes=close_minutes,
+        )
+    if slots is None:
+        return ()
+    return slots_sections(
+        slots,
+        tomorrow_slots=tomorrow_slots,
+        today=today,
+        limit_windows=limit_windows,
+        limit_total=limit_total,
+        close_minutes=close_minutes,
+    )
+
+
 def windows_block(
-    slots: ScheduleSlots,
+    slots: ScheduleSlots | None = None,
     *,
     tomorrow_slots: ScheduleSlots | None = None,
     today: date | None = None,
+    days_slots: Sequence[ScheduleSlots] | None = None,
+    close_minutes: int | None = None,
 ) -> str:
     """Блок окон публикации: только времена НАЧАЛА записи.
 
@@ -291,10 +422,17 @@ def windows_block(
     «Должность» нет или он пуст — сразу строки мастеров («Карина: 10:00»).
     Интервалы, длительности и конец рабочего дня не выводятся никогда. Без имён
     (``SLOTS_POST_SHOW_MASTERS=false``) — общий список времён с префиксом
-    «Свободные окна: ».
+    «Свободные окна: ». ``days_slots`` — явные даты поста (своя секция на
+    каждую, день без окон — с текстом «Свободных окон нет.»).
     """
-    sections = slots_sections(slots, tomorrow_slots=tomorrow_slots, today=today)
-    if not sections:
+    sections = _sections_for(
+        slots,
+        tomorrow_slots=tomorrow_slots,
+        today=today,
+        days_slots=days_slots,
+        close_minutes=close_minutes,
+    )
+    if not sections or not any(section.has_windows for section in sections):
         return ""
     if any(group.has_title for section in sections for group in section.groups) or (
         display.has_master_names(sections)
@@ -302,20 +440,25 @@ def windows_block(
         return display.format_sections(sections)
     # Общий список времён без имён: лимит группы не применяется (иначе часть
     # времён теряется), но список ограничен MAX_START_TIMES.
-    untitled = slots_sections(
+    untitled = _sections_for(
         slots,
         tomorrow_slots=tomorrow_slots,
         today=today,
+        days_slots=days_slots,
         limit_windows=MAX_START_TIMES,
         limit_total=MAX_START_TIMES,
+        close_minutes=close_minutes,
     )
     lines: list[str] = []
     for section in untitled:
         lines.append(section.header())
-        lines.append(
-            START_TIMES_PREFIX
-            + ", ".join(display.clock_text(value) for value in section.starts)
-        )
+        if section.has_windows:
+            lines.append(
+                START_TIMES_PREFIX
+                + ", ".join(display.clock_text(value) for value in section.starts)
+            )
+        elif section.empty_note:
+            lines.append(section.empty_note)
     return "\n".join(lines)
 
 
@@ -353,16 +496,24 @@ def start_times_answer(
 
 
 def has_display_windows(
-    slots: ScheduleSlots | None,
+    slots: ScheduleSlots | None = None,
     *,
     tomorrow_slots: ScheduleSlots | None = None,
     today: date | None = None,
+    days_slots: Sequence[ScheduleSlots] | None = None,
+    close_minutes: int | None = None,
 ) -> bool:
     """True, если в публикации есть что показать (сегодня или завтра утром)."""
-    if slots is None:
+    if slots is None and days_slots is None:
         return False
     return bool(
-        windows_block(slots, tomorrow_slots=tomorrow_slots, today=today)
+        windows_block(
+            slots,
+            tomorrow_slots=tomorrow_slots,
+            today=today,
+            days_slots=days_slots,
+            close_minutes=close_minutes,
+        )
     )
 
 
@@ -415,24 +566,49 @@ def _hours_line(facts: Facts | None) -> str:
 
 
 def build_schedule_slots_text(
-    slots: ScheduleSlots,
+    slots: ScheduleSlots | None = None,
     *,
     location_id: str = LOCATION_TK_BB,
     facts: Facts | None = None,
     min_chars: int = MIN_TEXT_CHARS,
     tomorrow_slots: ScheduleSlots | None = None,
     today: date | None = None,
+    days_slots: Sequence[ScheduleSlots] | None = None,
+    close_minutes: int | None = None,
+    reference_today: date | None = None,
 ) -> str:
-    """Текст публикации из окон расписания: без гарантий и служебных данных."""
-    header = f"{SLOTS_POST_TITLE} на {slots.day:%d.%m}"
+    """Текст публикации из окон расписания: без гарантий и служебных данных.
+
+    ``days_slots`` — явно названные даты поста (заголовок-диапазон «на 29–30.12»,
+    своя секция на каждую дату). ``close_minutes`` — минуты закрытия из часов
+    работы профиля (по умолчанию берутся из ``facts``): последнее начало не
+    позже закрытия минус ``SLOTS_MIN_SERVICE_MINUTES``. ``reference_today`` —
+    сегодняшняя дата для меток «Сегодня/Завтра/Послезавтра» (по умолчанию
+    ``today``).
+    """
+    if close_minutes is None:
+        close_minutes = closing_minutes(facts)
+    if days_slots:
+        label = dates_range_label([item.day for item in days_slots])
+        header = f"{SLOTS_POST_TITLE} на {label}"
+    else:
+        header = f"{SLOTS_POST_TITLE} на {slots.day:%d.%m}"
+    section_today = (reference_today or today) if days_slots else today
     blocks = [f"{header}."]
-    block = windows_block(slots, tomorrow_slots=tomorrow_slots, today=today)
+    block = windows_block(
+        slots,
+        tomorrow_slots=tomorrow_slots,
+        today=section_today,
+        days_slots=days_slots,
+        close_minutes=close_minutes,
+    )
     if block:
         blocks.append(block)
+    source_slots = slots or (days_slots[0] if days_slots else None)
     tail = [
         *_profile_lines(facts),
         _hours_line(facts),
-        _data_note(slots),
+        _data_note(source_slots) if source_slots is not None else "",
         cta_for(facts),
     ]
     blocks.append("\n".join(part for part in tail if part))
@@ -465,16 +641,20 @@ def build_schedule_slots_draft(
     location_id: str,
     *,
     today: date,
-    slots: ScheduleSlots,
+    slots: ScheduleSlots | None = None,
     facts: Facts | None = None,
     platform: str = "Telegram",
     min_chars: int = MIN_TEXT_CHARS,
     tomorrow_slots: ScheduleSlots | None = None,
+    days_slots: Sequence[ScheduleSlots] | None = None,
+    reference_today: date | None = None,
 ) -> PostDraft:
     """Черновик «Свободные окошки» из окон расписания.
 
     ``tomorrow_slots`` передаётся только для поста на сегодняшнюю дату: тогда в
-    публикацию попадает и завтрашнее утро до 12:00.
+    публикацию попадает и завтрашнее утро до 12:00. ``days_slots`` — явно
+    названные даты (1–3): своя секция на каждую дату, правило «завтра до 12:00»
+    не применяется, действует правило закрытия из часов профиля.
     """
     if location_id not in FREE_SLOTS_LOCATIONS:
         raise ValueError(
@@ -487,6 +667,8 @@ def build_schedule_slots_draft(
         min_chars=min_chars,
         tomorrow_slots=tomorrow_slots,
         today=today,
+        days_slots=days_slots,
+        reference_today=reference_today,
     )
     return PostDraft(
         plan_id="",
@@ -509,23 +691,37 @@ def build_schedule_slots_plan_row(
     location_id: str,
     *,
     today: date,
-    slots: ScheduleSlots,
+    slots: ScheduleSlots | None = None,
     tomorrow_slots: ScheduleSlots | None = None,
     source_label: str = "",
+    days_slots: Sequence[ScheduleSlots] | None = None,
+    close_minutes: int | None = None,
+    facts: Facts | None = None,
+    reference_today: date | None = None,
 ) -> dict:
     """Строка-основание для CQG: окна из таблицы расписания.
 
     ``source_label`` — источник слотов («YClients» или «файл расписания»).
     Если не задан, берётся из ``slots.source``: CQG подтверждает времена из
-    YClients так же, как из файла, и видит, откуда они взяты.
+    YClients так же, как из файла, и видит, откуда они взяты. ``days_slots`` —
+    явно названные даты; ``close_minutes``/``facts`` дают правило закрытия,
+    чтобы основание совпадало с текстом поста.
     """
-    source_key = str(getattr(slots, "source", "") or "").strip()
+    if close_minutes is None:
+        close_minutes = closing_minutes(facts)
+    source_slots = slots or (days_slots[0] if days_slots else None)
+    source_key = str(getattr(source_slots, "source", "") or "").strip()
     label = source_label or SOURCE_TITLES.get(source_key, "")
+    section_today = (reference_today or today) if days_slots else today
     return build_free_slots_row(
         location_id,
         date_value=today,
         free_slots_text=windows_block(
-            slots, tomorrow_slots=tomorrow_slots, today=today
+            slots,
+            tomorrow_slots=tomorrow_slots,
+            today=section_today,
+            days_slots=days_slots,
+            close_minutes=close_minutes,
         ),
         source_label=label,
         source_key=source_key if source_key in SOURCE_TITLES else "",
@@ -538,14 +734,17 @@ def build_schedule_slots_story(
     today: date | None = None,
     caption: str = "",
     contacts: Contacts | None = None,
+    close_minutes: int | None = None,
 ) -> StoryText:
     """Поля сторис из окон: заголовок, оффер с ближайшими окнами и CTA.
 
     Лимиты берутся из ``story.STORY_LIMITS`` (40/60/34), текст сокращается
     общим ``shorten_to_limit`` — отдельной логики лимитов нет. Контакты
-    добавляются в подпись (на картинку они не попадают).
+    добавляются в подпись (на картинку они не попадают). Для поста на
+    несколько дней передаётся ближайший день с окошками (запуск 12Б-4);
+    ``close_minutes`` — правило закрытия из часов работы локации.
     """
-    starts = _unique_starts(slots)[:3]
+    starts = _unique_starts(slots, close_minutes=close_minutes)[:3]
     day_prefix = ""
     if today is not None:
         delta = (slots.day - today).days

@@ -322,6 +322,7 @@ def run_generate_free_slots_post(
             today=target,
             slots=schedule_slots,
             tomorrow_slots=tomorrow_slots,
+            facts=facts,
         )
         source_note = yclients_slots_data.admin_source_line(
             resolution.source, schedule_slots.fetched_at
