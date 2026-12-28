@@ -21,6 +21,16 @@ company_id): в этих случаях бот берёт файл распис�
 начало (окно нужно только для границы «завтра до 12:00»). Прошедшее сегодня
 время отбрасывается по времени проекта (Europe/Moscow), должности и имена не
 меняются — только лишние пробелы убираются.
+
+Запуск 12Б-2 (после первой живой пробы): ``book_staff`` возвращает всех
+сотрудников филиала (сотни, включая уволенных и скрытых), поэтому времена
+запрашиваются только у активных и доступных онлайн-записи
+(``YCLIENTS_ONLY_BOOKABLE``; при false — у всех активных). Число запросов
+ограничено ``YCLIENTS_MAX_STAFF_REQUESTS``, общий бюджет времени —
+``YCLIENTS_TOTAL_TIMEOUT_SECONDS``; при исчерпании результат помечается
+неполным (``incomplete``) и не публикуется — бот берёт файл расписания и
+предупреждает администратора «YClients: данные неполные». Результат сбора
+кешируется целиком по (company_id, дата) на ``SLOTS_YCLIENTS_CACHE_SECONDS``.
 """
 
 from __future__ import annotations
@@ -72,11 +82,45 @@ EMPTY_STAFF_HINT = (
     "YClients: пустой список сотрудников — проверьте YCLIENTS_COMPANY_ID_"
     "<LOCATION_ID>."
 )
+# Запуск 12Б-2: неполный сбор (лимит запросов или бюджет времени исчерпан)
+# нельзя публиковать — бот берёт файл расписания и предупреждает администратора.
+YCLIENTS_INCOMPLETE_WARNING = (
+    "YClients: данные неполные — опрошена только часть сотрудников, "
+    "слоты взяты из файла расписания."
+)
+YCLIENTS_INCOMPLETE_REASONS = {
+    "max_requests": "исчерпан лимит запросов к YClients (YCLIENTS_MAX_STAFF_REQUESTS)",
+    "time_budget": "исчерпан бюджет времени сбора (YCLIENTS_TOTAL_TIMEOUT_SECONDS)",
+    "rate_limit": "YClients ограничил частоту запросов (429)",
+}
+# Причина перехода к файлу расписания для администратора — коротко, без
+# технических деталей (статусы и заголовки остаются в логе).
+FILE_FALLBACK_REASON_TEMPLATE = "Причина перехода к файлу расписания: {reason}."
+FALLBACK_REASON_TITLES = {
+    "rate_limit": "лимит запросов YClients",
+    "incomplete": "неполные данные YClients (лимит запросов или время)",
+    "auth": "нет доступа к YClients (проверьте токены)",
+    "not_found": "YClients не нашёл филиал или сотрудника (проверьте company_id)",
+    "server": "ошибка на стороне YClients",
+    "timeout": "превышен таймаут запроса к YClients",
+    "network": "нет связи с YClients",
+    "not_configured": "не заданы настройки YClients",
+    "empty_staff": "YClients вернул пустой список сотрудников",
+    "bad_response": "YClients вернул некорректный ответ",
+    "stale_data": "данные YClients устарели",
+    "http": "запрос к YClients отклонён",
+}
 
 
 @dataclass(frozen=True)
 class YClientsDaySlots:
-    """Окна YClients на дату в структурах показа (``MasterWindows``)."""
+    """Окна YClients на дату в структурах показа (``MasterWindows``).
+
+    ``incomplete=True`` — опрошена только часть подходящих сотрудников (лимит
+    запросов или бюджет времени): такие слоты не публикуются, бот берёт файл
+    расписания. ``staff_candidates`` — сколько сотрудников подходило под
+    фильтр, ``staff_queried`` — по скольким запрошены времена.
+    """
 
     day: date
     masters: tuple[schedule.MasterWindows, ...] = ()
@@ -85,6 +129,10 @@ class YClientsDaySlots:
     staff_total: int = 0
     staff_with_times: int = 0
     service_ids: tuple[int, ...] = ()
+    staff_candidates: int = 0
+    staff_queried: int = 0
+    incomplete: bool = False
+    incomplete_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -193,6 +241,57 @@ def _name_for(
     return ""
 
 
+def fallback_reason_text(kind: str) -> str:
+    """Причина перехода к файлу расписания для администратора (пусто — нет)."""
+    title = FALLBACK_REASON_TITLES.get(str(kind or "").strip())
+    return FILE_FALLBACK_REASON_TEMPLATE.format(reason=title) if title else ""
+
+
+def staff_selectable(
+    staff: client_module.StaffMember,
+    *,
+    only_bookable: bool = True,
+    company_id: str = "",
+    reference: yclients_export.ExportReference | None = None,
+) -> bool:
+    """Нужно ли запрашивать времена этого сотрудника.
+
+    Уволенные и скрытые не опрашиваются никогда. При ``only_bookable=True``
+    (по умолчанию) нужна доступность онлайн-записи; при ``False`` опрашиваются
+    все активные. Справочник экспорта (колонки «Активен», «Доступен для
+    онлайн-записи») только сужает выбор: сотрудник, которого нет в API, не
+    добавляется.
+    """
+    if staff.fired or staff.hidden:
+        return False
+    if only_bookable and not (staff.bookable and staff.online_booking):
+        return False
+    if reference is not None and reference.loaded:
+        flags = reference.flags_for(company_id, staff.staff_id)
+        if flags is not None:
+            active, online = flags
+            if active is False:
+                return False
+            if only_bookable and online is False:
+                return False
+    return True
+
+
+def _ordered_for_requests(
+    staff_list: list[client_module.StaffMember],
+) -> list[client_module.StaffMember]:
+    """Порядок опроса: сначала те, у кого сегодня рабочий день, затем прочие.
+
+    Признак рабочего дня берётся из ответа API; если его нет, порядок ответа
+    сохраняется.
+    """
+    indexed = list(enumerate(staff_list))
+    indexed.sort(
+        key=lambda pair: (0 if pair[1].working_today else 1, pair[0])
+    )
+    return [item for _, item in indexed]
+
+
 def _windows_from_times(
     times: tuple[int, ...],
     *,
@@ -227,6 +326,15 @@ def collect_yclients_day(
 
     Пустой список сотрудников — тоже ошибка: это признак неверного company_id.
     Сотрудники без времён пропускаются, названия должностей и имён не меняются.
+
+    Запуск 12Б-2: времена запрашиваются только у активных сотрудников,
+    доступных для онлайн-записи (``YCLIENTS_ONLY_BOOKABLE``), число запросов
+    ограничено ``YCLIENTS_MAX_STAFF_REQUESTS``, общий бюджет времени —
+    ``YCLIENTS_TOTAL_TIMEOUT_SECONDS``. Если опрошены не все подходящие
+    сотрудники, результат помечается ``incomplete`` (бот возьмёт файл
+    расписания). Готовый результат на дату кешируется целиком на
+    ``SLOTS_YCLIENTS_CACHE_SECONDS``: повторный пост в пределах TTL не
+    обращается к API.
     """
     moment = now or datetime.now(timezone.utc)
     company_id = company_id_for(location_id)
@@ -237,6 +345,10 @@ def collect_yclients_day(
         )
     service_ids = config.yclients_service_ids(location_id)
     active_client = client if client is not None else client_module.build_client()
+    cache_key = (company_id, day.isoformat(), service_ids)
+    cached = active_client.cached_day(cache_key)
+    if cached is not None:
+        return cached
     reference = yclients_export.load_export_reference()
     staff_list = active_client.book_staff(company_id, day)
     if not staff_list:
@@ -244,17 +356,56 @@ def collect_yclients_day(
         raise client_module.YClientsError(
             "YClients вернул пустой список сотрудников.", kind="empty_staff"
         )
+    only_bookable = config.yclients_only_bookable()
+    candidates = _ordered_for_requests(
+        [
+            item
+            for item in staff_list
+            if staff_selectable(
+                item,
+                only_bookable=only_bookable,
+                company_id=company_id,
+                reference=reference,
+            )
+        ]
+    )
     positions: dict[int, str] = {}
-    if any(not item.position and item.position_id for item in staff_list):
+    if any(not item.position and item.position_id for item in candidates):
         positions = active_client.positions(company_id)
+    max_requests = config.yclients_max_staff_requests()
+    total_timeout = config.yclients_total_timeout_seconds()
+    started = active_client.clock_now()
     masters: list[schedule.MasterWindows] = []
     staff_with_times = 0
-    for staff in staff_list:
-        if not staff.bookable or not staff.online_booking:
-            continue
-        times = active_client.book_times(
-            company_id, staff.staff_id, day, service_ids=service_ids
-        )
+    queried = 0
+    incomplete = False
+    incomplete_reason = ""
+    for staff in candidates:
+        if queried >= max_requests:
+            incomplete, incomplete_reason = True, "max_requests"
+            break
+        if active_client.clock_now() - started >= total_timeout:
+            incomplete, incomplete_reason = True, "time_budget"
+            break
+        try:
+            times = active_client.book_times(
+                company_id, staff.staff_id, day, service_ids=service_ids
+            )
+        except client_module.YClientsError as exc:
+            if exc.kind != "rate_limit":
+                raise
+            # Лимит API посреди опроса: часть сотрудников не опрошена —
+            # результат неполный, публиковать его нельзя.
+            logger.warning(
+                "YClients: опрос сотрудников прерван лимитом запросов "
+                "(опрошено %s из %s): %s",
+                queried,
+                len(candidates),
+                exc,
+            )
+            incomplete, incomplete_reason = True, "rate_limit"
+            break
+        queried += 1
         name = _name_for(staff, company_id=company_id, reference=reference)
         if not name:
             logger.warning(
@@ -277,10 +428,17 @@ def collect_yclients_day(
                 ),
             )
         )
-    if staff_with_times == 0 and not service_ids:
+    if staff_with_times == 0 and not service_ids and not incomplete:
         logger.warning(SERVICE_FILTER_HINT)
+    if incomplete:
+        logger.warning(
+            "YClients: данные неполные (%s) — опрошено %s из %s сотрудников.",
+            YCLIENTS_INCOMPLETE_REASONS.get(incomplete_reason, incomplete_reason),
+            queried,
+            len(candidates),
+        )
     fetched_at = active_client.last_fetched_at or moment
-    return YClientsDaySlots(
+    result = YClientsDaySlots(
         day=day,
         masters=tuple(masters),
         fetched_at=fetched_at,
@@ -288,7 +446,15 @@ def collect_yclients_day(
         staff_total=len(staff_list),
         staff_with_times=staff_with_times,
         service_ids=service_ids,
+        staff_candidates=len(candidates),
+        staff_queried=queried,
+        incomplete=incomplete,
+        incomplete_reason=incomplete_reason,
     )
+    if not incomplete:
+        # Неполный результат не кешируем: следующий пост попробует снова.
+        active_client.store_day(cache_key, result)
+    return result
 
 
 def to_schedule_slots(day_slots: YClientsDaySlots) -> ScheduleSlots:
@@ -302,6 +468,17 @@ def to_schedule_slots(day_slots: YClientsDaySlots) -> ScheduleSlots:
     )
 
 
+def _incomplete_message(day_slots: YClientsDaySlots) -> str:
+    """Текст ошибки «данные неполные» (для лога и поля ``yclients_error``)."""
+    reason = YCLIENTS_INCOMPLETE_REASONS.get(
+        day_slots.incomplete_reason, day_slots.incomplete_reason or "лимит"
+    )
+    return (
+        f"YClients: данные неполные — опрошено {day_slots.staff_queried} из "
+        f"{day_slots.staff_candidates} сотрудников ({reason})."
+    )
+
+
 def _yclients_pair(
     location_id: str,
     day: date,
@@ -310,8 +487,16 @@ def _yclients_pair(
     now: datetime,
     client: client_module.YClientsClient | None,
 ) -> tuple[ScheduleSlots, ScheduleSlots | None]:
-    """Окна YClients на дату и (для поста на сегодня) на завтрашнее утро."""
+    """Окна YClients на дату и (для поста на сегодня) на завтрашнее утро.
+
+    Неполный сбор (лимит запросов или бюджет времени) — ошибка ``incomplete``:
+    по неполным данным слоты не публикуются, бот берёт файл расписания.
+    """
     today_slots = collect_yclients_day(location_id, day, now=now, client=client)
+    if today_slots.incomplete:
+        raise client_module.YClientsError(
+            _incomplete_message(today_slots), kind="incomplete"
+        )
     tomorrow_slots: ScheduleSlots | None = None
     if use_morning:
         try:
@@ -322,7 +507,13 @@ def _yclients_pair(
             # Завтрашнее утро недоступно — пост строится по сегодняшним окнам.
             logger.warning("YClients: окна на завтра не получены (%s).", exc.kind)
         else:
-            tomorrow_slots = to_schedule_slots(tomorrow_day)
+            if tomorrow_day.incomplete:
+                logger.warning(
+                    "YClients: окна на завтра неполные (%s) — не показываются.",
+                    tomorrow_day.incomplete_reason,
+                )
+            else:
+                tomorrow_slots = to_schedule_slots(tomorrow_day)
     ttl = config.slots_yclients_cache_seconds()
     fetched_at = today_slots.fetched_at or now
     age = (_local_now(now) - _local_now(fetched_at)).total_seconds()
@@ -390,6 +581,12 @@ def resolve_slots(
                     yclients_error=yclients_error,
                 )
             admin.append(YCLIENTS_FILE_FALLBACK_WARNING)
+            if exc.kind == "incomplete":
+                # Неполные данные не публикуем: администратор видит причину.
+                admin.append(YCLIENTS_INCOMPLETE_WARNING)
+            reason = fallback_reason_text(exc.kind)
+            if reason:
+                admin.append(reason)
         else:
             return SlotsResolution(
                 slots=yc_slots,

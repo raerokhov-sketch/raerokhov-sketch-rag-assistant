@@ -133,6 +133,17 @@ YCLIENTS_SERVICE_IDS_PREFIX = "YCLIENTS_SERVICE_IDS_"
 # кеша + запас не показываются клиентам без обновления.
 DEFAULT_SLOTS_YCLIENTS_CACHE_SECONDS = 300
 SLOTS_STALE_MARGIN_SECONDS = 60
+# Запуск 12Б-2: book_staff возвращает всех сотрудников филиала (включая
+# уволенных и скрытых), поэтому book_times запрашивается только у активных и
+# доступных для онлайн-записи (YCLIENTS_ONLY_BOOKABLE=true). false — опрашивать
+# всех активных. Число запросов book_times за один сбор слотов ограничено
+# YCLIENTS_MAX_STAFF_REQUESTS, общий бюджет времени — YCLIENTS_TOTAL_TIMEOUT_SECONDS,
+# пауза между запросами — YCLIENTS_REQUEST_PAUSE_SECONDS. При исчерпании лимита
+# или бюджета сбор считается неполным: бот берёт файл расписания.
+DEFAULT_YCLIENTS_ONLY_BOOKABLE = True
+DEFAULT_YCLIENTS_MAX_STAFF_REQUESTS = 40
+DEFAULT_YCLIENTS_TOTAL_TIMEOUT_SECONDS = 20.0
+DEFAULT_YCLIENTS_REQUEST_PAUSE_SECONDS = 0.35
 # Максимальный возраст файла расписания (часы): старее — слоты не показываются
 # клиентам без явного подтверждения владельца.
 DEFAULT_SCHEDULE_MAX_AGE_HOURS = 6.0
@@ -336,6 +347,44 @@ def slots_yclients_cache_seconds() -> int:
     except ValueError:
         value = DEFAULT_SLOTS_YCLIENTS_CACHE_SECONDS
     return max(0, value)
+
+
+def yclients_only_bookable() -> bool:
+    """Опросятся только сотрудники, доступные для онлайн-записи (по умолчанию)."""
+    raw = os.getenv("YCLIENTS_ONLY_BOOKABLE", "").strip().lower()
+    if not raw:
+        return DEFAULT_YCLIENTS_ONLY_BOOKABLE
+    return raw not in {"0", "false", "no", "нет", "off"}
+
+
+def yclients_max_staff_requests() -> int:
+    """Максимум запросов ``book_times`` за один сбор слотов (по умолчанию 40)."""
+    raw = os.getenv("YCLIENTS_MAX_STAFF_REQUESTS", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_YCLIENTS_MAX_STAFF_REQUESTS
+    except ValueError:
+        value = DEFAULT_YCLIENTS_MAX_STAFF_REQUESTS
+    return max(0, value)
+
+
+def yclients_total_timeout_seconds() -> float:
+    """Общий бюджет времени на сбор слотов YClients (по умолчанию 20 с)."""
+    raw = os.getenv("YCLIENTS_TOTAL_TIMEOUT_SECONDS", "").strip().replace(",", ".")
+    try:
+        value = float(raw) if raw else DEFAULT_YCLIENTS_TOTAL_TIMEOUT_SECONDS
+    except ValueError:
+        value = DEFAULT_YCLIENTS_TOTAL_TIMEOUT_SECONDS
+    return max(0.0, value)
+
+
+def yclients_request_pause_seconds() -> float:
+    """Пауза между запросами к API YClients (по умолчанию 0.35 с)."""
+    raw = os.getenv("YCLIENTS_REQUEST_PAUSE_SECONDS", "").strip().replace(",", ".")
+    try:
+        value = float(raw) if raw else DEFAULT_YCLIENTS_REQUEST_PAUSE_SECONDS
+    except ValueError:
+        value = DEFAULT_YCLIENTS_REQUEST_PAUSE_SECONDS
+    return max(0.0, value)
 
 
 def schedule_max_age_hours() -> float:

@@ -6,9 +6,17 @@
 ``, User <user_token>``. Токены берутся только из настроек, в сообщения и логи
 не попадают: исключения содержат метод и статус, но не заголовки.
 
-Ограничения запросов: таймаут, до двух повторов на сетевые ошибки и 5xx, учёт
-``Retry-After`` при 429, кеш ответов в памяти на ``SLOTS_YCLIENTS_CACHE_SECONDS``,
-пауза между запросами и ограничение числа одновременных запросов.
+Ограничения запросов: таймаут, до двух повторов на сетевые ошибки и 5xx,
+одна повторная попытка при 429 с учётом ``Retry-After``, кеш ответов в памяти
+на ``SLOTS_YCLIENTS_CACHE_SECONDS``, пауза между запросами и ограничение числа
+одновременных запросов.
+
+Диагностика (запуск 12Б-2): сообщение об ошибке содержит вид ошибки (лимит
+429, доступ 401/403, неверный company_id/staff_id 404, 5xx, таймаут, сеть),
+HTTP-статус, код и короткое сообщение из тела ответа API (``meta``/``message``/
+``errors``), ``Retry-After``, номер запроса по счёту и затраченное время.
+Токены, телефоны и e-mail из тела ответа вырезаются: в текст ошибки попадает
+только короткая очищенная строка.
 
 HTTP-транспорт подменяемый (``transport``): объект с методом
 ``get(url, params=..., headers=..., timeout=...)``, возвращающий ответ с
@@ -18,6 +26,7 @@ HTTP-транспорт подменяемый (``transport``): объект с 
 
 from __future__ import annotations
 
+import re
 import threading
 import time as time_module
 from dataclasses import dataclass
@@ -32,12 +41,15 @@ STAFF_TIMES_PATH = "/book_times/{company_id}/{staff_id}/{day}"
 POSITIONS_PATH = "/positions/{company_id}"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_RETRIES = 2
+# При 429 — ровно одна повторная попытка (после паузы из Retry-After).
+RATE_LIMIT_MAX_RETRIES = 1
 DEFAULT_RETRY_PAUSE_SECONDS = 0.6
 DEFAULT_MIN_INTERVAL_SECONDS = 0.35
 DEFAULT_MAX_PARALLEL = 2
 RATE_LIMIT_STATUS = 429
 SERVER_ERROR_STATUSES = frozenset({500, 502, 503, 504})
 AUTH_ERROR_STATUSES = frozenset({401, 403})
+NOT_FOUND_STATUS = 404
 # Поля, по которым определяется доступность сотрудника для онлайн-записи.
 ONLINE_FLAGS = (
     "is_online",
@@ -46,20 +58,74 @@ ONLINE_FLAGS = (
     "is_bookable",
     "for_booking",
 )
+# Признаки уволенного и скрытого сотрудника (book_staff возвращает всех).
+FIRED_FLAGS = ("fired", "fired_at", "is_fired", "dismissed", "deleted")
+HIDDEN_FLAGS = ("hidden", "is_hidden")
+# Признаки рабочего дня сегодня (если API их отдаёт): такие сотрудники
+# опрашиваются первыми, когда подходящих больше лимита запросов.
+WORKING_TODAY_FLAGS = (
+    "working_today",
+    "works_today",
+    "is_working_today",
+    "is_working",
+    "has_shift",
+)
+# Виды ошибок, по которым бот решает «данные не получены».
+ERROR_KIND_TITLES = {
+    "rate_limit": "лимит запросов",
+    "auth": "доступ запрещён",
+    "not_found": "не найдено",
+    "server": "ошибка сервера",
+    "http": "запрос отклонён",
+    "timeout": "таймаут",
+    "network": "сетевая ошибка",
+    "bad_response": "некорректный ответ",
+}
+# Ограничение длины короткого сообщения API в тексте ошибки.
+MAX_DETAIL_LENGTH = 120
+# Шаблоны персональных данных для очистки текста ошибки: e-mail и телефоны.
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+_PHONE_RE = re.compile(r"\+?\d[\d\s().-]{8,}\d")
+_MASK = "***"
 
 
 class YClientsError(RuntimeError):
     """Ошибка YClients; ``kind`` нужен для решения «данные не получены».
 
     Виды: ``not_configured`` (нет токена/company_id), ``network``, ``timeout``,
-    ``auth`` (401/403), ``rate_limit`` (429 после повторов), ``server`` (5xx
-    после повторов), ``http`` (прочие 4xx), ``bad_response`` (не JSON или
-    ``success=false``), ``stale_data`` (ответ старше допустимого возраста).
+    ``auth`` (401/403), ``not_found`` (404 — неверный company_id/staff_id),
+    ``rate_limit`` (429 после одной повторной попытки), ``server`` (5xx после
+    повторов), ``http`` (прочие 4xx), ``bad_response`` (не JSON или
+    ``success=false``), ``incomplete`` (сбор слотов прерван лимитом запросов
+    или бюджетом времени), ``stale_data`` (ответ старше допустимого возраста).
+
+    Подробности диагностики — необязательные атрибуты: ``status`` (HTTP-статус),
+    ``api_code`` и ``api_message`` (короткий код/текст из тела ответа API,
+    очищенные от токенов и ПДн), ``retry_after`` (значение заголовка
+    ``Retry-After``), ``request_number`` (номер запроса по счёту) и
+    ``elapsed`` (затраченное время, секунды).
     """
 
-    def __init__(self, message: str, *, kind: str = "api") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "api",
+        status: int | None = None,
+        api_code: str = "",
+        api_message: str = "",
+        retry_after: float | None = None,
+        request_number: int | None = None,
+        elapsed: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
+        self.status = status
+        self.api_code = api_code
+        self.api_message = api_message
+        self.retry_after = retry_after
+        self.request_number = request_number
+        self.elapsed = elapsed
 
 
 class YClientsNotConfigured(YClientsError):
@@ -96,6 +162,15 @@ class StaffMember:
     bookable: bool = True
     online_booking: bool = True
     position_id: int | None = None
+    # Признаки из ответа API: уволен, скрыт, работает ли сегодня.
+    fired: bool = False
+    hidden: bool = False
+    working_today: bool | None = None
+
+    @property
+    def active(self) -> bool:
+        """Сотрудник не уволен и не скрыт (активен в филиале)."""
+        return not (self.fired or self.hidden)
 
 
 @dataclass(frozen=True)
@@ -144,9 +219,154 @@ def _online_booking(item: dict) -> bool:
     for key in ONLINE_FLAGS:
         if key in item and item[key] is not None:
             return _truthy(item[key], default=True)
+    position = item.get("position")
+    if isinstance(position, dict) and position.get("is_bookable") is not None:
+        return _truthy(position.get("is_bookable"), default=True)
     if item.get("hidden") is not None:
         return not _truthy(item.get("hidden"), default=False)
     return True
+
+
+def _marked_true(item: dict, keys: tuple[str, ...]) -> bool:
+    """True, если хотя бы один признак из ``keys`` явно положительный.
+
+    Уволенный сотрудник может прийти как ``fired: true``, как дата увольнения
+    в строке или как ``1``: любое непустое значение, кроме 0/false/«нет»,
+    считается признаком.
+    """
+    for key in keys:
+        if key not in item:
+            continue
+        value = item[key]
+        if value is None or value is False:
+            continue
+        if isinstance(value, bool):
+            return True
+        if isinstance(value, (int, float)):
+            if value:
+                return True
+            continue
+        text = str(value).strip().lower()
+        if text and text not in {"0", "false", "no", "нет"}:
+            return True
+    return False
+
+
+def _working_today_flag(item: dict) -> bool | None:
+    """Признак рабочего дня сегодня из ответа API (None — признака нет)."""
+    for key in WORKING_TODAY_FLAGS:
+        if key in item and item[key] is not None:
+            return _truthy(item[key], default=False)
+    return None
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    """Исключение — таймаут (requests.Timeout, socket.timeout, TimeoutError)."""
+    if isinstance(exc, TimeoutError):
+        return True
+    name = exc.__class__.__name__.lower()
+    return "timeout" in name
+
+
+def _sanitize_detail(value: object, tokens: tuple[str, ...] = ()) -> str:
+    """Короткий текст API без токенов, телефонов и e-mail (одна строка)."""
+    text = " ".join(str(value if value is not None else "").split())
+    if not text:
+        return ""
+    for token in tokens:
+        token = str(token or "").strip()
+        if token and token in text:
+            text = text.replace(token, _MASK)
+    text = _EMAIL_RE.sub(_MASK, text)
+    text = _PHONE_RE.sub(_MASK, text)
+    if len(text) > MAX_DETAIL_LENGTH:
+        text = text[: MAX_DETAIL_LENGTH - 1].rstrip() + "…"
+    return text
+
+
+def _api_detail(payload: object, tokens: tuple[str, ...] = ()) -> tuple[str, str]:
+    """Код и короткое сообщение из тела ответа API (``meta``/``message``/``errors``)."""
+    if not isinstance(payload, dict):
+        return "", ""
+    code_parts: list[str] = []
+    message_parts: list[str] = []
+    meta = payload.get("meta")
+    if isinstance(meta, dict):
+        for key in ("code", "error_code", "status"):
+            if meta.get(key) not in (None, ""):
+                code_parts.append(str(meta.get(key)))
+        for key in ("message", "error", "title"):
+            if meta.get(key):
+                message_parts.append(str(meta.get(key)))
+    for key in ("code", "error_code"):
+        if payload.get(key) not in (None, ""):
+            code_parts.append(str(payload.get(key)))
+    for key in ("message", "error", "title"):
+        if payload.get(key):
+            message_parts.append(str(payload.get(key)))
+    errors = payload.get("errors")
+    if isinstance(errors, dict):
+        for key, value in list(errors.items())[:3]:
+            if isinstance(value, (list, tuple)):
+                value = "; ".join(str(item) for item in list(value)[:2])
+            message_parts.append(f"{key}: {value}")
+    elif isinstance(errors, (list, tuple)):
+        for value in list(errors)[:3]:
+            message_parts.append(str(value))
+    elif errors:
+        message_parts.append(str(errors))
+    code = _sanitize_detail(", ".join(dict.fromkeys(code_parts)), tokens)
+    message = _sanitize_detail("; ".join(dict.fromkeys(message_parts)), tokens)
+    return code, message
+
+
+def _safe_response_detail(response: HttpResponse, tokens: tuple[str, ...] = ()) -> tuple[str, str]:
+    """Детали ошибки из тела ответа; тело может быть не JSON — тогда пусто."""
+    try:
+        payload = response.json()
+    except Exception:  # тело не JSON или уже прочитано
+        return "", ""
+    return _api_detail(payload, tokens)
+
+
+def _format_failure(
+    *,
+    kind: str,
+    status: int | None,
+    code: str = "",
+    api_message: str = "",
+    retry_after: float | None = None,
+    request_number: int | None = None,
+    elapsed: float | None = None,
+    reason: str = "",
+) -> str:
+    """Единая строка ошибки: вид, статус, код/сообщение API, Retry-After, время."""
+    title = ERROR_KIND_TITLES.get(kind, "ошибка запроса")
+    if status is None:
+        head = f"YClients: {title}"
+    else:
+        head = f"YClients: {title} (HTTP {status})"
+    if reason:
+        head = f"{head} — {reason}"
+    parts: list[str] = [head]
+    detail: list[str] = []
+    if code:
+        detail.append(f"код {code}")
+    if api_message:
+        detail.append(f"сообщение API: «{api_message}»")
+    if detail:
+        parts.append(", ".join(detail))
+    text = parts[0] + ("; " + parts[1] if len(parts) > 1 else "")
+    tails: list[str] = []
+    if retry_after is not None:
+        tails.append(f"Retry-After: {retry_after:g} с")
+    if request_number is not None:
+        tails.append(f"запрос #{request_number}")
+    if elapsed is not None:
+        tails.append(f"{elapsed:.2f} с")
+    if tails:
+        text = f"{text} [{', '.join(tails)}]"
+    return text + "."
 
 
 def _as_list(value: object) -> list:
@@ -238,13 +458,45 @@ class YClientsClient:
         self._sleep = sleep or time_module.sleep
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._cache: dict[str, _CacheEntry] = {}
+        self._day_cache: dict[tuple, tuple[float, Any]] = {}
         self._lock = threading.Lock()
         self._parallel = threading.BoundedSemaphore(max(1, int(max_parallel)))
         self._last_request_at = 0.0
+        self._request_counter = 0
         self.last_fetched_at: datetime | None = None
         self.last_from_cache = False
 
     # --- служебное -----------------------------------------------------
+    def clock_now(self) -> float:
+        """Текущее время по часам клиента (в тестах подменяется)."""
+        return self._clock()
+
+    def cached_day(self, key: tuple) -> Any | None:
+        """Результат сбора окон на дату из кеша в памяти (None — нет/устарел).
+
+        Ключ — ``(company_id, дата, service_ids)``: результат кешируется целиком
+        на ``cache_ttl``, повторный пост в пределах TTL не обращается к API.
+        """
+        if self._cache_ttl <= 0:
+            return None
+        entry = self._day_cache.get(key)
+        if entry is None:
+            return None
+        stored_at, value = entry
+        if self._clock() - stored_at < self._cache_ttl:
+            return value
+        return None
+
+    def store_day(self, key: tuple, value: Any) -> None:
+        """Сохраняет результат сбора окон на дату в кеш в памяти."""
+        if self._cache_ttl <= 0:
+            return
+        self._day_cache[key] = (self._clock(), value)
+
+    def clear_day_cache(self) -> None:
+        """Сбрасывает кеш результатов сбора по датам."""
+        self._day_cache.clear()
+
     def _headers(self) -> dict[str, str]:
         """Заголовки запроса; токены остаются только в заголовке."""
         authorization = f"Bearer {self._partner_token}"
@@ -293,13 +545,22 @@ class YClientsClient:
         self._cache.clear()
 
     def _request(self, path: str, params: dict) -> dict:
-        """Один GET с повторами; детали ошибок без токенов и тел ответов."""
+        """Один GET с повторами и подробной диагностикой ошибок.
+
+        Сообщение об ошибке: вид (лимит/доступ/не найдено/сервер/таймаут/сеть),
+        HTTP-статус, код и короткое сообщение API (без токенов и ПДн),
+        ``Retry-After``, номер запроса по счёту и затраченное время.
+        """
         url = f"{self._base_url}/{path.lstrip('/')}"
         attempt = 0
+        rate_limit_attempt = 0
         while True:
             attempt += 1
             with self._parallel:
                 self._pace()
+                self._request_counter += 1
+                request_number = self._request_counter
+                started = self._clock()
                 try:
                     response = self._transport.get(
                         url,
@@ -308,59 +569,198 @@ class YClientsClient:
                         timeout=self._timeout,
                     )
                 except Exception as exc:  # сеть/таймаут: requests и фиктивные
+                    elapsed = self._clock() - started
+                    kind = "timeout" if _is_timeout(exc) else "network"
                     if attempt <= self._max_retries:
                         self._sleep(self._retry_pause * attempt)
                         continue
                     raise YClientsError(
-                        f"YClients: сетевая ошибка при запросе {path}.",
-                        kind="network",
+                        _format_failure(
+                            kind=kind,
+                            status=None,
+                            request_number=request_number,
+                            elapsed=elapsed,
+                            reason=path,
+                        ),
+                        kind=kind,
+                        request_number=request_number,
+                        elapsed=elapsed,
                     ) from exc
+            elapsed = self._clock() - started
             status = int(getattr(response, "status_code", 0) or 0)
+            tokens = (self._partner_token, self._user_token)
             if status == RATE_LIMIT_STATUS:
-                if attempt <= self._max_retries:
-                    pause = _retry_after_seconds(response)
+                retry_after = _retry_after_seconds(response)
+                if rate_limit_attempt < RATE_LIMIT_MAX_RETRIES:
+                    rate_limit_attempt += 1
                     self._sleep(
-                        pause if pause is not None else self._retry_pause * attempt
+                        retry_after
+                        if retry_after is not None
+                        else self._retry_pause * rate_limit_attempt
                     )
                     continue
+                code, api_message = _safe_response_detail(response, tokens)
                 raise YClientsError(
-                    f"YClients ограничил частоту запросов ({status}).",
+                    _format_failure(
+                        kind="rate_limit",
+                        status=status,
+                        code=code,
+                        api_message=api_message,
+                        retry_after=retry_after,
+                        request_number=request_number,
+                        elapsed=elapsed,
+                    ),
                     kind="rate_limit",
+                    status=status,
+                    api_code=code,
+                    api_message=api_message,
+                    retry_after=retry_after,
+                    request_number=request_number,
+                    elapsed=elapsed,
                 )
             if status in SERVER_ERROR_STATUSES:
                 if attempt <= self._max_retries:
                     self._sleep(self._retry_pause * attempt)
                     continue
+                code, api_message = _safe_response_detail(response, tokens)
                 raise YClientsError(
-                    f"YClients вернул ошибку сервера ({status}).", kind="server"
+                    _format_failure(
+                        kind="server",
+                        status=status,
+                        code=code,
+                        api_message=api_message,
+                        request_number=request_number,
+                        elapsed=elapsed,
+                    ),
+                    kind="server",
+                    status=status,
+                    api_code=code,
+                    api_message=api_message,
+                    request_number=request_number,
+                    elapsed=elapsed,
                 )
             if status in AUTH_ERROR_STATUSES:
+                code, api_message = _safe_response_detail(response, tokens)
                 raise YClientsError(
-                    f"YClients отклонил авторизацию ({status}).", kind="auth"
+                    _format_failure(
+                        kind="auth",
+                        status=status,
+                        code=code,
+                        api_message=api_message,
+                        request_number=request_number,
+                        elapsed=elapsed,
+                    ),
+                    kind="auth",
+                    status=status,
+                    api_code=code,
+                    api_message=api_message,
+                    request_number=request_number,
+                    elapsed=elapsed,
+                )
+            if status == NOT_FOUND_STATUS:
+                code, api_message = _safe_response_detail(response, tokens)
+                raise YClientsError(
+                    _format_failure(
+                        kind="not_found",
+                        status=status,
+                        code=code,
+                        api_message=api_message,
+                        request_number=request_number,
+                        elapsed=elapsed,
+                        reason="проверьте company_id и staff_id",
+                    ),
+                    kind="not_found",
+                    status=status,
+                    api_code=code,
+                    api_message=api_message,
+                    request_number=request_number,
+                    elapsed=elapsed,
                 )
             if status >= 400:
+                code, api_message = _safe_response_detail(response, tokens)
                 raise YClientsError(
-                    f"YClients вернул HTTP {status}.", kind="http"
+                    _format_failure(
+                        kind="http",
+                        status=status,
+                        code=code,
+                        api_message=api_message,
+                        request_number=request_number,
+                        elapsed=elapsed,
+                    ),
+                    kind="http",
+                    status=status,
+                    api_code=code,
+                    api_message=api_message,
+                    request_number=request_number,
+                    elapsed=elapsed,
                 )
             try:
                 payload = response.json()
             except Exception as exc:  # не JSON
                 raise YClientsError(
-                    "YClients вернул некорректный JSON.", kind="bad_response"
+                    _format_failure(
+                        kind="bad_response",
+                        status=status,
+                        request_number=request_number,
+                        elapsed=elapsed,
+                    ),
+                    kind="bad_response",
+                    status=status,
+                    request_number=request_number,
+                    elapsed=elapsed,
                 ) from exc
             if isinstance(payload, dict) and payload.get("success") is False:
+                code, api_message = _api_detail(payload, tokens)
                 raise YClientsError(
-                    "YClients вернул success=false.", kind="bad_response"
+                    _format_failure(
+                        kind="bad_response",
+                        status=status,
+                        code=code,
+                        api_message=api_message,
+                        request_number=request_number,
+                        elapsed=elapsed,
+                    ),
+                    kind="bad_response",
+                    status=status,
+                    api_code=code,
+                    api_message=api_message,
+                    request_number=request_number,
+                    elapsed=elapsed,
                 )
             if not isinstance(payload, dict):
                 return {"success": True, "data": payload}
             return payload
 
     # --- методы чтения -------------------------------------------------
+    def staff_field_names(self, company_id: str, day: date | None = None) -> tuple[str, ...]:
+        """Имена полей объекта сотрудника из ``book_staff`` (только ключи).
+
+        Нужно зонду (``--verbose``) и отчёту: по реальным полям видно, какие
+        признаки доступности, увольнения и скрытия отдаёт API. Значения не
+        возвращаются и не логируются.
+        """
+        params: dict[str, str] = {}
+        if day is not None:
+            params["date"] = day.isoformat()
+        payload = self.get_json(
+            STAFF_LIST_PATH.format(company_id=str(company_id).strip()), params
+        )
+        names: set[str] = set()
+        for item in _as_list(payload.get("data")):
+            if isinstance(item, dict):
+                names.update(str(key) for key in item.keys())
+        return tuple(sorted(names))
+
     def book_staff(
         self, company_id: str, day: date | None = None
     ) -> list[StaffMember]:
-        """Сотрудники филиала (``book_staff``): id, имя, должность, онлайн-запись."""
+        """Сотрудники филиала (``book_staff``): id, имя, должность, онлайн-запись.
+
+        Дополнительно читаются признаки «уволен», «скрыт» и «работает сегодня»
+        (если API их отдаёт): book_staff возвращает всех сотрудников филиала,
+        а опрашивать времена нужно только у активных и доступных онлайн-записи.
+        Персональные контакты (телефон, e-mail) не читаются.
+        """
         params: dict[str, str] = {}
         if day is not None:
             params["date"] = day.isoformat()
@@ -389,6 +789,9 @@ class YClientsClient:
                     bookable=_truthy(item.get("bookable"), default=True),
                     online_booking=_online_booking(item),
                     position_id=position_id,
+                    fired=_marked_true(item, FIRED_FLAGS),
+                    hidden=_marked_true(item, HIDDEN_FLAGS),
+                    working_today=_working_today_flag(item),
                 )
             )
         return staff
@@ -433,7 +836,7 @@ class YClientsClient:
                 POSITIONS_PATH.format(company_id=str(company_id).strip())
             )
         except YClientsError as exc:
-            if exc.kind in {"auth", "http"}:
+            if exc.kind in {"auth", "http", "not_found"}:
                 return {}
             raise
         mapping: dict[int, str] = {}
@@ -450,20 +853,46 @@ class YClientsClient:
         return mapping
 
 
+_CLIENT_CACHE: dict[tuple, YClientsClient] = {}
+
+
+def clear_client_cache() -> None:
+    """Забывает клиентов, созданных ``build_client`` (тесты, смена настроек)."""
+    _CLIENT_CACHE.clear()
+
+
 def build_client(
     *, transport: HttpTransport | None = None, **kwargs: Any
 ) -> YClientsClient:
-    """Клиент из настроек: токены только из окружения; без токена — ошибка."""
+    """Клиент из настроек: токены только из окружения; без токена — ошибка.
+
+    В рантайме (без ``transport``) клиент переиспользуется: кеш ответов и кеш
+    собранных окон по (company_id, дата) живут в нём и переживают повторный
+    пост в пределах ``SLOTS_YCLIENTS_CACHE_SECONDS``. Тестовый транспорт или
+    явные параметры дают новый экземпляр.
+    """
     partner_token = config.yclients_partner_token()
     if not partner_token:
         raise YClientsNotConfigured(
             "YCLIENTS_PARTNER_TOKEN не задан — слоты YClients недоступны."
         )
+    user_token = config.yclients_user_token()
+    base_url = config.yclients_api_base()
     kwargs.setdefault("cache_ttl", config.slots_yclients_cache_seconds())
-    return YClientsClient(
+    kwargs.setdefault("min_interval", config.yclients_request_pause_seconds())
+    use_cache = transport is None
+    key = (base_url, partner_token, user_token)
+    if use_cache:
+        cached = _CLIENT_CACHE.get(key)
+        if cached is not None:
+            return cached
+    client = YClientsClient(
         partner_token=partner_token,
-        user_token=config.yclients_user_token(),
-        base_url=config.yclients_api_base(),
+        user_token=user_token,
+        base_url=base_url,
         transport=transport,
         **kwargs,
     )
+    if use_cache:
+        _CLIENT_CACHE[key] = client
+    return client

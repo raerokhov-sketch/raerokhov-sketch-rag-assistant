@@ -9,6 +9,9 @@
 * ``yclients_<company_id>_staff_services_price.xlsx`` — лист «Сотрудники»:
   ``ID сотрудника``, ``ФИО``, ``Должность / специализация``. Это позволяет
   подставить имя и должность, если ``book_staff`` вернул только id;
+  необязательные колонки «Активен» и «Доступен для онлайн-записи» (запуск
+  12Б-2) читаются только как признак-сужение: сотрудник с «нет» не
+  опрашивается, но новые сотрудники из файла не добавляются;
 * ``config/branches/<company_id>.yaml`` — только ID филиалов (адрес и ссылку
   записи профиль локации уже даёт сам);
 * ``config/locations.yaml`` (необязательный файл) — явное соответствие
@@ -41,8 +44,13 @@ STAFF_SHEET_NAME = "Сотрудники"
 STAFF_ID_HEADER = "id сотрудника"
 STAFF_NAME_HEADER = "фио"
 STAFF_POSITION_HEADER = "должность"
+# Необязательные колонки-сужение (запуск 12Б-2): активен / доступен онлайн.
+STAFF_ACTIVE_HEADER = "активен"
+STAFF_ONLINE_HEADER = "доступен для онлайн-записи"
 LOCATIONS_FILE_NAME = "locations.yaml"
 SUSPICIOUS_KEYS = ("token", "secret", "password", "passwd", "пароль")
+_TRUE_TEXTS = {"да", "true", "1", "yes", "активен", "активна", "on", "включен", "включён"}
+_FALSE_TEXTS = {"нет", "false", "0", "no", "уволен", "уволена", "скрыт", "off", "выключен", "выключён"}
 
 
 @dataclass(frozen=True)
@@ -53,6 +61,10 @@ class ExportReference:
     company_ids: tuple[str, ...] = ()
     # (company_id, staff_id) → (имя, должность)
     staff: dict[tuple[str, int], tuple[str, str]] = field(default_factory=dict)
+    # (company_id, staff_id) → (активен, доступен для онлайн-записи); None — нет данных
+    staff_flags: dict[tuple[str, int], tuple[bool | None, bool | None]] = field(
+        default_factory=dict
+    )
     # LOCATION_ID → company_id из необязательного config/locations.yaml
     location_companies: dict[str, str] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
@@ -70,6 +82,16 @@ class ExportReference:
             return None
         return self.staff.get(key)
 
+    def flags_for(
+        self, company_id: str, staff_id: int | str
+    ) -> tuple[bool | None, bool | None] | None:
+        """Признаки сотрудника из экспорта: (активен, доступен онлайн-записи)."""
+        try:
+            key = (str(company_id).strip(), int(staff_id))
+        except (TypeError, ValueError):
+            return None
+        return self.staff_flags.get(key)
+
     def company_for_location(self, location_id: str) -> str:
         """company_id локации из экспортного соответствия (пусто — не задано)."""
         code = str(location_id or "").strip().upper()
@@ -84,13 +106,32 @@ def _normalize_header(value: object) -> str:
     return " ".join(text.lower().replace("ё", "е").split())
 
 
-def _read_staff_sheet(path: Path) -> dict[int, tuple[str, str]]:
-    """Сотрудники из xlsx экспорта: ``staff_id → (имя, должность)``.
+def _cell_flag(value: object) -> bool | None:
+    """Признак из ячейки xlsx: да/true/1 → True, нет/false/0 → False, пусто → None."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in _TRUE_TEXTS:
+        return True
+    if text in _FALSE_TEXTS:
+        return False
+    return None
+
+
+def _read_staff_sheet(
+    path: Path,
+) -> dict[int, tuple[str, str, bool | None, bool | None]]:
+    """Сотрудники из xlsx экспорта: ``staff_id → (имя, должность, активен, онлайн)``.
 
     Строки, где нет id или имени, пропускаются. Контакты (телефон, email) не
-    читаются вообще: для слотов они не нужны.
+    читаются вообще: для слотов они не нужны. Колонки «Активен» и «Доступен
+    для онлайн-записи» необязательны и используются только как сужение.
     """
-    result: dict[int, tuple[str, str]] = {}
+    result: dict[int, tuple[str, str, bool | None, bool | None]] = {}
     workbook = load_workbook(path, read_only=True, data_only=True)
     try:
         sheet = None
@@ -121,6 +162,22 @@ def _read_staff_sheet(path: Path) -> dict[int, tuple[str, str]]:
             ),
             None,
         )
+        active_index = next(
+            (
+                index
+                for index, title in enumerate(titles)
+                if title == STAFF_ACTIVE_HEADER
+            ),
+            None,
+        )
+        online_index = next(
+            (
+                index
+                for index, title in enumerate(titles)
+                if title.startswith(STAFF_ONLINE_HEADER)
+            ),
+            None,
+        )
         for row in rows:
             if id_index >= len(row) or name_index >= len(row):
                 continue
@@ -137,7 +194,17 @@ def _read_staff_sheet(path: Path) -> dict[int, tuple[str, str]]:
             position = ""
             if position_index is not None and position_index < len(row):
                 position = " ".join(str(row[position_index] or "").split())
-            result[staff_id] = (name, position)
+            active = (
+                _cell_flag(row[active_index])
+                if active_index is not None and active_index < len(row)
+                else None
+            )
+            online = (
+                _cell_flag(row[online_index])
+                if online_index is not None and online_index < len(row)
+                else None
+            )
+            result[staff_id] = (name, position, active, online)
     finally:
         workbook.close()
     return result
@@ -249,6 +316,7 @@ def load_export_reference(
 
     warnings: list[str] = []
     staff: dict[tuple[str, int], tuple[str, str]] = {}
+    staff_flags: dict[tuple[str, int], tuple[bool | None, bool | None]] = {}
     company_ids: set[str] = set()
     try:
         for path in sorted(folder.glob("yclients_*_staff_services_price.xlsx")):
@@ -266,7 +334,10 @@ def load_export_reference(
                 )
                 continue
             for staff_id, value in rows.items():
-                staff[(company_id, staff_id)] = value
+                name, position, active, online = value
+                staff[(company_id, staff_id)] = (name, position)
+                if active is not None or online is not None:
+                    staff_flags[(company_id, staff_id)] = (active, online)
     except OSError as exc:
         warnings.append(f"Папка экспорта YClients прочитана частично ({exc}).")
 
@@ -279,6 +350,7 @@ def load_export_reference(
         directory=str(folder),
         company_ids=tuple(sorted(company_ids)),
         staff=staff,
+        staff_flags=staff_flags,
         location_companies=locations,
         warnings=tuple(dict.fromkeys(warnings)),
         loaded=True,
