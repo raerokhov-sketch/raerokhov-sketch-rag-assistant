@@ -17,21 +17,45 @@
 код и короткое сообщение API (очищенные от токенов и ПДн), ``Retry-After``,
 номер запроса и затраченное время; ``--verbose`` печатает имена полей
 объекта сотрудника из ``book_staff`` (только ключи, без значений).
+
+Диагностика (запуск 12Б-3): ``--all-times`` печатает ВСЕ времена каждого
+сотрудника, а не первые три (остальной вывод не меняется). ``--trace``
+проводит те же данные по всему пути до поста и печатает по каждому
+сотруднику числа на каждом этапе: (а) получено от API; (б) после отбрасывания
+прошедших сегодня времён; (в) после границы «сегодня + завтра до 12:00»;
+(г) после лимитов показа на пост и карточку; (д) что реально попадёт в текст
+поста и на карточку. Для каждого отсечённого времени называется правило или
+константа, которая его отсекла. Логика не дублируется: используются те же
+функции, что у бота (``_windows_from_times``, ``clip_morning``,
+``slots_sections``, ``windows_block``, ``card_lines``). Публикации нет, сеть —
+только обычные ``book_staff`` и ``book_times`` (на завтрашнее утро — лишь для
+поста на сегодняшнюю дату). Имена мастеров маскируются, токены не печатаются.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
-from rag_assistant import config
-from rag_assistant.content import yclients_client, yclients_export, yclients_slots
+from rag_assistant import config, schedule
+from rag_assistant.content import (
+    free_slots_display,
+    free_slots_schedule,
+    slots_card,
+    yclients_client,
+    yclients_export,
+    yclients_slots,
+)
 from rag_assistant.knowledge.locations import canonical_location_id
 
 DEFAULT_LOCATION = "TK_BB"
 DEFAULT_LIMIT = 20
 PREVIEW_TIMES = 3
+# «Без лимита» на промежуточном шаге трассы: так видно, что отсекает лимит на
+# мастера (SLOTS_MAX_WINDOWS), а что — лимит на весь пост
+# (SLOTS_MAX_WINDOWS_TOTAL).
+TRACE_NO_LIMIT = 10**6
 
 
 def mask_name(value: str) -> str:
@@ -45,6 +69,94 @@ def mask_name(value: str) -> str:
 def format_minutes(minutes: int) -> str:
     """Минуты от начала суток → «ЧЧ:ММ»."""
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _now() -> datetime:
+    """Текущий момент (UTC); в тестах подменяется фиксированным временем."""
+    return datetime.now(timezone.utc)
+
+
+def _project_today(moment: datetime | None = None) -> date:
+    """Сегодняшняя дата проекта (Europe/Moscow); в тестах подменяется."""
+    from rag_assistant.content.post_source import project_today
+
+    return project_today(moment)
+
+
+class _TraceEntry:
+    """Времена одного сотрудника по этапам пути до поста (трасса)."""
+
+    __slots__ = (
+        "member",
+        "name",
+        "position",
+        "day_api",
+        "day_windows",
+        "morning_api",
+        "morning_windows",
+    )
+
+    def __init__(
+        self,
+        member: yclients_client.StaffMember,
+        *,
+        name: str = "",
+        position: str = "",
+        day_api: tuple[int, ...] = (),
+        day_windows: tuple[schedule.FreeWindow, ...] = (),
+        morning_api: tuple[int, ...] = (),
+        morning_windows: tuple[schedule.FreeWindow, ...] = (),
+    ) -> None:
+        self.member = member
+        self.name = name
+        self.position = position
+        self.day_api = day_api
+        self.day_windows = day_windows
+        self.morning_api = morning_api
+        self.morning_windows = morning_windows
+
+
+def _window_starts(windows) -> tuple[int, ...]:
+    """Времена начала окон (минуты от начала суток)."""
+    return tuple(int(window.start_minute) for window in windows)
+
+
+def _drop_text(values) -> str:
+    """Отсечённые времена «ЧЧ:ММ, ЧЧ:ММ»; «—» — ничего не отсечено."""
+    ordered = sorted({int(value) for value in values})
+    return ", ".join(format_minutes(value) for value in ordered) if ordered else "—"
+
+
+def _row_key(
+    section_key: str, position: str, name: str
+) -> tuple[str, str, str]:
+    """Ключ строки публикации: (секция, должность, имя как в посте)."""
+    shown = (
+        free_slots_schedule._first_name(name)
+        if free_slots_schedule.SLOTS_POST_SHOW_MASTERS
+        else ""
+    )
+    return (section_key, free_slots_display.position_title(position), shown)
+
+
+def _section_rows(sections) -> dict[tuple[str, str, str], tuple[int, ...]]:
+    """Времена начала строк публикации: (секция, должность, имя) → времена."""
+    rows: dict[tuple[str, str, str], tuple[int, ...]] = {}
+    for section in sections:
+        for group in section.groups:
+            for master in group.masters:
+                rows[(section.key, group.title, master.name)] = master.starts
+    return rows
+
+
+def _mask_text(text: str, names) -> str:
+    """Текст поста/карточки с маскированными именами мастеров (как в зонде)."""
+    masked = str(text or "")
+    for full in sorted({str(name) for name in names if name}, key=len, reverse=True):
+        first = free_slots_schedule._first_name(full)
+        if first:
+            masked = masked.replace(first, mask_name(full))
+    return masked
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -72,6 +184,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="напечатать имена полей объекта сотрудника из book_staff",
     )
+    parser.add_argument(
+        "--all-times",
+        action="store_true",
+        help="печатать все времена каждого сотрудника, не только первые три",
+    )
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help=(
+            "показать путь времён до текста поста и карточки по этапам "
+            "(прошедшие, «завтра до 12:00», лимиты показа)"
+        ),
+    )
     return parser
 
 
@@ -91,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
             " в .env — запрос невозможен."
         )
         return 2
+    moment = _now()
     if args.date:
         try:
             day = date.fromisoformat(str(args.date).strip())
@@ -98,9 +224,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Некорректная дата: {args.date!r}. Ожидается ГГГГ-ММ-ДД.")
             return 2
     else:
-        from rag_assistant.content.post_source import project_today
-
-        day = project_today()
+        day = _project_today(moment)
 
     print(f"Локация: {location_id}, филиал: {company_id}, дата: {day:%d.%m.%Y}")
     print(
@@ -152,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             f"(--limit {limit}); по остальным времена не запрашиваются."
         )
     with_times = 0
+    collected: list[tuple[yclients_client.StaffMember, tuple[int, ...]]] = []
     try:
         for index, member in enumerate(candidates[:probe_limit], start=1):
             print(
@@ -163,12 +288,15 @@ def main(argv: list[str] | None = None) -> int:
             times = client.book_times(
                 company_id, member.staff_id, day, service_ids=service_ids
             )
+            collected.append((member, times))
             if times:
                 with_times += 1
-            preview = ", ".join(format_minutes(value) for value in times[:PREVIEW_TIMES])
+            shown = times if args.all_times else times[:PREVIEW_TIMES]
+            preview = ", ".join(format_minutes(value) for value in shown)
+            label = "все" if args.all_times else "первые"
             print(
                 f"     времён: {len(times)}"
-                + (f" · первые: {preview}" if preview else "")
+                + (f" · {label}: {preview}" if preview else "")
             )
     except yclients_client.YClientsError as exc:
         print(f"YClients: запрос времён не выполнен — {exc}")
@@ -187,8 +315,300 @@ def main(argv: list[str] | None = None) -> int:
             "Подсказка: пусто у всех при непустом списке — проверьте "
             "YCLIENTS_SERVICE_IDS_<LOCATION_ID>."
         )
+    if args.trace:
+        trace_post(
+            client=client,
+            company_id=company_id,
+            day=day,
+            service_ids=service_ids,
+            collected=collected,
+            reference=reference,
+            now=moment,
+        )
     return 0
+
+
+def trace_post(
+    *,
+    client: yclients_client.YClientsClient,
+    company_id: str,
+    day: date,
+    service_ids: tuple[int, ...],
+    collected: list[tuple[yclients_client.StaffMember, tuple[int, ...]]],
+    reference: yclients_export.ExportReference | None,
+    now: datetime,
+) -> None:
+    """Путь до поста по этапам теми же функциями, что у бота.
+
+    Сеть — только ``book_times`` на завтрашнее утро (для поста на сегодня);
+    публикации нет, имена мастеров маскируются как в остальном выводе зонда.
+    """
+    today = _project_today(now)
+    morning_day = day + timedelta(days=1) if day == today else None
+    clock = yclients_slots.moscow_clock(now)
+    print("Трасса пути до поста (те же функции, что у бота; публикации нет):")
+    print(
+        "  Лимиты: SLOTS_MAX_WINDOWS={} (на мастера), "
+        "SLOTS_MAX_WINDOWS_TOTAL={} (на пост), MIN_MASTER_WINDOWS={}; "
+        "SLOTS_POST_SHOW_MASTERS={}, MAX_START_TIMES={}.".format(
+            free_slots_display.MAX_WINDOWS,
+            free_slots_display.MAX_WINDOWS_TOTAL,
+            free_slots_display.MIN_MASTER_WINDOWS,
+            "да" if free_slots_schedule.SLOTS_POST_SHOW_MASTERS else "нет",
+            free_slots_schedule.MAX_START_TIMES,
+        )
+    )
+    print(
+        "  Правила: прошедшие сегодня времена (сейчас {} МСК); "
+        "«завтра до 12:00» — MORNING_END_MINUTES={} при "
+        "SLOTS_MIN_SERVICE_MINUTES={}.".format(
+            clock,
+            free_slots_display.MORNING_END_MINUTES,
+            free_slots_display.MIN_SERVICE_MINUTES,
+        )
+    )
+    if morning_day is None:
+        print(
+            f"  Пост на {day:%d.%m.%Y}: только «Сегодня» — завтрашнее утро "
+            "добавляется лишь к посту на сегодняшнюю дату."
+        )
+    else:
+        print(
+            f"  Пост на {day:%d.%m.%Y}: «Сегодня» и «Завтра утром» "
+            f"({morning_day:%d.%m.%Y}); на завтра опрашиваются те же сотрудники."
+        )
+    entries: list[_TraceEntry] = []
+    for member, times in collected:
+        name = yclients_slots._name_for(
+            member, company_id=company_id, reference=reference
+        )
+        position = yclients_slots._position_for(
+            member, company_id=company_id, positions={}, reference=reference
+        )
+        day_windows = yclients_slots._windows_from_times(times, day=day, now=now)
+        morning_api: tuple[int, ...] = ()
+        morning_windows: tuple[schedule.FreeWindow, ...] = ()
+        if morning_day is not None:
+            try:
+                morning_api = client.book_times(
+                    company_id,
+                    member.staff_id,
+                    morning_day,
+                    service_ids=service_ids,
+                )
+            except yclients_client.YClientsError as exc:
+                print(f"  YClients: времена на завтра не получены — {exc}")
+            else:
+                morning_windows = yclients_slots._windows_from_times(
+                    morning_api, day=morning_day, now=now
+                )
+        entries.append(
+            _TraceEntry(
+                member=member,
+                name=name,
+                position=position,
+                day_api=times,
+                day_windows=day_windows,
+                morning_api=morning_api,
+                morning_windows=morning_windows,
+            )
+        )
+    slots = free_slots_schedule.ScheduleSlots(
+        day=day,
+        masters=tuple(
+            schedule.MasterWindows(
+                master=entry.name,
+                windows=entry.day_windows,
+                position=entry.position,
+            )
+            for entry in entries
+            if entry.name and entry.day_windows
+        ),
+        fetched_at=now,
+        source=free_slots_schedule.SOURCE_YCLIENTS,
+    )
+    tomorrow_slots = None
+    if morning_day is not None:
+        tomorrow_slots = free_slots_schedule.ScheduleSlots(
+            day=morning_day,
+            masters=tuple(
+                schedule.MasterWindows(
+                    master=entry.name,
+                    windows=entry.morning_windows,
+                    position=entry.position,
+                )
+                for entry in entries
+                if entry.name and entry.morning_windows
+            ),
+            fetched_at=now,
+            source=free_slots_schedule.SOURCE_YCLIENTS,
+        )
+    # Те же вызовы, что у бота: текст поста и карточка строятся из секций.
+    sections = free_slots_schedule.slots_sections(
+        slots, tomorrow_slots=tomorrow_slots, today=today
+    )
+    # Промежуточный шаг «только лимит на мастера»: лимит на пост отключён,
+    # поэтому видно, какое время отсекает каждый лимит.
+    after_master = free_slots_schedule.slots_sections(
+        slots,
+        tomorrow_slots=tomorrow_slots,
+        today=today,
+        limit_total=TRACE_NO_LIMIT,
+    )
+    final_rows = _section_rows(sections)
+    master_rows = _section_rows(after_master)
+    row_counts: dict[tuple[str, str], int] = {}
+    for entry in entries:
+        if not entry.name:
+            continue
+        key = _row_key(
+            free_slots_display.SECTION_TODAY, entry.position, entry.name
+        )[1:]
+        row_counts[key] = row_counts.get(key, 0) + 1
+    merged_post = not any(
+        group.has_title for section in sections for group in section.groups
+    ) and not free_slots_display.has_master_names(sections)
+    for index, entry in enumerate(entries, start=1):
+        day_starts = _window_starts(entry.day_windows)
+        morning_past = _window_starts(entry.morning_windows)
+        morning_clipped = tuple(
+            window.start_minute
+            for window in entry.morning_windows
+            if free_slots_display.clip_morning(
+                (window.start_minute, window.end_minute)
+            )
+            is not None
+        )
+        dropped_past = {
+            value for value in entry.day_api if value not in set(day_starts)
+        }
+        dropped_past_morning = {
+            value for value in entry.morning_api if value not in set(morning_past)
+        }
+        dropped_morning = set(morning_past) - set(morning_clipped)
+        print(
+            f"  {index}. {mask_name(entry.name)} · "
+            f"{entry.position or 'должность не указана'}"
+        )
+        print(
+            f"     (а) получено от API: "
+            f"{len(entry.day_api) + len(entry.morning_api)} · сегодня "
+            f"{len(entry.day_api)}, завтра {len(entry.morning_api)}"
+        )
+        if dropped_past or dropped_past_morning:
+            past_note = f"прошедшее сегодня время (сейчас {clock} МСК)"
+        else:
+            past_note = "правило не сработало"
+        print(
+            f"     (б) после прошедших сегодня: "
+            f"{len(day_starts) + len(morning_past)} · отсечено: "
+            f"{_drop_text((*dropped_past, *dropped_past_morning))} ({past_note})"
+        )
+        if morning_day is None:
+            print(
+                f"     (в) после границы «сегодня + завтра до 12:00»: "
+                f"{len(day_starts)} · граница не применяется (пост не на сегодня)"
+            )
+        else:
+            print(
+                f"     (в) после границы «сегодня + завтра до 12:00»: "
+                f"{len(day_starts) + len(morning_clipped)} · отсечено: "
+                f"{_drop_text(dropped_morning)} (граница «завтра до 12:00»: "
+                f"MORNING_END_MINUTES={free_slots_display.MORNING_END_MINUTES}, "
+                f"SLOTS_MIN_SERVICE_MINUTES="
+                f"{free_slots_display.MIN_SERVICE_MINUTES})"
+            )
+        if not entry.name:
+            print("     (г) лимиты: сотрудник без имени пропускается (_name_for)")
+            print("     (д) в тексте поста: 0 · на карточке: 0")
+            continue
+        day_key = _row_key(
+            free_slots_display.SECTION_TODAY, entry.position, entry.name
+        )
+        morning_key = _row_key(
+            free_slots_display.SECTION_TOMORROW, entry.position, entry.name
+        )
+        day_before = set(day_starts)
+        morning_before = set(morning_clipped)
+        day_master = set(master_rows.get(day_key, ()))
+        morning_master = set(master_rows.get(morning_key, ()))
+        day_final = set(final_rows.get(day_key, ()))
+        morning_final = set(final_rows.get(morning_key, ()))
+        dropped_by_master = (day_before - day_master) | (
+            morning_before - morning_master
+        )
+        dropped_by_total = (day_master - day_final) | (
+            morning_master - morning_final
+        )
+        final_count = len(day_final) + len(morning_final)
+        shared = row_counts.get((day_key[1], day_key[2]), 0) > 1
+        shared_note = (
+            " · строка общая: имена скрыты или совпадают" if shared else ""
+        )
+        removed = bool(day_master or morning_master) and not final_count
+        removed_note = " · строка мастера убрана целиком" if removed else ""
+        print(
+            f"     (г) после лимитов на пост и карточку: {final_count}"
+            f" · отсечено: {_drop_text(dropped_by_master)} "
+            f"(SLOTS_MAX_WINDOWS={free_slots_display.MAX_WINDOWS} на мастера); "
+            f"{_drop_text(dropped_by_total)} "
+            f"(SLOTS_MAX_WINDOWS_TOTAL="
+            f"{free_slots_display.MAX_WINDOWS_TOTAL} на пост, сначала "
+            f"сокращение до MIN_MASTER_WINDOWS="
+            f"{free_slots_display.MIN_MASTER_WINDOWS})"
+            f"{shared_note}{removed_note}"
+        )
+        if morning_day is None:
+            times_text = f"сегодня: {_drop_text(day_final)}"
+        else:
+            times_text = (
+                f"сегодня: {_drop_text(day_final)}; завтра: "
+                f"{_drop_text(morning_final)}"
+            )
+        post_part = (
+            f"общий список без имён (MAX_START_TIMES="
+            f"{free_slots_schedule.MAX_START_TIMES})"
+            if merged_post
+            else str(final_count)
+        )
+        print(
+            f"     (д) в тексте поста: {post_part} · на карточке: "
+            f"{final_count} · {times_text}"
+        )
+    names = [entry.name for entry in entries if entry.name]
+    post_block = free_slots_schedule.windows_block(
+        slots, tomorrow_slots=tomorrow_slots, today=today
+    )
+    print("  Текст поста (блок окон; имена замаскированы):")
+    for line in (post_block or "—").splitlines():
+        print(f"    {_mask_text(line, names)}")
+    if merged_post:
+        print(
+            "     Замечание: пост — общий список без имён и должностей "
+            f"(MAX_START_TIMES={free_slots_schedule.MAX_START_TIMES}), разбивка "
+            "по сотрудникам в тексте не выводится."
+        )
+    print("  Карточка (строки; имена замаскированы):")
+    for line in slots_card.card_lines(sections) or ("—",):
+        print(f"    {_mask_text(line, names)}")
+    print(
+        "  Показ времён: YClients — каждое время начала как есть "
+        "(«20:00, 21:30»), интервалы не объединяются (build_section "
+        "exact_starts=True). Файл расписания — варианты внутри интервала через "
+        f"SLOTS_STEP_MINUTES={free_slots_display.STEP_MINUTES} (последнее начало "
+        "= конец − SLOTS_MIN_SERVICE_MINUTES="
+        f"{free_slots_display.MIN_SERVICE_MINUTES}, например 14:20 → 17:20 → "
+        "20:20) и MIN_VISIBLE_WINDOW_MINUTES="
+        f"{schedule.MIN_VISIBLE_WINDOW_MINUTES} скрывает короткие окна."
+    )
+    print(
+        "  Карточка строится из тех же секций, что текст поста (те же лимиты); "
+        "render_slots_card сокращает времена только при нехватке места в панели."
+    )
 
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+
