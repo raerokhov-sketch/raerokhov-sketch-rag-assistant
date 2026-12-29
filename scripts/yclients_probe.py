@@ -443,8 +443,22 @@ def compare_services(
         f"  расписание сотрудника: путь {shift.path} · поля: "
         f"{', '.join(shift.fields) or 'нет'}"
     )
+    print(
+        "  поля элементов slots: "
+        f"{', '.join(shift.slot_fields) or 'нет'}"
+    )
+    if shift.working is False:
+        print(
+            "  мастер в этот день не работает (is_working=false): окон нет, "
+            "предупреждение о неизвестном конце смены не нужно."
+        )
+        return
     if shift.end_minutes is None:
         print("  конец смены: в ответе не найдено поле времени окончания.")
+        if shift.structure:
+            print("  структура ответа (типы и ключи, без значений):")
+            for line in shift.structure:
+                print(f"    {line}")
     else:
         print(f"  конец смены: {format_minutes(shift.end_minutes)}")
 
@@ -510,11 +524,15 @@ def trace_post(
         position = yclients_slots._position_for(
             member, company_id=company_id, positions={}, reference=reference
         )
-        day_shift_end = yclients_slots._shift_end_for(
+        day_shift = yclients_slots._master_shift(
             client, company_id, member.staff_id, day
         )
-        day_windows = yclients_slots._windows_from_times(
-            times, day=day, now=now, shift_end=day_shift_end
+        day_windows = (
+            ()
+            if day_shift.not_working
+            else yclients_slots._windows_from_times(
+                times, day=day, now=now, shift_end=day_shift.end_minutes
+            )
         )
         morning_api: tuple[int, ...] = ()
         morning_windows: tuple[schedule.FreeWindow, ...] = ()
@@ -529,11 +547,18 @@ def trace_post(
             except yclients_client.YClientsError as exc:
                 print(f"  YClients: времена на завтра не получены — {exc}")
             else:
-                morning_shift_end = yclients_slots._shift_end_for(
+                morning_shift = yclients_slots._master_shift(
                     client, company_id, member.staff_id, morning_day
                 )
-                morning_windows = yclients_slots._windows_from_times(
-                    morning_api, day=morning_day, now=now, shift_end=morning_shift_end
+                morning_windows = (
+                    ()
+                    if morning_shift.not_working
+                    else yclients_slots._windows_from_times(
+                        morning_api,
+                        day=morning_day,
+                        now=now,
+                        shift_end=morning_shift.end_minutes,
+                    )
                 )
         entries.append(
             _TraceEntry(

@@ -79,7 +79,23 @@ WORKING_TODAY_FLAGS = (
 SHIFT_START_KEYS = ("time_start", "start_time", "start", "time_from", "from")
 SHIFT_END_KEYS = ("time_end", "end_time", "end", "time_to", "to")
 SHIFT_DATE_KEYS = ("date", "day", "dt")
-SHIFT_NESTED_KEYS = ("intervals", "shifts", "schedule", "times", "items")
+# Запуск 12Б-7: живой ответ schedule — поля date, is_working и коллекция slots.
+SHIFT_NESTED_KEYS = (
+    "slots",
+    "intervals",
+    "shifts",
+    "schedule",
+    "times",
+    "items",
+)
+SHIFT_WORKING_KEYS = ("is_working", "working", "is_work_day", "workday", "is_workday")
+# Метка в списке полей элементов коллекций, когда элемент — строка времени.
+SHIFT_SLOT_TEXT_MARK = "<строка времени>"
+# Ограничения описания структуры ответа (для отчёта зонда): только типы и ключи.
+STRUCTURE_MAX_DEPTH = 3
+STRUCTURE_MAX_KEYS = 12
+STRUCTURE_MAX_LINES = 24
+STRUCTURE_KEY_MAX = 40
 # Виды ошибок, по которым бот решает «данные не получены».
 ERROR_KIND_TITLES = {
     "rate_limit": "лимит запросов",
@@ -185,11 +201,16 @@ class StaffMember:
 
 @dataclass(frozen=True)
 class StaffShift:
-    """Рабочие часы сотрудника на дату (запуск 12Б-6, конец смены мастера).
+    """Рабочие часы сотрудника на дату (запуск 12Б-6/12Б-7, конец смены мастера).
 
     ``start_minutes``/``end_minutes`` — минуты от начала суток из расписания
-    YClients (``None`` — поле не найдено). ``fields`` — имена полей ответа
-    (для отчёта зонда), ``path`` — запрошенный путь.
+    YClients (``None`` — поле не найдено). ``fields`` — имена полей ответа,
+    ``slot_fields`` — имена полей элементов коллекций интервалов (``slots`` и
+    другие; для строковых времён — метка ``<строка времени>``), ``working`` —
+    признак ``is_working`` (``False`` — мастер в этот день не работает: окон
+    нет, и это не «неизвестный конец смены»), ``structure`` — описание
+    структуры ответа (типы и ключи без значений, только если конец смены не
+    найден), ``path`` — запрошенный путь.
     """
 
     day: date
@@ -197,6 +218,9 @@ class StaffShift:
     end_minutes: int | None = None
     fields: tuple[str, ...] = ()
     path: str = ""
+    slot_fields: tuple[str, ...] = ()
+    working: bool | None = None
+    structure: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -425,18 +449,22 @@ def parse_time_minutes(value: object) -> int | None:
     return total if 0 <= total <= 24 * 60 else None
 
 
+def _time_value(value: object) -> int | None:
+    """Минуты времени из значения: «10:00» или «2026-12-29 10:00»."""
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    if " " in text or "T" in text:
+        text = text.replace("T", " ").split(" ")[-1]
+    return parse_time_minutes(text)
+
+
 def _shift_time(item: dict, keys: tuple[str, ...]) -> int | None:
     """Минуты времени из полей записи расписания («10:00» или «2026-12-28 10:00»)."""
     for key in keys:
         if key not in item:
             continue
-        value = item[key]
-        if value in (None, ""):
-            continue
-        text = str(value).strip()
-        if " " in text or "T" in text:
-            text = text.replace("T", " ").split(" ")[-1]
-        minutes = parse_time_minutes(text)
+        minutes = _time_value(item[key])
         if minutes is not None:
             return minutes
     return None
@@ -455,56 +483,176 @@ def _shift_date(item: dict) -> date | None:
     return None
 
 
-def _shift_items(value: object, depth: int = 0) -> list[dict]:
-    """Записи расписания из ответа API: вложенные списки обходятся (до 3 уровней)."""
-    if depth > 3:
-        return []
+def _truthy_flag(value: object) -> bool | None:
+    """Флаг API (true/false, 1/0, «да»/«нет»); None — значение не распознано."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "да"}:
+        return True
+    if text in {"0", "false", "no", "нет"}:
+        return False
+    return None
+
+
+def _shift_working(item: dict) -> bool | None:
+    """Признак ``is_working`` записи расписания (None — поля нет)."""
+    for key in SHIFT_WORKING_KEYS:
+        if key in item and item[key] is not None:
+            flag = _truthy_flag(item[key])
+            if flag is not None:
+                return flag
+    return None
+
+
+def _shift_days(value: object) -> list[dict]:
+    """Записи дней из ``data`` ответа расписания (список или один объект)."""
+    days: list[dict] = []
     if isinstance(value, list):
-        result: list[dict] = []
         for item in value:
-            result.extend(_shift_items(item, depth + 1))
-        return result
+            if isinstance(item, dict):
+                days.append(item)
+    elif isinstance(value, dict):
+        days.append(value)
+    return days
+
+
+def _interval_entries(item: dict, *, depth: int = 0) -> list[object]:
+    """Элементы коллекций интервалов дня (``slots`` и другие, до 3 уровней).
+
+    Элемент коллекции может быть словарём (поля начала/конца) или строкой
+    времени; вложенные коллекции обходятся рекурсивно.
+    """
+    found: list[object] = []
+    if depth > 2:
+        return found
+    for key in SHIFT_NESTED_KEYS:
+        nested = item.get(key)
+        if isinstance(nested, list):
+            for value in nested:
+                found.append(value)
+                if isinstance(value, dict):
+                    found.extend(_interval_entries(value, depth=depth + 1))
+        elif isinstance(nested, dict) and nested:
+            found.append(nested)
+            found.extend(_interval_entries(nested, depth=depth + 1))
+    return found
+
+
+def _entry_bounds(entry: object) -> tuple[int | None, int | None]:
+    """Границы интервала: словарь полей начала/конца или строка времени.
+
+    Одиночная строка времени считается границей смены: она попадает и в
+    начало, и в конец, поэтому конец смены = самый поздний найденный конец.
+    """
+    if isinstance(entry, dict):
+        return (
+            _shift_time(entry, SHIFT_START_KEYS),
+            _shift_time(entry, SHIFT_END_KEYS),
+        )
+    minutes = _time_value(entry)
+    if minutes is None:
+        return None, None
+    return minutes, minutes
+
+
+def _describe_into(value: object, path: str, depth: int, lines: list[str]) -> None:
+    """Добавляет в ``lines`` тип и ключи значения (без самих значений)."""
+    if len(lines) >= STRUCTURE_MAX_LINES:
+        return
     if isinstance(value, dict):
-        for key in SHIFT_NESTED_KEYS:
-            nested = value.get(key)
-            if isinstance(nested, (list, dict)) and nested:
-                return _shift_items(nested, depth + 1)
-        return [value]
-    return []
+        keys = sorted(str(key)[:STRUCTURE_KEY_MAX] for key in value.keys())
+        lines.append(
+            f"{path}: dict, поля: {', '.join(keys[:STRUCTURE_MAX_KEYS]) or 'нет'}"
+        )
+        if depth >= STRUCTURE_MAX_DEPTH:
+            return
+        ordered = sorted(value.keys(), key=str)[:STRUCTURE_MAX_KEYS]
+        for key in ordered:
+            _describe_into(value[key], f"{path}.{key}", depth + 1, lines)
+    elif isinstance(value, list):
+        lines.append(f"{path}: list, элементов: {len(value)}")
+        if depth >= STRUCTURE_MAX_DEPTH or not value:
+            return
+        _describe_into(value[0], f"{path}[0]", depth + 1, lines)
+    else:
+        lines.append(f"{path}: {type(value).__name__}")
 
 
-def parse_staff_shift(
-    payload: object, *, day: date
-) -> tuple[int | None, int | None, tuple[str, ...]]:
-    """Ответ расписания сотрудника → (начало, конец смены, имена полей).
+def describe_payload_structure(payload: object) -> tuple[str, ...]:
+    """Структура ответа API: пути, типы и ключи без значений (для зонда).
 
-    Запуск 12Б-6: из записей, относящихся к ``day`` (если дата в записи есть),
-    берётся самый ранний старт и самый поздний конец смены. Поля ищутся по
-    известным именам (``time_end``/``end_time``/``end`` и т.п.); значение
-    времени может быть полной датой-временем. Персональные данные ответа не
-    читаются и не возвращаются.
+    Значения не печатаются никогда — только типы контейнеров и имена полей:
+    по отчёту видно, в какой коллекции лежат часы смены (например,
+    ``data[0].slots[0]: dict, поля: from, to``), и что не распознано.
+    """
+    lines: list[str] = []
+    _describe_into(payload, "data", 0, lines)
+    return tuple(lines)
+
+
+def parse_staff_shift(payload: object, *, day: date, path: str = "") -> StaffShift:
+    """Ответ расписания сотрудника → ``StaffShift`` (часы смены и работа).
+
+    Запуск 12Б-6/12Б-7: из записей дня берётся самый ранний старт и самый
+    поздний конец смены. Интервалы ищутся и в самой записи дня
+    (``time_start``/``time_end``), и в коллекциях ``slots``/``intervals``/... —
+    их элементы могут быть словарями (``from``/``to``, ``time_start``/
+    ``time_end`` и т. п.) или строками времени («10:00», «2026-12-29 10:00»).
+    ``is_working = false`` означает, что мастер в этот день не работает: окон
+    нет, и это не «неизвестный конец смены». Если конец смены всё равно не
+    найден, заполняется ``structure`` (типы и ключи без значений).
+    Персональные данные ответа не читаются и не возвращаются.
     """
     if not isinstance(payload, dict):
-        return None, None, ()
-    items = _shift_items(payload.get("data"))
+        return StaffShift(
+            day=day, path=path, structure=describe_payload_structure(payload)
+        )
     fields: set[str] = set()
+    slot_fields: set[str] = set()
     starts: list[int] = []
     ends: list[int] = []
-    for item in items:
-        fields.update(str(key) for key in item.keys())
-        item_day = _shift_date(item)
+    working: bool | None = None
+    for day_item in _shift_days(payload.get("data")):
+        fields.update(str(key) for key in day_item.keys())
+        item_day = _shift_date(day_item)
         if item_day is not None and item_day != day:
             continue
-        start = _shift_time(item, SHIFT_START_KEYS)
-        end = _shift_time(item, SHIFT_END_KEYS)
+        day_working = _shift_working(day_item)
+        if working is None and day_working is not None:
+            working = day_working
+        start, end = _entry_bounds(day_item)
         if start is not None:
             starts.append(start)
         if end is not None:
             ends.append(end)
-    return (
-        min(starts) if starts else None,
-        max(ends) if ends else None,
-        tuple(sorted(fields)),
+        for entry in _interval_entries(day_item):
+            if isinstance(entry, dict):
+                slot_fields.update(str(key) for key in entry.keys())
+            else:
+                slot_fields.add(SHIFT_SLOT_TEXT_MARK)
+            entry_start, entry_end = _entry_bounds(entry)
+            if entry_start is not None:
+                starts.append(entry_start)
+            if entry_end is not None:
+                ends.append(entry_end)
+    end_minutes = max(ends) if ends else None
+    structure: tuple[str, ...] = ()
+    if end_minutes is None and working is not False:
+        structure = describe_payload_structure(payload)
+    return StaffShift(
+        day=day,
+        start_minutes=min(starts) if starts else None,
+        end_minutes=end_minutes,
+        fields=tuple(sorted(fields)),
+        path=path,
+        slot_fields=tuple(sorted(slot_fields)),
+        working=working,
+        structure=structure,
     )
 
 
@@ -949,6 +1097,11 @@ class YClientsClient:
         company_id, staff_id и дату) и диагностика ошибок, что у ``book_times``.
         Без ``YCLIENTS_USER_TOKEN`` метод не вызывается (``None``): конец смены
         тогда неизвестен. Ошибки сети и API не скрываются.
+
+        Запуск 12Б-7: живой ответ содержит поля ``date``, ``is_working`` и
+        коллекцию ``slots`` — часы смены берутся из неё (элементы-словари с
+        ``from``/``to`` и подобными полями или строки времени); при
+        ``is_working = false`` мастер в этот день не работает (окон нет).
         """
         if not self._user_token:
             return None
@@ -959,14 +1112,7 @@ class YClientsClient:
             end=day.isoformat(),
         )
         payload = self.get_json(path)
-        start_minutes, end_minutes, fields = parse_staff_shift(payload, day=day)
-        return StaffShift(
-            day=day,
-            start_minutes=start_minutes,
-            end_minutes=end_minutes,
-            fields=fields,
-            path=path,
-        )
+        return parse_staff_shift(payload, day=day, path=path)
 
     def positions(self, company_id: str) -> dict[int, str]:
         """Справочник должностей ``position_id → title`` (пусто — недоступен)."""

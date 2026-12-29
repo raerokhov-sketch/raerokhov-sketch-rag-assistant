@@ -378,17 +378,38 @@ def _windows_from_times(
     return tuple(windows)
 
 
-def _shift_end_for(
+@dataclass(frozen=True)
+class _MasterShift:
+    """Расписание мастера на дату: работает ли он и до скольки (запуск 12Б-7).
+
+    ``works = False`` — в расписании YClients ``is_working = false``: мастер в
+    этот день не работает, окон нет и предупреждение «конец смены не определён»
+    не нужно. ``end_minutes = None`` при ``works`` не ``False`` — конец смены
+    определить нельзя (запасной вариант: последнее время сетки скрывается).
+    """
+
+    works: bool | None = None
+    end_minutes: int | None = None
+
+    @property
+    def not_working(self) -> bool:
+        """Мастер в этот день не работает (``is_working = false``)."""
+        return self.works is False
+
+
+def _master_shift(
     client: client_module.YClientsClient,
     company_id: str,
     staff_id: int,
     day: date,
-) -> int | None:
-    """Конец смены мастера на дату (минуты) или ``None`` — определить нельзя.
+) -> _MasterShift:
+    """Расписание мастера на дату: работает ли и до скольки (12Б-6/12Б-7).
 
-    Запуск 12Б-6: расписание сотрудника (``/schedule/{company_id}/{staff_id}/
-    {start}/{end}``). Любая ошибка (нет user-токена, сеть, 404, пустой ответ)
-    не скрывается от лога, но и не роняет сбор окон: конец смены считается
+    Расписание сотрудника (``/schedule/{company_id}/{staff_id}/{start}/{end}``):
+    ``is_working = false`` — мастер в этот день не работает (окон нет, это не
+    «неизвестный конец смены»); иначе конец смены — самый поздний конец среди
+    ``slots``. Любая ошибка (нет user-токена, сеть, 404, пустой ответ) не
+    скрывается от лога, но и не роняет сбор окон: конец смены считается
     неизвестным, и для мастера скрывается последнее время сетки.
     """
     try:
@@ -401,18 +422,35 @@ def _shift_end_for(
             exc.kind,
             exc,
         )
-        return None
+        return _MasterShift()
     if shift is None:
-        return None
+        return _MasterShift()
+    if shift.working is False:
+        return _MasterShift(works=False, end_minutes=None)
     if shift.end_minutes is None:
         logger.warning(
             "YClients: в расписании сотрудника id=%s на %s нет времени конца "
-            "смены (поля: %s).",
+            "смены (поля: %s; поля элементов слотов: %s).",
             staff_id,
             day.isoformat(),
             ", ".join(shift.fields) or "нет",
+            ", ".join(shift.slot_fields) or "нет",
         )
-    return shift.end_minutes
+    return _MasterShift(works=shift.working, end_minutes=shift.end_minutes)
+
+
+def _shift_end_for(
+    client: client_module.YClientsClient,
+    company_id: str,
+    staff_id: int,
+    day: date,
+) -> int | None:
+    """Конец смены мастера на дату (минуты) или ``None`` — определить нельзя.
+
+    Обёртка над ``_master_shift`` для зонда и трассы: неработающий мастер тоже
+    даёт ``None`` (окон нет).
+    """
+    return _master_shift(client, company_id, staff_id, day).end_minutes
 
 
 def collect_yclients_day(
@@ -513,7 +551,18 @@ def collect_yclients_day(
                 "YClients: сотрудник id=%s без имени — пропущен.", staff.staff_id
             )
             continue
-        shift_end = _shift_end_for(active_client, company_id, staff.staff_id, day)
+        shift_info = _master_shift(active_client, company_id, staff.staff_id, day)
+        if shift_info.not_working:
+            # Запуск 12Б-7: is_working = false — мастер в этот день не работает:
+            # окон нет и предупреждение «конец смены не определён» не нужно.
+            logger.info(
+                "YClients: мастер id=%s на %s не работает (is_working=false) — "
+                "пропущен.",
+                staff.staff_id,
+                day.isoformat(),
+            )
+            continue
+        shift_end = shift_info.end_minutes
         _allowed, unknown_last = _allowed_starts(times, shift_end=shift_end)
         if unknown_last:
             shift_unknown.append(name)
