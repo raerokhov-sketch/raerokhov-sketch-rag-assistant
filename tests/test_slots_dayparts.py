@@ -214,12 +214,16 @@ def _clocks_of(values) -> list[str]:
 
 
 def test_master_with_long_day_gets_times_from_all_dayparts():
-    """10:00…21:00 шагом 30 минут → 4 времени из утра, дня и вечера."""
+    """10:00…21:00 шагом 30 минут → 4 времени из утра, дня и вечера.
+
+    Запуск 12Б-6: самое раннее время больше не сохраняется автоматически —
+    утреннее время ближайшее к 11:00, дневное к 14:30, вечернее к 18:30.
+    """
     day = _clocks_of(range(10 * 60, 21 * 60 + 1, 30))
 
     picked = _spread(*day)
 
-    assert _clocks(picked) == ["10:00", "13:30", "19:00", "21:00"]
+    assert _clocks(picked) == ["11:00", "14:30", "18:30", "21:00"]
     assert len(picked) == 4
     assert list(picked) == sorted(picked)
     assert any(value < 12 * 60 for value in picked), "утро"
@@ -246,12 +250,16 @@ def test_dense_morning_master_keeps_three_times():
 
 
 def test_evening_only_master_has_no_close_duplicates():
-    """Только вечер: равномерно по вечеру, без времён ближе 60 минут."""
+    """Только вечер: якорь вечера 18:30, затем 20:00 — без времён ближе 60 минут.
+
+    Запуск 12Б-6: раньше показывались 18:00, 19:00, 20:00; теперь вечернее
+    время выбирается ближайшим к 18:30, а остальные — с шагом не меньше 60.
+    """
     evening = _clocks_of(range(18 * 60, 20 * 60 + 1, 30))
 
     picked = _spread(*evening)
 
-    assert _clocks(picked) == ["18:00", "19:00", "20:00"]
+    assert _clocks(picked) == ["18:30", "20:00"]
     gaps = [right - left for left, right in zip(picked, picked[1:])]
     assert min(gaps) >= display.PICK_GAP_RELAXED_MINUTES
     assert all(value >= display.DAY_END_MINUTES for value in picked)
@@ -264,8 +272,10 @@ def test_gap_ninety_minutes_then_relaxed_to_sixty():
     spread = _spread(*wide)
 
     gaps = [right - left for left, right in zip(spread, spread[1:])]
-    assert _clocks(spread) == ["10:00", "12:00", "13:30", "16:00"]
-    assert min(gaps) >= display.PICK_GAP_MINUTES
+    # Запуск 12Б-6: якоря 11:00 и 14:30 дают пару с шагом 60 минут — до 90
+    # минут не хватает, поэтому шаг смягчён до PICK_GAP_RELAXED_MINUTES.
+    assert _clocks(spread) == ["10:00", "11:00", "14:30", "16:00"]
+    assert min(gaps) == display.PICK_GAP_RELAXED_MINUTES
 
     # Короткий день: 4 времени с шагом 90 минут не набрать — смягчение до 60.
     narrow = _clocks_of(range(10 * 60, 13 * 60 + 1, 30))
@@ -283,7 +293,7 @@ def test_close_and_past_are_applied_before_pick():
     picked = _spread(*day)
 
     assert max(picked) <= CLOSE_MINUTES - display.MIN_SERVICE_MINUTES
-    assert _clocks(picked) == ["10:00", "13:30", "19:00", "21:00"]
+    assert _clocks(picked) == ["11:00", "14:30", "18:30", "21:00"]
     assert "21:30" not in _clocks(picked) and "22:00" not in _clocks(picked)
 
     # Прошедшее: в 13:10 доступно только время с 13:30.
@@ -308,7 +318,7 @@ def test_close_and_past_are_applied_before_pick():
     )
 
     starts = section.groups[0].masters[0].starts
-    assert _clocks(starts) == ["13:30", "16:00", "19:00", "21:00"]
+    assert _clocks(starts) == ["14:30", "16:00", "18:30", "21:00"]
     assert starts[0] > now.hour * 60 + now.minute
 
 
@@ -560,7 +570,16 @@ def test_story_and_card_expectation_survive_dayparts():
     )
     expectation = slots_card.slots_expectation(card_sections)
     assert expectation.names == ("Карина", "Людмила", "Марина")
-    assert set(expectation.times) <= {"10:00", "13:00", "19:00", "21:00"}
+    # Запуск 12Б-6: якоря 11:00 / 14:30 / 18:30 и разведение мастеров одной
+    # должности дают в карточке времена 10:00, 11:00, 13:00, 15:00, 17:00, 19:00.
+    assert set(expectation.times) == {
+        "10:00",
+        "11:00",
+        "13:00",
+        "15:00",
+        "17:00",
+        "19:00",
+    }
     assert "10:00" in expectation.times and "19:00" in expectation.times
     assert all(line for line in expectation.lines)
 

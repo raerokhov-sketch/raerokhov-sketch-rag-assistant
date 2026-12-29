@@ -86,6 +86,20 @@ SLOTS_STEP_MINUTES = int(os.getenv("SLOTS_STEP_MINUTES", "180") or "180")
 SLOTS_MIN_SERVICE_MINUTES = int(
     os.getenv("SLOTS_MIN_SERVICE_MINUTES", "60") or "60"
 )
+# Запуск 12Б-6: минимальное свободное окно после времени начала записи
+# (стрижка 30 минут — норма) и отступ от текущего времени для сегодняшней
+# даты (начала не раньше «сейчас по МСК + 60 минут»). Значения по умолчанию —
+# 30 и 60; для других дат отступ не применяется.
+DEFAULT_SLOTS_MIN_GAP_MINUTES = 30
+DEFAULT_SLOTS_LEAD_MINUTES = 60
+SLOTS_MIN_GAP_MINUTES = int(
+    os.getenv("SLOTS_MIN_GAP_MINUTES", str(DEFAULT_SLOTS_MIN_GAP_MINUTES))
+    or str(DEFAULT_SLOTS_MIN_GAP_MINUTES)
+)
+SLOTS_LEAD_MINUTES = int(
+    os.getenv("SLOTS_LEAD_MINUTES", str(DEFAULT_SLOTS_LEAD_MINUTES))
+    or str(DEFAULT_SLOTS_LEAD_MINUTES)
+)
 SLOTS_MAX_WINDOWS = int(os.getenv("SLOTS_MAX_WINDOWS", "4") or "4")
 SLOTS_MAX_WINDOWS_TOTAL = int(
     os.getenv("SLOTS_MAX_WINDOWS_TOTAL", "8") or "8"

@@ -80,6 +80,16 @@ class FakeTransport:
             item = queue[0] if len(queue) == 1 else queue.pop(0)
         elif self.default is not None:
             item = self.default
+        elif path.startswith("/schedule"):
+            # Запуск 12Б-6: расписание сотрудника (конец смены мастера).
+            # По умолчанию смена до 22:00 — как часы работы салона.
+            return FakeResponse(
+                200,
+                {
+                    "success": True,
+                    "data": [{"time_start": "10:00", "time_end": "22:00"}],
+                },
+            )
         if item is None:
             raise AssertionError(f"нет заготовленного ответа для {path}")
         if isinstance(item, Exception):
@@ -593,7 +603,9 @@ def test_tomorrow_morning_boundary_is_kept(monkeypatch):
     transport = FakeTransport(
         {
             "/book_staff": [staff_payload((11, "Карина", "Мастер", True))],
-            "/book_times": [times_payload("10:00", "11:00", "11:30", "12:00")],
+            "/book_times": [
+                times_payload("10:00", "11:00", "11:30", "12:00", "12:30")
+            ],
         }
     )
     client = make_client(transport)
@@ -614,9 +626,13 @@ def test_tomorrow_morning_boundary_is_kept(monkeypatch):
 
     assert "Завтра утром" in text
     morning = text.split("Завтра утром", 1)[1]
+    # Запуск 12Б-6: «завтра до 12:00» — это «начало ≤ 12:00»: 11:30 и 12:00
+    # допустимы (после каждого минимум 30 минут до следующего времени сетки и
+    # конец смены 22:00), а 12:30 — уже позже границы утра.
     assert "11:00" in morning
-    assert "11:30" not in morning
-    assert "12:00" not in morning
+    assert "11:30" in morning
+    assert "12:00" in morning
+    assert "12:30" not in morning
 
 
 def test_tokens_and_personal_data_stay_out_of_logs_and_messages(

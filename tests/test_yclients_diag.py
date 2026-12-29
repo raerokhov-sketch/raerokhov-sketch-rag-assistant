@@ -70,6 +70,16 @@ class FakeTransport:
             item = queue[0] if len(queue) == 1 else queue.pop(0)
         elif self.default is not None:
             item = self.default
+        elif path.startswith("/schedule"):
+            # Запуск 12Б-6: расписание сотрудника (конец смены мастера).
+            # По умолчанию смена до 22:00 — как часы работы салона.
+            return FakeResponse(
+                200,
+                {
+                    "success": True,
+                    "data": [{"time_start": "10:00", "time_end": "22:00"}],
+                },
+            )
         if item is None:
             raise AssertionError(f"нет заготовленного ответа для {path}")
         if isinstance(item, Exception):
@@ -261,25 +271,29 @@ def test_trace_shows_stages_limits_and_masked_post(
     assert "MIN_MASTER_WINDOWS=2" in output
     assert "MORNING_END_MINUTES=720" in output
     assert "SLOTS_MIN_SERVICE_MINUTES=60" in output
+    assert "SLOTS_LEAD_MINUTES=60" in output
+    assert "SLOTS_MIN_GAP_MINUTES=30" in output
 
     assert "(а) получено от API: 9 · сегодня 5, завтра 4" in karina
     assert (
         "(б) после прошедших сегодня: 8 · отсечено: 09:00 "
         "(прошедшее сегодня время (сейчас 09:45 МСК))"
     ) in karina
+    # Запуск 12Б-6: «завтра до 12:00» — это «начало ≤ 12:00», поэтому все
+    # завтрашние времена (10:00, 11:00, 11:30, 12:00) остаются.
     assert (
-        "(в) после границы «сегодня + завтра до 12:00»: 6 · "
-        "отсечено: 11:30, 12:00 (граница «завтра до 12:00»: "
+        "(в) после границы «сегодня + завтра до 12:00»: 8 · "
+        "отсечено: — (граница «завтра до 12:00»: "
         "MORNING_END_MINUTES=720, SLOTS_MIN_SERVICE_MINUTES=60)"
     ) in karina
     assert (
-        "(г) после лимитов на пост и карточку: 4 · отсечено: — "
-        "(SLOTS_MAX_WINDOWS=4 на мастера); 11:00, 12:00 "
+        "(г) после лимитов на пост и карточку: 6 · отсечено: 10:00 "
+        "(SLOTS_MAX_WINDOWS=4 на мастера); 12:00 "
         "(SLOTS_MAX_WINDOWS_TOTAL=8 на пост"
     ) in karina
     assert (
-        "(д) в тексте поста: 4 · на карточке: 4 · "
-        "сегодня: 10:00, 13:00; завтра: 10:00, 11:00"
+        "(д) в тексте поста: 6 · на карточке: 6 · "
+        "сегодня: 11:00, 13:00; завтра: 10:00, 11:00, 11:30, 12:00"
     ) in karina
 
     assert "(а) получено от API: 8 · сегодня 6, завтра 2" in lyudmila
@@ -287,15 +301,17 @@ def test_trace_shows_stages_limits_and_masked_post(
         "(б) после прошедших сегодня: 8 · отсечено: — (правило не сработало)"
     ) in lyudmila
     assert (
-        "(в) после границы «сегодня + завтра до 12:00»: 7 · отсечено: 12:00"
+        "(в) после границы «сегодня + завтра до 12:00»: 8 · отсечено: — "
+        "(граница «завтра до 12:00»: MORNING_END_MINUTES=720, "
+        "SLOTS_MIN_SERVICE_MINUTES=60)"
     ) in lyudmila
     assert (
-        "отсечено: 11:00, 14:00 (SLOTS_MAX_WINDOWS=4 на мастера); "
+        "отсечено: 10:00, 13:00 (SLOTS_MAX_WINDOWS=4 на мастера); "
         "12:00 (SLOTS_MAX_WINDOWS_TOTAL=8"
     ) in lyudmila
     assert (
-        "(д) в тексте поста: 4 · на карточке: 4 · "
-        "сегодня: 10:00, 13:00, 15:00; завтра: 10:30"
+        "(д) в тексте поста: 5 · на карточке: 5 · "
+        "сегодня: 11:00, 14:00, 15:00; завтра: 10:30, 12:00"
     ) in lyudmila
 
     assert "(а) получено от API: 4 · сегодня 4, завтра 0" in marina
@@ -309,20 +325,20 @@ def test_trace_shows_stages_limits_and_masked_post(
     ) in marina
 
     # Текст поста и карточка: времена начала как есть, имена замаскированы.
-    assert "Кар***: 10:00, 13:00" in output
-    assert "Люд***: 10:00, 13:00, 15:00" in output
+    assert "Кар***: 11:00, 13:00" in output
+    assert "Люд***: 11:00, 14:00, 15:00" in output
     assert "Мар***: 16:00, 18:00, 19:00" in output
     assert "Завтра утром, 25 декабря:" in output
-    assert "Кар***: 10:00, 11:00" in output
-    assert "Люд***: 10:30" in output
+    assert "Кар***: 10:00, 11:00, 11:30, 12:00" in output
+    assert "Люд***: 10:30, 12:00" in output
     assert "Свободные окошки" in output
     for name in ("Карина", "Людмила", "Марина"):
         assert name not in output, "имена мастеров маскируются"
     assert PARTNER_TOKEN not in output and USER_TOKEN not in output
     assert all(
-        path.startswith(("/book_staff", "/book_times"))
+        path.startswith(("/book_staff", "/book_times", "/schedule"))
         for path in transport.paths
-    ), "сеть — только обычные book_staff и book_times"
+    ), "сеть — только book_staff, book_times и расписание сотрудника"
     assert len(transport.times_paths()) == 6, "3 сотрудника: сегодня и завтра"
 
 

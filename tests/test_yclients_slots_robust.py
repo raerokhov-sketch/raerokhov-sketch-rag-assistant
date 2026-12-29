@@ -76,6 +76,16 @@ class FakeTransport:
             item = queue[0] if len(queue) == 1 else queue.pop(0)
         elif self.default is not None:
             item = self.default
+        elif path.startswith("/schedule"):
+            # Запуск 12Б-6: расписание сотрудника (конец смены мастера).
+            # По умолчанию смена до 22:00 — как часы работы салона.
+            return FakeResponse(
+                200,
+                {
+                    "success": True,
+                    "data": [{"time_start": "10:00", "time_end": "22:00"}],
+                },
+            )
         if item is None:
             raise AssertionError(f"нет заготовленного ответа для {path}")
         if isinstance(item, Exception):
@@ -362,7 +372,10 @@ def test_incomplete_result_is_not_published_and_file_is_used(monkeypatch):
 
 def test_total_time_budget_marks_result_incomplete(monkeypatch):
     configure_yclients(monkeypatch)
-    monkeypatch.setenv("YCLIENTS_TOTAL_TIMEOUT_SECONDS", "5")
+    # Запуск 12Б-6: на сотрудника приходится два запроса (book_times и
+    # расписание /schedule), поэтому бюджет 8 секунд покрывает ровно двух
+    # сотрудников из трёх (по 3 секунды на запрос) — третий не опрашивается.
+    monkeypatch.setenv("YCLIENTS_TOTAL_TIMEOUT_SECONDS", "8")
     state = {"now": 0.0}
 
     def advance(_url: str) -> None:

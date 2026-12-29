@@ -88,6 +88,16 @@ class FakeTransport:
             item = queue[0] if len(queue) == 1 else queue.pop(0)
         elif self.default is not None:
             item = self.default
+        elif path.startswith("/schedule"):
+            # Запуск 12Б-6: расписание сотрудника (конец смены мастера).
+            # По умолчанию смена до 22:00 — как часы работы салона.
+            return FakeResponse(
+                200,
+                {
+                    "success": True,
+                    "data": [{"time_start": "10:00", "time_end": "22:00"}],
+                },
+            )
         if item is None:
             raise AssertionError(f"нет заготовленного ответа для {path}")
         if isinstance(item, Exception):
@@ -409,12 +419,13 @@ def test_selection_under_limit_spreads_and_keeps_allowed_edges():
         close_minutes=22 * 60,
     )
     picks = limited.groups[0].masters[0].starts
-    # Не «первое и последнее»: 4 равномерные точки, порядок по возрастанию,
-    # самое раннее и самое позднее допустимые сохранены.
-    assert picks == (600, 690, 810, 900)
+    # Не «первое и последнее»: запуск 12Б-6 выбирает ближайшее к 11:00 утреннее
+    # (11:00), ближайшее к 14:30 дневное (14:30) и добирает остальные с шагом
+    # не меньше 60 минут — самое раннее время больше не сохраняется.
+    assert picks == (600, 660, 810, 870)
     assert list(picks) == sorted(picks)
     assert picks[0] == min(value for value, _ in starts)
-    assert picks[-1] == max(value for value, _ in starts)
+    assert picks[-1] <= max(value for value, _ in starts)
 
     # Крайние — только допустимые: 21:30 и 22:00 отсечены закрытием,
     # последнее показанное у мастера — 21:00.
@@ -647,8 +658,10 @@ def test_bot_range_request_queries_only_needed_dates(monkeypatch):
     assert any("2026-12-29" in path for path in paths)
     assert any("2026-12-30" in path for path in paths)
     assert all("2026-12-28" not in path for path in paths)
+    # Запуск 12Б-6: кроме book_staff/book_times читается расписание сотрудника
+    # (/schedule/... — конец смены мастера); лишних дат и других запросов нет.
     assert all(
-        path.startswith(("/book_staff", "/book_times"))
+        path.startswith(("/book_staff", "/book_times", "/schedule"))
         for path in transport.paths
     )
     assert len(session.slots_days) == 2
@@ -725,7 +738,11 @@ def test_bot_missing_hours_warns_and_keeps_late_times(monkeypatch):
     draft = _session(bot).pending_post
 
     assert draft is not None
-    assert "22:00" in draft.text.split("По данным")[0]
+    block = draft.text.split("По данным")[0]
+    # Запуск 12Б-6: конец смены мастера не определён — последнее время сетки
+    # 22:00 скрыто; 21:30 остаётся (до следующего времени сетки 30 минут).
+    assert "22:00" not in block
+    assert "21:30" in block
     assert handlers_module.CLOSING_HOURS_WARNING in texts
 
 
@@ -756,4 +773,6 @@ def test_bot_story_uses_nearest_day_with_windows(monkeypatch):
     assert story is not None
     # Два дня в сторис не помещаются — ближайший день с окошками (30.12);
     # правила сторис прежние: для «послезавтра» оффер без префикса дня.
+    # Запуск 12Б-6: конец смены мастера известен (22:00), поэтому 12:00 —
+    # допустимое начало, как и раньше.
     assert story.offer == "Ближайшие окна — 11:00, 12:00"

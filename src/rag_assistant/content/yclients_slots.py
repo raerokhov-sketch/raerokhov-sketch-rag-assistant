@@ -22,6 +22,19 @@ company_id): в этих случаях бот берёт файл распис�
 время отбрасывается по времени проекта (Europe/Moscow), должности и имена не
 меняются — только лишние пробелы убираются.
 
+Запуск 12Б-6: время показывается, только если после него свободно не меньше
+``SLOTS_MIN_GAP_MINUTES`` (30 минут) до следующей записи — следующего времени
+сетки в ответе ``book_times`` — и до конца смены мастера. Конец смены берётся
+из расписания сотрудника (``/schedule/{company_id}/{staff_id}/{start}/{end}``,
+нужен ``YCLIENTS_USER_TOKEN``) и кэшируется по (company_id, staff_id, дата):
+для мастера действует ``min(закрытие − SLOTS_MIN_SERVICE_MINUTES, конец смены −
+SLOTS_MIN_GAP_MINUTES)``. Если конец смены определить нельзя (нет токена,
+ошибка, пустой ответ), последнее время сетки скрывается, а администратор
+получает предупреждение «Конец смены мастера не определён (YClients): последнее
+время скрыто»; клиентам технические детали не показываются. Для сегодняшней
+даты начала показываются не раньше «сейчас по МСК + ``SLOTS_LEAD_MINUTES``»
+(60 минут, пункт 5 запуска 12Б-6).
+
 Запуск 12Б-2 (после первой живой пробы): ``book_staff`` возвращает всех
 сотрудников филиала (сотни, включая уволенных и скрытых), поэтому времена
 запрашиваются только у активных и доступных онлайн-записи
@@ -45,7 +58,7 @@ from .. import config, schedule
 from ..config import PROJECT_TIMEZONE
 from . import yclients_client as client_module
 from . import yclients_export
-from .free_slots_display import MIN_SERVICE_MINUTES
+from .free_slots_display import MIN_GAP_MINUTES, MIN_SERVICE_MINUTES
 from .free_slots_schedule import (
     SOURCE_FILE,
     SOURCE_TITLES,
@@ -54,6 +67,12 @@ from .free_slots_schedule import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Запуск 12Б-6: конец смены мастера не определён — последнее время сетки
+# скрыто (правило для администратора, клиентам технические детали не идут).
+SHIFT_UNKNOWN_WARNING = (
+    "Конец смены мастера не определён (YClients): последнее время скрыто."
+)
 
 YCLIENTS_FILE_FALLBACK_WARNING = "Слоты из файла: YClients недоступен."
 SLOTS_UNAVAILABLE_TEXT = (
@@ -121,6 +140,8 @@ class YClientsDaySlots:
     запросов или бюджет времени): такие слоты не публикуются, бот берёт файл
     расписания. ``staff_candidates`` — сколько сотрудников подходило под
     фильтр, ``staff_queried`` — по скольким запрошены времена.
+    ``shift_unknown`` — мастера, у которых конец смены не определён и
+    последнее время сетки скрыто (запуск 12Б-6).
     """
 
     day: date
@@ -134,6 +155,7 @@ class YClientsDaySlots:
     staff_queried: int = 0
     incomplete: bool = False
     incomplete_reason: str = ""
+    shift_unknown: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -293,27 +315,104 @@ def _ordered_for_requests(
     return [item for _, item in indexed]
 
 
+def _allowed_starts(
+    times: Sequence[int],
+    *,
+    shift_end: int | None = None,
+    min_gap: int | None = None,
+) -> tuple[tuple[int, ...], bool]:
+    """Допустимые времена начала YClients и признак «последнее время скрыто».
+
+    Запуск 12Б-6: длину окна задаёт следующее занятое место сетки (следующее
+    время в ответе ``book_times``): после начала должно остаться свободно не
+    меньше ``SLOTS_MIN_GAP_MINUTES`` (30 минут). Для последнего времени сетки
+    длину задаёт только конец смены мастера ``shift_end``; если он неизвестен
+    (``None``), время не показывается (``unknown_last=True``) — администратор
+    получает предупреждение.
+    """
+    gap = MIN_GAP_MINUTES if min_gap is None else int(min_gap)
+    ordered = sorted({int(value) for value in times})
+    allowed: list[int] = []
+    unknown_last = False
+    for index, value in enumerate(ordered):
+        following = ordered[index + 1] if index + 1 < len(ordered) else None
+        if following is None:
+            if shift_end is None:
+                unknown_last = True
+                continue
+            if shift_end - value < gap:
+                continue
+        elif following - value < gap:
+            continue
+        if shift_end is not None and shift_end - value < gap:
+            continue
+        allowed.append(value)
+    return tuple(allowed), unknown_last
+
+
 def _windows_from_times(
     times: tuple[int, ...],
     *,
     day: date,
     now: datetime,
+    shift_end: int | None = None,
 ) -> tuple[schedule.FreeWindow, ...]:
     """Времена начала YClients → окна показа (без STEP и MIN_SERVICE).
 
     Каждое время — готовое начало записи, поэтому окно ``(t, t + MIN_SERVICE)``
     даёт ровно один вариант начала. Прошедшее сегодня время отбрасывается.
+    Запуск 12Б-6: время показывается, только если после него свободно не
+    меньше ``SLOTS_MIN_GAP_MINUTES`` до следующей записи (следующего времени
+    сетки) и до конца смены ``shift_end``.
     """
+    allowed, _unknown_last = _allowed_starts(times, shift_end=shift_end)
     local = _local_now(now)
     floor = local.hour * 60 + local.minute if day == local.date() else None
     windows: list[schedule.FreeWindow] = []
-    for value in times:
+    for value in allowed:
         if floor is not None and value <= floor:
             continue
         windows.append(
             schedule.FreeWindow(value, min(24 * 60, value + MIN_SERVICE_MINUTES))
         )
     return tuple(windows)
+
+
+def _shift_end_for(
+    client: client_module.YClientsClient,
+    company_id: str,
+    staff_id: int,
+    day: date,
+) -> int | None:
+    """Конец смены мастера на дату (минуты) или ``None`` — определить нельзя.
+
+    Запуск 12Б-6: расписание сотрудника (``/schedule/{company_id}/{staff_id}/
+    {start}/{end}``). Любая ошибка (нет user-токена, сеть, 404, пустой ответ)
+    не скрывается от лога, но и не роняет сбор окон: конец смены считается
+    неизвестным, и для мастера скрывается последнее время сетки.
+    """
+    try:
+        shift = client.staff_shift(company_id, staff_id, day)
+    except client_module.YClientsError as exc:
+        logger.warning(
+            "YClients: расписание сотрудника id=%s на %s не получено (%s): %s",
+            staff_id,
+            day.isoformat(),
+            exc.kind,
+            exc,
+        )
+        return None
+    if shift is None:
+        return None
+    if shift.end_minutes is None:
+        logger.warning(
+            "YClients: в расписании сотрудника id=%s на %s нет времени конца "
+            "смены (поля: %s).",
+            staff_id,
+            day.isoformat(),
+            ", ".join(shift.fields) or "нет",
+        )
+    return shift.end_minutes
 
 
 def collect_yclients_day(
@@ -381,6 +480,7 @@ def collect_yclients_day(
     queried = 0
     incomplete = False
     incomplete_reason = ""
+    shift_unknown: list[str] = []
     for staff in candidates:
         if queried >= max_requests:
             incomplete, incomplete_reason = True, "max_requests"
@@ -413,7 +513,19 @@ def collect_yclients_day(
                 "YClients: сотрудник id=%s без имени — пропущен.", staff.staff_id
             )
             continue
-        windows = _windows_from_times(times, day=day, now=moment)
+        shift_end = _shift_end_for(active_client, company_id, staff.staff_id, day)
+        _allowed, unknown_last = _allowed_starts(times, shift_end=shift_end)
+        if unknown_last:
+            shift_unknown.append(name)
+            logger.warning(
+                "YClients: конец смены мастера id=%s на %s не определён — "
+                "последнее время сетки скрыто.",
+                staff.staff_id,
+                day.isoformat(),
+            )
+        windows = _windows_from_times(
+            times, day=day, now=moment, shift_end=shift_end
+        )
         if not windows:
             continue
         staff_with_times += 1
@@ -451,6 +563,7 @@ def collect_yclients_day(
         staff_queried=queried,
         incomplete=incomplete,
         incomplete_reason=incomplete_reason,
+        shift_unknown=tuple(shift_unknown),
     )
     if not incomplete:
         # Неполный результат не кешируем: следующий пост попробует снова.
@@ -487,17 +600,22 @@ def _yclients_pair(
     use_morning: bool,
     now: datetime,
     client: client_module.YClientsClient | None,
-) -> tuple[ScheduleSlots, ScheduleSlots | None]:
+) -> tuple[ScheduleSlots, ScheduleSlots | None, tuple[str, ...]]:
     """Окна YClients на дату и (для поста на сегодня) на завтрашнее утро.
 
     Неполный сбор (лимит запросов или бюджет времени) — ошибка ``incomplete``:
     по неполным данным слоты не публикуются, бот берёт файл расписания.
+    Возвращает и предупреждения администратору (запуск 12Б-6: у мастера не
+    определён конец смены — последнее время сетки скрыто).
     """
     today_slots = collect_yclients_day(location_id, day, now=now, client=client)
     if today_slots.incomplete:
         raise client_module.YClientsError(
             _incomplete_message(today_slots), kind="incomplete"
         )
+    warnings: list[str] = []
+    if today_slots.shift_unknown:
+        warnings.append(SHIFT_UNKNOWN_WARNING)
     tomorrow_slots: ScheduleSlots | None = None
     if use_morning:
         try:
@@ -514,6 +632,8 @@ def _yclients_pair(
                     tomorrow_day.incomplete_reason,
                 )
             else:
+                if tomorrow_day.shift_unknown:
+                    warnings.append(SHIFT_UNKNOWN_WARNING)
                 tomorrow_slots = to_schedule_slots(tomorrow_day)
     ttl = config.slots_yclients_cache_seconds()
     fetched_at = today_slots.fetched_at or now
@@ -523,7 +643,7 @@ def _yclients_pair(
         raise client_module.YClientsError(
             "YClients: данные старше допустимого возраста.", kind="stale_data"
         )
-    return to_schedule_slots(today_slots), tomorrow_slots
+    return to_schedule_slots(today_slots), tomorrow_slots, tuple(dict.fromkeys(warnings))
 
 
 def _file_unavailable_message() -> str:
@@ -600,8 +720,9 @@ def resolve_slots_days(
     if mode in {"yclients_then_file", SOURCE_YCLIENTS}:
         try:
             collected = []
+            yc_warnings: list[str] = []
             for day in dates:
-                slots_day, _tomorrow = _yclients_pair(
+                slots_day, _tomorrow, notes = _yclients_pair(
                     location_id,
                     day,
                     use_morning=False,
@@ -609,6 +730,7 @@ def resolve_slots_days(
                     client=client,
                 )
                 collected.append(slots_day)
+                yc_warnings.extend(notes)
         except client_module.YClientsError as exc:
             yclients_error = f"{exc.kind}: {exc}"
             logger.warning("YClients недоступен (%s): %s", exc.kind, exc)
@@ -629,6 +751,7 @@ def resolve_slots_days(
             return SlotsDaysResolution(
                 days=tuple(collected),
                 source=SOURCE_YCLIENTS,
+                admin_warnings=tuple(dict.fromkeys(yc_warnings)),
                 message=(
                     ""
                     if any(day.visible for day in collected)
@@ -730,7 +853,7 @@ def resolve_slots(
     yclients_error = ""
     if mode in {"yclients_then_file", SOURCE_YCLIENTS}:
         try:
-            yc_slots, yc_tomorrow = _yclients_pair(
+            yc_slots, yc_tomorrow, yc_warnings = _yclients_pair(
                 location_id,
                 day,
                 use_morning=use_morning,
@@ -759,6 +882,7 @@ def resolve_slots(
                 slots=yc_slots,
                 tomorrow_slots=yc_tomorrow,
                 source=SOURCE_YCLIENTS,
+                admin_warnings=tuple(dict.fromkeys(yc_warnings)),
                 message=(
                     ""
                     if yc_slots.visible

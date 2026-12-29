@@ -28,8 +28,16 @@
 константа, которая его отсекла. Логика не дублируется: используются те же
 функции, что у бота (``_windows_from_times``, ``clip_morning``,
 ``slots_sections``, ``windows_block``, ``card_lines``). Публикации нет, сеть —
-только обычные ``book_staff`` и ``book_times`` (на завтрашнее утро — лишь для
-поста на сегодняшнюю дату). Имена мастеров маскируются, токены не печатаются.
+только обычные ``book_staff``, ``book_times`` и расписание сотрудника
+(``/schedule/...`` — конец смены). Имена мастеров маскируются, токены не
+печатаются.
+
+Исследование (запуск 12Б-6): ``--compare-services`` для одного сотрудника
+(``--staff-index``) и одной даты печатает времена ``book_times`` без фильтра
+услуг и с фильтром ``YCLIENTS_SERVICE_IDS_<LOCATION_ID>``, а также конец смены
+и поля ответа расписания сотрудника. Так видно, исчезает ли «19:00», которое
+без фильтра API отдаёт по сетке, не проверяя, помещается ли услуга до
+следующей записи. Данные клиентов не печатаются.
 """
 
 from __future__ import annotations
@@ -197,6 +205,21 @@ def build_parser() -> argparse.ArgumentParser:
             "(прошедшие, «завтра до 12:00», лимиты показа)"
         ),
     )
+    parser.add_argument(
+        "--compare-services",
+        action="store_true",
+        help=(
+            "для одного сотрудника (--staff-index) и одной даты напечатать "
+            "времена book_times без фильтра услуг и с фильтром "
+            "YCLIENTS_SERVICE_IDS_<LOCATION_ID>, а также конец смены"
+        ),
+    )
+    parser.add_argument(
+        "--staff-index",
+        type=int,
+        default=1,
+        help="номер сотрудника из подходящих под фильтр (по умолчанию 1)",
+    )
     return parser
 
 
@@ -269,6 +292,16 @@ def main(argv: list[str] | None = None) -> int:
         f"Подходящих под фильтр (онлайн-запись: "
         f"{'да' if only_bookable else 'не важна'}): {len(candidates)}"
     )
+    if args.compare_services:
+        compare_services(
+            client=client,
+            company_id=company_id,
+            day=day,
+            service_ids=service_ids,
+            candidates=candidates,
+            staff_index=args.staff_index,
+        )
+        return 0
     probe_limit = min(limit, len(candidates))
     if probe_limit < len(candidates):
         print(
@@ -328,6 +361,94 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def compare_services(
+    *,
+    client: yclients_client.YClientsClient,
+    company_id: str,
+    day: date,
+    service_ids: tuple[int, ...],
+    candidates: list[yclients_client.StaffMember],
+    staff_index: int = 1,
+) -> None:
+    """Сравнение времён ``book_times`` без фильтра услуг и с фильтром (12Б-6).
+
+    Для одного сотрудника (``--staff-index``) и одной даты печатаются два
+    списка времён: без фильтра услуг и с фильтром услуг локации
+    (``YCLIENTS_SERVICE_IDS_<LOCATION_ID>``). Так видно, исчезает ли «19:00»:
+    без фильтра ``book_times`` отдаёт времена по сетке и не проверяет,
+    помещается ли услуга до следующей записи. Имена сотрудников маскируются,
+    токены и данные клиентов не печатаются.
+    """
+    if not candidates:
+        print("Сотрудников, подходящих под фильтр, нет — сравнивать нечего.")
+        return
+    index = min(max(1, int(staff_index)), len(candidates))
+    member = candidates[index - 1]
+    print(
+        f"Сравнение услуг: сотрудник №{index} из {len(candidates)} · "
+        f"{mask_name(member.name)} · "
+        f"{member.position or 'должность не указана'}"
+    )
+    try:
+        free_times = client.book_times(company_id, member.staff_id, day)
+    except yclients_client.YClientsError as exc:
+        print(f"  YClients: времена без фильтра услуг не получены — {exc}")
+        free_times = ()
+    print(
+        f"  без фильтра услуг: {len(free_times)} · "
+        f"{', '.join(format_minutes(value) for value in free_times) or '—'}"
+    )
+    if not service_ids:
+        print(
+            "  фильтр услуг не задан (YCLIENTS_SERVICE_IDS_<LOCATION_ID>): "
+            "времена с фильтром не запрашиваются."
+        )
+        print(
+            "  Как подобрать service_id по должности без данных клиентов: "
+            "GET /services/{company_id} (услуги филиала) и "
+            "GET /staff/{company_id} (сотрудники и должности) — оставить "
+            "услуги нужной должности и записать их ID через запятую в "
+            "YCLIENTS_SERVICE_IDS_<LOCATION_ID>."
+        )
+    else:
+        try:
+            filtered = client.book_times(
+                company_id, member.staff_id, day, service_ids=service_ids
+            )
+        except yclients_client.YClientsError as exc:
+            print(f"  YClients: времена с фильтром услуг не получены — {exc}")
+            filtered = ()
+        print(
+            f"  с фильтром услуг ({', '.join(str(v) for v in service_ids)}): "
+            f"{len(filtered)} · "
+            f"{', '.join(format_minutes(value) for value in filtered) or '—'}"
+        )
+        dropped = sorted(set(free_times) - set(filtered))
+        print(
+            "  исчезли с фильтром: "
+            f"{', '.join(format_minutes(value) for value in dropped) or '—'}"
+        )
+    try:
+        shift = client.staff_shift(company_id, member.staff_id, day)
+    except yclients_client.YClientsError as exc:
+        print(f"  расписание сотрудника не получено — {exc}")
+        shift = None
+    if shift is None:
+        print(
+            "  конец смены: не определён (нет YCLIENTS_USER_TOKEN или метод "
+            "недоступен) — последнее время сетки скрывается."
+        )
+        return
+    print(
+        f"  расписание сотрудника: путь {shift.path} · поля: "
+        f"{', '.join(shift.fields) or 'нет'}"
+    )
+    if shift.end_minutes is None:
+        print("  конец смены: в ответе не найдено поле времени окончания.")
+    else:
+        print(f"  конец смены: {format_minutes(shift.end_minutes)}")
+
+
 def trace_post(
     *,
     client: yclients_client.YClientsClient,
@@ -360,9 +481,13 @@ def trace_post(
     )
     print(
         "  Правила: прошедшие сегодня времена (сейчас {} МСК); "
-        "«завтра до 12:00» — MORNING_END_MINUTES={} при "
-        "SLOTS_MIN_SERVICE_MINUTES={}.".format(
+        "отступ сегодня SLOTS_LEAD_MINUTES={} (начала не раньше «сейчас + "
+        "отступ»); минимальное окно после начала SLOTS_MIN_GAP_MINUTES={}; "
+        "«завтра до 12:00» — MORNING_END_MINUTES={} как «начало ≤ 12:00»; "
+        "правило закрытия — закрытие минус SLOTS_MIN_SERVICE_MINUTES={}.".format(
             clock,
+            free_slots_display.LEAD_MINUTES,
+            free_slots_display.MIN_GAP_MINUTES,
             free_slots_display.MORNING_END_MINUTES,
             free_slots_display.MIN_SERVICE_MINUTES,
         )
@@ -385,7 +510,12 @@ def trace_post(
         position = yclients_slots._position_for(
             member, company_id=company_id, positions={}, reference=reference
         )
-        day_windows = yclients_slots._windows_from_times(times, day=day, now=now)
+        day_shift_end = yclients_slots._shift_end_for(
+            client, company_id, member.staff_id, day
+        )
+        day_windows = yclients_slots._windows_from_times(
+            times, day=day, now=now, shift_end=day_shift_end
+        )
         morning_api: tuple[int, ...] = ()
         morning_windows: tuple[schedule.FreeWindow, ...] = ()
         if morning_day is not None:
@@ -399,8 +529,11 @@ def trace_post(
             except yclients_client.YClientsError as exc:
                 print(f"  YClients: времена на завтра не получены — {exc}")
             else:
+                morning_shift_end = yclients_slots._shift_end_for(
+                    client, company_id, member.staff_id, morning_day
+                )
                 morning_windows = yclients_slots._windows_from_times(
-                    morning_api, day=morning_day, now=now
+                    morning_api, day=morning_day, now=now, shift_end=morning_shift_end
                 )
         entries.append(
             _TraceEntry(
@@ -445,7 +578,7 @@ def trace_post(
         )
     # Те же вызовы, что у бота: текст поста и карточка строятся из секций.
     sections = free_slots_schedule.slots_sections(
-        slots, tomorrow_slots=tomorrow_slots, today=today
+        slots, tomorrow_slots=tomorrow_slots, today=today, now=now
     )
     # Промежуточный шаг «только лимит на мастера»: лимит на пост отключён,
     # поэтому видно, какое время отсекает каждый лимит.
@@ -454,6 +587,7 @@ def trace_post(
         tomorrow_slots=tomorrow_slots,
         today=today,
         limit_total=TRACE_NO_LIMIT,
+        now=now,
     )
     final_rows = _section_rows(sections)
     master_rows = _section_rows(after_master)
@@ -577,7 +711,7 @@ def trace_post(
         )
     names = [entry.name for entry in entries if entry.name]
     post_block = free_slots_schedule.windows_block(
-        slots, tomorrow_slots=tomorrow_slots, today=today
+        slots, tomorrow_slots=tomorrow_slots, today=today, now=now
     )
     print("  Текст поста (блок окон; имена замаскированы):")
     for line in (post_block or "—").splitlines():

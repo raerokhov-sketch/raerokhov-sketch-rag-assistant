@@ -3352,8 +3352,10 @@ class ScheduleQuestionBotTests(unittest.TestCase):
             messages = bot.handle(_cb("loc:TK_BB"))
 
         texts = "\n".join(message.text for message in messages)
-        # Ответ по расписанию — временами начала, без интервалов.
-        self.assertIn("Карина: 10:00", texts)
+        # Ответ по расписанию — временами начала, без интервалов. Запуск 12Б-6:
+        # утренний якорь 11:00, дневной 14:30, вечерний 18:30 — Карина без
+        # самого раннего 10:00 (ближайшее к 11:00 — 11:30).
+        self.assertIn("Карина: 11:30, 14:30, 18:30, 21:30", texts)
         self.assertNotIn("10:00–11:00", texts)
         self.assertEqual(generator.calls, [])
 

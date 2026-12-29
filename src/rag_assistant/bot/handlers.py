@@ -3133,7 +3133,12 @@ class TelegramBot:
         return resolve_slots_card_mode(SLOTS_CARD_MODE)
 
     def _slots_sections(self, session):
-        """Секции окон последнего черновика: даты поста или снимок ``slots_context``."""
+        """Секции окон последнего черновика: даты поста или снимок ``slots_context``.
+
+        Отступ ``SLOTS_LEAD_MINUTES`` (запуск 12Б-6) считается от момента
+        данных (``fetched_at``), как и в тексте поста, поэтому времена карточки
+        остаются подмножеством текста.
+        """
         days = tuple(getattr(session, "slots_days", ()) or ())
         close_minutes = getattr(session, "slots_close_minutes", None)
         if days:
@@ -4031,6 +4036,9 @@ class TelegramBot:
         explicit_dates = list(dates_result.dates)
         explicit = bool(explicit_dates)
         target = explicit_dates[0] if explicit else today
+        # Единый момент публикации (запуск 12Б-6): от него считаются отступ
+        # SLOTS_LEAD_MINUTES, «По данным на ЧЧ:ММ» и время на карточке.
+        slots_moment = self._slots_now()
         # Без названной даты публикация показывает «сегодня + завтра утром до
         # 12:00» как раньше; для явно названных дат — полный список дат,
         # правило «завтра до 12:00» не применяется.
@@ -4057,7 +4065,7 @@ class TelegramBot:
                 location_id,
                 tuple(explicit_dates),
                 file_loader=collect_schedule_slots,
-                now=self._slots_now(),
+                now=slots_moment,
                 allow_stale=allow_stale,
             )
             admin_notes.extend(resolved_days.admin_warnings)
@@ -4110,7 +4118,7 @@ class TelegramBot:
                 target,
                 file_loader=collect_schedule_slots,
                 use_morning=use_morning,
-                now=self._slots_now(),
+                now=slots_moment,
                 allow_stale=allow_stale,
             )
             admin_notes.extend(resolution.admin_warnings)
@@ -4163,7 +4171,9 @@ class TelegramBot:
                 )
             else:
                 has_windows = has_display_windows(
-                    schedule_slots, tomorrow_slots=tomorrow_slots, today=target
+                    schedule_slots,
+                    tomorrow_slots=tomorrow_slots,
+                    today=target,
                 )
             if not has_windows:
                 # «Нет данных» — только если нет ни сегодняшних окон, ни

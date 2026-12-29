@@ -5,11 +5,17 @@
 * из каждого свободного интервала берётся его начало (14:20);
 * следующие варианты — через ``STEP_MINUTES`` от предыдущего
   (14:20 → 17:20 → 20:20), пока вариант не превысит последнее допустимое
-  начало = конец интервала минус ``MIN_SERVICE_MINUTES``;
+  начало = конец интервала минус ``MIN_GAP_MINUTES`` (30 минут: стрижка —
+  норма, запуск 12Б-6);
 * запись не заканчивается позже конца рабочего времени: для интервала до
-  22:00 последнее начало 21:00, само 22:00 не выводится;
-* интервал короче ``MIN_SERVICE_MINUTES`` вариантов не даёт, короткие
-  (60–90 минут) — одно время начала.
+  22:00 последнее начало 21:00 (закрытие минус ``MIN_SERVICE_MINUTES``),
+  само 22:00 не выводится;
+* интервал короче ``MIN_GAP_MINUTES`` вариантов не даёт, короткие
+  (30–90 минут) — одно время начала;
+* для сегодняшней даты начала показываются не раньше «сейчас по МСК +
+  ``LEAD_MINUTES``» (60 минут, запуск 12Б-6); для других дат отступ не
+  применяется;
+* «завтра утром» — это «начало ≤ 12:00»: окно после 12:00 может продолжаться.
 
 Длительности («60 мин»), конец интервала и конец рабочего дня в публикацию не
 попадают. Слоты группируются по должности из столбца «Должность» таблицы
@@ -30,12 +36,14 @@
 число времён у мастеров (но не ниже ``MIN_MASTER_WINDOWS``), затем по кругу
 между группами — число мастеров; «и ещё N» не пишется.
 
-Выбор времён мастера при сокращении (запуск 12Б-5) — по частям дня: утро до
-12:00, день 12:00–17:00, вечер с 17:00. Берётся по одному времени из каждой
-непустой части (самое раннее утреннее, ближайшее к середине дневное, ближайшее
-к 19:00 вечернее), остаток до лимита добирается равномерно по дню с шагом не
-меньше 90 минут (если иначе не набрать — 60). Поэтому у мастера с длинным днём
-видны и утро, и день, и вечер, а не только первое и последнее время.
+Выбор времён мастера при сокращении (запуск 12Б-5, якоря 12Б-6) — по частям
+дня: утро до 12:00, день 12:00–17:00, вечер с 17:00. Берётся по одному времени
+из каждой непустой части: ближайшее к 11:00 утреннее, ближайшее к 14:30
+дневное и ближайшее к 18:30 вечернее (самое раннее время больше не сохраняется
+автоматически), остаток до лимита добирается равномерно по дню с шагом не
+меньше 90 минут (если иначе не набрать — 60). Затем времена разводятся между
+мастерами одной должности: пока у мастера есть альтернативы, его время не
+повторяет время другого мастера группы (при малом выборе повторы допустимы).
 """
 
 from __future__ import annotations
@@ -43,11 +51,15 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 from ..config import (
+    PROJECT_TIMEZONE,
+    SLOTS_LEAD_MINUTES,
     SLOTS_MAX_WINDOWS,
     SLOTS_MAX_WINDOWS_TOTAL,
+    SLOTS_MIN_GAP_MINUTES,
     SLOTS_MIN_SERVICE_MINUTES,
     SLOTS_STEP_MINUTES,
     SLOTS_TEXT_MAX_WINDOWS_TOTAL,
@@ -57,6 +69,10 @@ from .validators import WEEKDAY_NAMES
 
 STEP_MINUTES = SLOTS_STEP_MINUTES
 MIN_SERVICE_MINUTES = SLOTS_MIN_SERVICE_MINUTES
+# Запуск 12Б-6: минимальное свободное окно после начала записи (30 минут —
+# стрижка считается нормой) и отступ от текущего времени для сегодняшней даты.
+MIN_GAP_MINUTES = SLOTS_MIN_GAP_MINUTES
+LEAD_MINUTES = SLOTS_LEAD_MINUTES
 MAX_WINDOWS = SLOTS_MAX_WINDOWS
 # Лимит времён на секцию для карточки (и её подмножества на панели).
 MAX_WINDOWS_TOTAL = SLOTS_MAX_WINDOWS_TOTAL
@@ -67,10 +83,11 @@ MIN_MASTER_WINDOWS = 2
 # Части дня для выбора времён мастера (запуск 12Б-5): утро — до 12:00, день —
 # с 12:00 до 17:00, вечер — с 17:00 до последнего допустимого начала.
 DAY_END_MINUTES = 17 * 60
-# Якоря частей дня: ближайшее к середине дневной части (13:30) дневное время и
-# ближайшее к 19:00 вечернее; из утренних берётся самое раннее.
-DAY_MIDDLE_MINUTES = 13 * 60 + 30
-EVENING_MIDDLE_MINUTES = 19 * 60
+# Якоря частей дня (запуск 12Б-6): утро — ближайшее к 11:00, день — к 14:30,
+# вечер — к 18:30. Самое раннее время больше не сохраняется автоматически.
+MORNING_MIDDLE_MINUTES = 11 * 60
+DAY_MIDDLE_MINUTES = 14 * 60 + 30
+EVENING_MIDDLE_MINUTES = 18 * 60 + 30
 # Соседние показанные времена стараемся разносить не меньше чем на 90 минут;
 # если иначе лимит не набрать — смягчаем до 60 минут.
 PICK_GAP_MINUTES = 90
@@ -143,13 +160,16 @@ def start_variants(start_minute: int, end_minute: int) -> tuple[int, ...]:
     """Времена начала записи внутри свободного интервала.
 
     Первый вариант — начало интервала, следующие — через ``STEP_MINUTES``,
-    пока вариант не превышает ``end_minute - MIN_SERVICE_MINUTES``.
+    пока вариант не превышает ``end_minute - MIN_GAP_MINUTES``: после начала
+    должно остаться свободно не меньше 30 минут (запуск 12Б-6, стрижка —
+    норма). Правило закрытия салона (закрытие минус
+    ``SLOTS_MIN_SERVICE_MINUTES``) применяется отдельно в ``build_section``.
     """
     start = int(start_minute)
     end = int(end_minute)
-    if end - start < MIN_SERVICE_MINUTES or STEP_MINUTES <= 0:
+    if end - start < MIN_GAP_MINUTES or STEP_MINUTES <= 0:
         return ()
-    last_allowed = end - MIN_SERVICE_MINUTES
+    last_allowed = end - MIN_GAP_MINUTES
     variants: list[int] = []
     current = start
     while current <= last_allowed:
@@ -159,14 +179,42 @@ def start_variants(start_minute: int, end_minute: int) -> tuple[int, ...]:
 
 
 def clip_morning(window: Window) -> Window | None:
-    """Окно в границах завтрашнего утра (до 12:00); ``None`` — утро уже прошло."""
+    """Окно в границах завтрашнего утра (начало не позже 12:00).
+
+    ``MORNING_END_MINUTES`` — это «начало ≤ 12:00» (запуск 12Б-6): окно после
+    12:00 может продолжаться, поэтому конец не обрезается; минимальное окно
+    после начала проверяется обычным правилом ``MIN_GAP_MINUTES``.
+    ``None`` — начало окна позже 12:00 или окно короче минимума.
+    """
     start, end = window
-    if start >= MORNING_END_MINUTES:
+    if int(start) > MORNING_END_MINUTES:
         return None
-    clipped_end = min(int(end), MORNING_END_MINUTES)
-    if clipped_end - int(start) < MIN_SERVICE_MINUTES:
+    if int(end) - int(start) < MIN_GAP_MINUTES:
         return None
-    return (int(start), clipped_end)
+    return (int(start), int(end))
+
+
+def _local_now(now: datetime | None) -> datetime:
+    """Момент времени по Москве (единая точка времени проекта)."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(ZoneInfo(PROJECT_TIMEZONE))
+
+
+def lead_floor_minutes(day: date | None, now: datetime | None) -> int | None:
+    """Первое допустимое начало для сегодняшней даты: «сейчас + LEAD_MINUTES».
+
+    Запуск 12Б-6: отступ ``SLOTS_LEAD_MINUTES`` (60 минут) заменяет прежнее
+    правило «время ≤ сейчас» для сегодняшней даты; для других дат не
+    применяется (``None``). Момент ``now=None`` — правило не применяется.
+    """
+    if day is None or now is None:
+        return None
+    local = _local_now(now)
+    if day != local.date():
+        return None
+    return local.hour * 60 + local.minute + LEAD_MINUTES
 
 
 @dataclass(frozen=True)
@@ -338,13 +386,14 @@ def _fill_dayparts(
 def _spread(values: Sequence[int], limit: int) -> tuple[int, ...]:
     """Не больше ``limit`` времён мастера: по одному из каждой части дня.
 
-    Сначала берётся по одному времени из каждой непустой части дня: самое
-    раннее утреннее (до 12:00), ближайшее к середине дневное (12:00–17:00) и
-    ближайшее к 19:00 вечернее (с 17:00). Остаток до ``limit`` добирается
-    равномерно по дню, соседние показанные времена стараемся разносить не
-    меньше чем на 90 минут (если иначе лимит не набрать — на 60). Если времён
-    у мастера не больше ``limit``, показываются все; меньше двух не бывает,
-    когда свободных времён два и больше. Порядок результата — по возрастанию.
+    Запуск 12Б-6: самое раннее время больше не сохраняется автоматически —
+    берётся ближайшее к якорю части дня: к 11:00 в утреннюю часть (до 12:00),
+    к 14:30 в дневную (12:00–17:00), к 18:30 в вечернюю (с 17:00), если оно
+    допустимо. Остаток до ``limit`` добирается равномерно по дню, соседние
+    показанные времена стараемся разносить не меньше чем на 90 минут (если
+    иначе лимит не набрать — на 60). Если времён у мастера не больше
+    ``limit``, показываются все; меньше двух не бывает, когда свободных времён
+    два и больше. Порядок результата — по возрастанию.
     """
     ordered = tuple(sorted(values))
     if limit <= 0:
@@ -352,7 +401,7 @@ def _spread(values: Sequence[int], limit: int) -> tuple[int, ...]:
     if len(ordered) <= limit:
         return ordered
     if limit == 1:
-        return (ordered[0],)
+        return (_nearest_clock(ordered, DAY_MIDDLE_MINUTES),)
     morning = [value for value in ordered if value < MORNING_END_MINUTES]
     day = [
         value for value in ordered if MORNING_END_MINUTES <= value < DAY_END_MINUTES
@@ -360,7 +409,7 @@ def _spread(values: Sequence[int], limit: int) -> tuple[int, ...]:
     evening = [value for value in ordered if value >= DAY_END_MINUTES]
     picked: list[int] = []
     if morning:
-        picked.append(morning[0])
+        picked.append(_nearest_clock(morning, MORNING_MIDDLE_MINUTES))
     if day:
         picked.append(_nearest_clock(day, DAY_MIDDLE_MINUTES))
     if evening:
@@ -413,9 +462,57 @@ def _limit_masters(group: SlotGroup, limit: int) -> SlotGroup:
     )
 
 
+def _diversify_group(
+    group: SlotGroup, pools: Sequence[Sequence[int]]
+) -> SlotGroup:
+    """Разведение времён между мастерами одной должности (запуск 12Б-6).
+
+    Старается не повторять одно и то же время у разных мастеров, пока есть
+    альтернативы: время, уже занятое другим мастером группы, заменяется
+    ближайшим свободным временем из полного набора мастера (``pools``).
+    Число времён у мастера не меняется; при малом выборе повторы допустимы.
+    """
+    used: set[int] = set()
+    masters: list[MasterSlots] = []
+    for master, pool in zip(group.masters, pools):
+        chosen = list(master.starts)
+        repeats = [value for value in chosen if value in used]
+        if repeats:
+            kept = [value for value in chosen if value not in used]
+            extras = [
+                value
+                for value in pool
+                if value not in used and value not in kept
+            ]
+            for value in repeats:
+                if not extras:
+                    kept.append(value)  # альтернатив нет — повтор допустим
+                    continue
+                best = min(extras, key=lambda item: (abs(item - value), item))
+                extras.remove(best)
+                kept.append(best)
+            chosen = kept
+        starts = tuple(sorted(set(chosen)))
+        used.update(starts)
+        masters.append(replace(master, starts=starts))
+    return replace(group, masters=tuple(masters))
+
+
 def _limit_groups(groups: Sequence[SlotGroup], limit: int) -> tuple[SlotGroup, ...]:
-    """Лимит вариантов на мастера (по умолчанию ``MAX_WINDOWS``)."""
-    return tuple(_limit_masters(group, limit) for group in groups)
+    """Лимит вариантов на мастера (по умолчанию ``MAX_WINDOWS``).
+
+    После выбора времён по частям дня выполняется разведение между мастерами
+    одной должности: пока у мастера есть альтернативы, его время не повторяет
+    время другого мастера группы (запуск 12Б-6). Разведение детерминировано и
+    не зависит от общего лимита поста, поэтому карточка (меньший лимит)
+    остаётся подмножеством текста поста.
+    """
+    result: list[SlotGroup] = []
+    for group in groups:
+        pools = [master.starts for master in group.masters]
+        limited = _limit_masters(group, limit)
+        result.append(_diversify_group(limited, pools))
+    return tuple(result)
 
 
 def _apply_total_limit(
@@ -531,6 +628,7 @@ def build_section(
     exact_starts: bool = False,
     close_minutes: int | None = None,
     label: str = "",
+    now: datetime | None = None,
 ) -> SlotsSection:
     """Секция из строк расписания: ``(должность, мастер, [(начало, конец), ...])``.
 
@@ -546,6 +644,12 @@ def build_section(
     последнее показываемое начало не позже ``close_minutes -
     MIN_SERVICE_MINUTES``; правило применяется к обоим источникам ДО лимитов.
     ``label`` — готовая метка даты секции («Сегодня, 28 декабря» и т.п.).
+
+    ``now`` — момент формирования публикации (запуск 12Б-6): для сегодняшней
+    даты начала показываются не раньше «сейчас по МСК + ``LEAD_MINUTES``»
+    (60 минут); для других дат отступ не применяется. Секция «Завтра утром»
+    (``key == SECTION_TOMORROW``) дополнительно ограничивает начала границей
+    ``MORNING_END_MINUTES`` (12:00 включительно).
     """
     titles: list[str] = []
     grouped: dict[str, list[list]] = {}
@@ -553,6 +657,8 @@ def build_section(
     last_allowed = (
         close_minutes - MIN_SERVICE_MINUTES if close_minutes is not None else None
     )
+    first_allowed = lead_floor_minutes(day, now)
+    morning_limit = MORNING_END_MINUTES if key == SECTION_TOMORROW else None
     for row in rows:
         title, name, windows = _row_parts(row)
         starts: set[int] = set()
@@ -564,6 +670,10 @@ def build_section(
                 starts.update(start_variants(start, end))
         if last_allowed is not None:
             starts = {value for value in starts if value <= last_allowed}
+        if first_allowed is not None:
+            starts = {value for value in starts if value >= first_allowed}
+        if morning_limit is not None:
+            starts = {value for value in starts if value <= morning_limit}
         if not starts:
             continue
         if not title:

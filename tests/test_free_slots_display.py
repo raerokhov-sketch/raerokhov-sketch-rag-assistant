@@ -164,12 +164,16 @@ def test_example_gives_only_start_times(monkeypatch):
 
 
 def test_variants_rules():
-    # Короткий интервал (< 60 мин) вариантов не даёт.
-    assert display.start_variants(10 * 60, 10 * 60 + 45) == ()
+    # Запуск 12Б-6: минимальное окно после начала — 30 минут (стрижка — норма),
+    # поэтому окно 45 минут уже даёт время начала, а 29 минут — нет.
+    assert display.start_variants(10 * 60, 10 * 60 + 45) == (10 * 60,)
+    assert display.start_variants(10 * 60, 10 * 60 + 30) == (10 * 60,)
+    assert display.start_variants(10 * 60, 10 * 60 + 29) == ()
     # 60–90 минут — одно время начала.
     assert display.start_variants(10 * 60, 11 * 60) == (10 * 60,)
     assert display.start_variants(11 * 60 + 30, 13 * 60) == (11 * 60 + 30,)
-    # Шаг 180 минут; последнее начало = конец минус 60 (21:00 для 22:00).
+    # Шаг 180 минут; последнее начало = конец минус 30 (но шаг не даёт позже
+    # 20:20 в окне до 22:00), правило закрытия салона применяется отдельно.
     assert display.start_variants(14 * 60 + 20, 22 * 60) == (
         14 * 60 + 20,
         17 * 60 + 20,
@@ -205,7 +209,11 @@ def test_per_group_and_total_limits(monkeypatch):
 
     assert len(section.groups) == 2
     for group in section.groups:
-        assert len(group.starts) == display.MAX_WINDOWS
+        # Запуск 12Б-6: отступ SLOTS_LEAD_MINUTES=60 от текущего времени (09:00)
+        # скрывает 09:00 — первое начало не раньше 10:00, поэтому времён на
+        # одного меньше лимита MAX_WINDOWS; лимит на мастера соблюдён.
+        assert len(group.starts) == display.MAX_WINDOWS - 1
+        assert group.starts[0] >= 10 * 60
     assert len(section.starts) <= display.MAX_WINDOWS_TOTAL
 
     monkeypatch.setattr(display, "MAX_WINDOWS_TOTAL", 3)
@@ -303,11 +311,12 @@ def test_tomorrow_morning_until_noon(monkeypatch):
         display.SECTION_TOMORROW,
     ]
     assert "Завтра утром, 25 декабря:" in text
-    # 09:00–14:00 обрезается по 12:00: последнее допустимое начало 11:00,
-    # 12:00 не выводится; 11:30–12:00 короче 60 минут; 15:00 — уже не утро.
+    # Запуск 12Б-6: «завтра до 12:00» — это «начало ≤ 12:00»: окно 09:00–14:00
+    # даёт 09:00 и 12:00 (после 12:00 окно продолжается), 11:30–14:00 даёт
+    # 11:30, а 15:00 — уже не утро.
     morning = sections[1]
-    assert morning.groups[0].starts == (9 * 60,)
-    assert "12:00" not in text
+    assert morning.groups[0].starts == (9 * 60, 11 * 60 + 30, 12 * 60)
+    assert "12:00" in text
     assert "15:00" not in text
 
 

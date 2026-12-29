@@ -38,6 +38,9 @@ from .. import config
 ACCEPT_HEADER = "application/vnd.yclients.v2+json"
 STAFF_LIST_PATH = "/book_staff/{company_id}"
 STAFF_TIMES_PATH = "/book_times/{company_id}/{staff_id}/{day}"
+# Запуск 12Б-6: расписание сотрудника (рабочие часы) — конец смены мастера.
+# Метод отдаёт интервалы работы на дату; может требовать YCLIENTS_USER_TOKEN.
+STAFF_SCHEDULE_PATH = "/schedule/{company_id}/{staff_id}/{start}/{end}"
 POSITIONS_PATH = "/positions/{company_id}"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_RETRIES = 2
@@ -70,6 +73,13 @@ WORKING_TODAY_FLAGS = (
     "is_working",
     "has_shift",
 )
+# Поля расписания сотрудника (запуск 12Б-6): время начала/конца смены, дата
+# записи и вложенные коллекции интервалов. Названия полей в ответах API могут
+# отличаться, поэтому проверяются известные варианты.
+SHIFT_START_KEYS = ("time_start", "start_time", "start", "time_from", "from")
+SHIFT_END_KEYS = ("time_end", "end_time", "end", "time_to", "to")
+SHIFT_DATE_KEYS = ("date", "day", "dt")
+SHIFT_NESTED_KEYS = ("intervals", "shifts", "schedule", "times", "items")
 # Виды ошибок, по которым бот решает «данные не получены».
 ERROR_KIND_TITLES = {
     "rate_limit": "лимит запросов",
@@ -171,6 +181,22 @@ class StaffMember:
     def active(self) -> bool:
         """Сотрудник не уволен и не скрыт (активен в филиале)."""
         return not (self.fired or self.hidden)
+
+
+@dataclass(frozen=True)
+class StaffShift:
+    """Рабочие часы сотрудника на дату (запуск 12Б-6, конец смены мастера).
+
+    ``start_minutes``/``end_minutes`` — минуты от начала суток из расписания
+    YClients (``None`` — поле не найдено). ``fields`` — имена полей ответа
+    (для отчёта зонда), ``path`` — запрошенный путь.
+    """
+
+    day: date
+    start_minutes: int | None = None
+    end_minutes: int | None = None
+    fields: tuple[str, ...] = ()
+    path: str = ""
 
 
 @dataclass(frozen=True)
@@ -397,6 +423,89 @@ def parse_time_minutes(value: object) -> int | None:
         return None
     total = hours * 60 + minutes
     return total if 0 <= total <= 24 * 60 else None
+
+
+def _shift_time(item: dict, keys: tuple[str, ...]) -> int | None:
+    """Минуты времени из полей записи расписания («10:00» или «2026-12-28 10:00»)."""
+    for key in keys:
+        if key not in item:
+            continue
+        value = item[key]
+        if value in (None, ""):
+            continue
+        text = str(value).strip()
+        if " " in text or "T" in text:
+            text = text.replace("T", " ").split(" ")[-1]
+        minutes = parse_time_minutes(text)
+        if minutes is not None:
+            return minutes
+    return None
+
+
+def _shift_date(item: dict) -> date | None:
+    """Дата записи расписания (None — поля даты нет или она не распознана)."""
+    for key in SHIFT_DATE_KEYS:
+        value = item.get(key)
+        if not value:
+            continue
+        try:
+            return date.fromisoformat(str(value).strip()[:10])
+        except ValueError:
+            continue
+    return None
+
+
+def _shift_items(value: object, depth: int = 0) -> list[dict]:
+    """Записи расписания из ответа API: вложенные списки обходятся (до 3 уровней)."""
+    if depth > 3:
+        return []
+    if isinstance(value, list):
+        result: list[dict] = []
+        for item in value:
+            result.extend(_shift_items(item, depth + 1))
+        return result
+    if isinstance(value, dict):
+        for key in SHIFT_NESTED_KEYS:
+            nested = value.get(key)
+            if isinstance(nested, (list, dict)) and nested:
+                return _shift_items(nested, depth + 1)
+        return [value]
+    return []
+
+
+def parse_staff_shift(
+    payload: object, *, day: date
+) -> tuple[int | None, int | None, tuple[str, ...]]:
+    """Ответ расписания сотрудника → (начало, конец смены, имена полей).
+
+    Запуск 12Б-6: из записей, относящихся к ``day`` (если дата в записи есть),
+    берётся самый ранний старт и самый поздний конец смены. Поля ищутся по
+    известным именам (``time_end``/``end_time``/``end`` и т.п.); значение
+    времени может быть полной датой-временем. Персональные данные ответа не
+    читаются и не возвращаются.
+    """
+    if not isinstance(payload, dict):
+        return None, None, ()
+    items = _shift_items(payload.get("data"))
+    fields: set[str] = set()
+    starts: list[int] = []
+    ends: list[int] = []
+    for item in items:
+        fields.update(str(key) for key in item.keys())
+        item_day = _shift_date(item)
+        if item_day is not None and item_day != day:
+            continue
+        start = _shift_time(item, SHIFT_START_KEYS)
+        end = _shift_time(item, SHIFT_END_KEYS)
+        if start is not None:
+            starts.append(start)
+        if end is not None:
+            ends.append(end)
+    return (
+        min(starts) if starts else None,
+        max(ends) if ends else None,
+        tuple(sorted(fields)),
+    )
 
 
 def _retry_after_seconds(response: HttpResponse) -> float | None:
@@ -828,6 +937,36 @@ class YClientsClient:
             if value is not None and value not in minutes:
                 minutes.append(value)
         return tuple(sorted(minutes))
+
+    def staff_shift(
+        self, company_id: str, staff_id: int | str, day: date
+    ) -> StaffShift | None:
+        """Рабочие часы сотрудника на дату (``None`` — нет пользовательского токена).
+
+        Запуск 12Б-6: GET ``/schedule/{company_id}/{staff_id}/{start}/{end}``
+        (``start = end = дата``) — расписание сотрудника на дату. Запрос идёт
+        через ``get_json``: те же лимиты, повторы, кеш (ключ содержит
+        company_id, staff_id и дату) и диагностика ошибок, что у ``book_times``.
+        Без ``YCLIENTS_USER_TOKEN`` метод не вызывается (``None``): конец смены
+        тогда неизвестен. Ошибки сети и API не скрываются.
+        """
+        if not self._user_token:
+            return None
+        path = STAFF_SCHEDULE_PATH.format(
+            company_id=str(company_id).strip(),
+            staff_id=str(staff_id).strip(),
+            start=day.isoformat(),
+            end=day.isoformat(),
+        )
+        payload = self.get_json(path)
+        start_minutes, end_minutes, fields = parse_staff_shift(payload, day=day)
+        return StaffShift(
+            day=day,
+            start_minutes=start_minutes,
+            end_minutes=end_minutes,
+            fields=fields,
+            path=path,
+        )
 
     def positions(self, company_id: str) -> dict[int, str]:
         """Справочник должностей ``position_id → title`` (пусто — недоступен)."""

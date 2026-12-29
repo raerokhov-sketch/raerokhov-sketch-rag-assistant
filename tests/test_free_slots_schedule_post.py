@@ -269,7 +269,9 @@ def test_text_request_builds_post_from_schedule(bot_env, monkeypatch):
 
     assert "Черновик поста" in texts
     assert "Свободные окошки на 18.12" in texts
-    assert "Карина: 10:00, 12:00, 18:00, 21:00" in texts
+    # Запуск 12Б-6: якоря 11:00 / 14:30 / 18:30 — у Карины дневное время 15:00
+    # (ближайшее к 14:30) вместо прежнего самого раннего дневного 12:00.
+    assert "Карина: 10:00, 15:00, 18:00, 21:00" in texts
     assert "Ляля: 10:00, 13:00, 16:00" in texts
     assert "Ахметханова" not in texts
     assert "Вера" not in texts

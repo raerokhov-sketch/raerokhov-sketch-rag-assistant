@@ -38,7 +38,7 @@ from rag_assistant.content.visuals import (
 
 UTC = timezone.utc
 TODAY = date(2026, 12, 25)
-NOW = datetime(2026, 12, 25, 6, 40, tzinfo=UTC)  # 09:40 МСК
+NOW = datetime(2026, 12, 25, 6, 0, tzinfo=UTC)  # 09:00 МСК
 CHAT_ID = 1401
 USER_ID = 1402
 LOCATION = "TK"

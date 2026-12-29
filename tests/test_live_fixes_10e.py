@@ -36,7 +36,9 @@ from rag_assistant.knowledge.locations import (
 UTC = timezone.utc
 TODAY = date(2026, 12, 25)
 TOMORROW = date(2026, 12, 26)
-NOW = datetime(2026, 12, 25, 6, 40, tzinfo=UTC)  # 09:40 МСК
+# 25.12.2026, 09:00 МСК: отступ SLOTS_LEAD_MINUTES=60 (запуск 12Б-6) даёт
+# первое допустимое начало 10:00 — ровно времена начала из данных тестов.
+NOW = datetime(2026, 12, 25, 6, 0, tzinfo=UTC)  # 09:00 МСК
 CHAT_ID = 1201
 USER_ID = 1202
 
