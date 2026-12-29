@@ -90,6 +90,12 @@ SLOTS_MAX_WINDOWS = int(os.getenv("SLOTS_MAX_WINDOWS", "4") or "4")
 SLOTS_MAX_WINDOWS_TOTAL = int(
     os.getenv("SLOTS_MAX_WINDOWS_TOTAL", "8") or "8"
 )
+# Текст поста «Свободные окошки»: отдельный лимит времён на секцию (день).
+# Карточка остаётся на SLOTS_MAX_WINDOWS_TOTAL (8) и показывает подмножество
+# времён текста, поэтому текст может нести больше времён: по умолчанию 16.
+SLOTS_TEXT_MAX_WINDOWS_TOTAL = int(
+    os.getenv("SLOTS_TEXT_MAX_WINDOWS_TOTAL", "16") or "16"
+)
 # Фон карточки «Свободные окошки» (запуск 12А): после генерации фон проверяется
 # вопросом к chat-модели с поддержкой изображений («есть ли буквы/цифры?»).
 # SLOTS_BG_TEXT_CHECK=false отключает проверку; SLOTS_BG_MAX_RETRIES — сколько

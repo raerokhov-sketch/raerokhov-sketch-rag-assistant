@@ -24,10 +24,18 @@
 Порядок групп — по первому появлению должности в таблице за выбранный день,
 мастера внутри группы — в порядке таблицы, имя — как записано в таблице (только
 имя, без фамилии). Строки без должности собираются в общий блок без заголовка.
-Лимиты: ``MAX_WINDOWS`` вариантов на мастера и ``MAX_WINDOWS_TOTAL`` на пост;
-при превышении сначала сокращаются слоты у мастеров (но не ниже
-``MIN_MASTER_WINDOWS``), затем по кругу между группами сокращается число
-мастеров. «и ещё N» не пишется.
+Лимиты: ``MAX_WINDOWS`` вариантов на мастера, ``MAX_TEXT_WINDOWS_TOTAL`` на
+секцию текста поста и ``MAX_WINDOWS_TOTAL`` на секцию карточки (карточка
+показывает подмножество времён текста). При превышении сначала сокращается
+число времён у мастеров (но не ниже ``MIN_MASTER_WINDOWS``), затем по кругу
+между группами — число мастеров; «и ещё N» не пишется.
+
+Выбор времён мастера при сокращении (запуск 12Б-5) — по частям дня: утро до
+12:00, день 12:00–17:00, вечер с 17:00. Берётся по одному времени из каждой
+непустой части (самое раннее утреннее, ближайшее к середине дневное, ближайшее
+к 19:00 вечернее), остаток до лимита добирается равномерно по дню с шагом не
+меньше 90 минут (если иначе не набрать — 60). Поэтому у мастера с длинным днём
+видны и утро, и день, и вечер, а не только первое и последнее время.
 """
 
 from __future__ import annotations
@@ -42,6 +50,7 @@ from ..config import (
     SLOTS_MAX_WINDOWS_TOTAL,
     SLOTS_MIN_SERVICE_MINUTES,
     SLOTS_STEP_MINUTES,
+    SLOTS_TEXT_MAX_WINDOWS_TOTAL,
 )
 from .post_source import MONTHS_GENITIVE
 from .validators import WEEKDAY_NAMES
@@ -49,9 +58,25 @@ from .validators import WEEKDAY_NAMES
 STEP_MINUTES = SLOTS_STEP_MINUTES
 MIN_SERVICE_MINUTES = SLOTS_MIN_SERVICE_MINUTES
 MAX_WINDOWS = SLOTS_MAX_WINDOWS
+# Лимит времён на секцию для карточки (и её подмножества на панели).
 MAX_WINDOWS_TOTAL = SLOTS_MAX_WINDOWS_TOTAL
+# Лимит времён на секцию для ТЕКСТА поста: карточка показывает подмножество.
+MAX_TEXT_WINDOWS_TOTAL = SLOTS_TEXT_MAX_WINDOWS_TOTAL
 # Ниже двух слотов на мастера не сокращаем: сначала уменьшается число мастеров.
 MIN_MASTER_WINDOWS = 2
+# Части дня для выбора времён мастера (запуск 12Б-5): утро — до 12:00, день —
+# с 12:00 до 17:00, вечер — с 17:00 до последнего допустимого начала.
+DAY_END_MINUTES = 17 * 60
+# Якоря частей дня: ближайшее к середине дневной части (13:30) дневное время и
+# ближайшее к 19:00 вечернее; из утренних берётся самое раннее.
+DAY_MIDDLE_MINUTES = 13 * 60 + 30
+EVENING_MIDDLE_MINUTES = 19 * 60
+# Соседние показанные времена стараемся разносить не меньше чем на 90 минут;
+# если иначе лимит не набрать — смягчаем до 60 минут.
+PICK_GAP_MINUTES = 90
+PICK_GAP_RELAXED_MINUTES = 60
+# Меньше двух времён у мастера не показываем, если свободных времён два и больше.
+MIN_SHOWN_WINDOWS = 2
 
 SECTION_TODAY = "today"
 SECTION_TOMORROW = "tomorrow"
@@ -261,14 +286,65 @@ class SlotsSection:
         return lines
 
 
-def _spread(values: Sequence[int], limit: int) -> tuple[int, ...]:
-    """Не больше ``limit`` значений, равномерно разнесённых по дню.
+def _nearest_clock(values: Sequence[int], center: float, *, later: bool = False) -> int:
+    """Ближайшее к ``center`` время; при равенстве — раннее (или позднее)."""
+    return min(
+        values,
+        key=lambda value: (abs(value - center), -value if later else value),
+    )
 
-    Сохраняются самое раннее и самое позднее из допустимых времён (после
-    правила закрытия), промежуточные берутся ближайшими к равномерным
-    позициям: варианты остаются «утро / день / вечер», порядок — по
-    возрастанию. Крайние значения — только допустимые, а не «крайние ради
-    крайних».
+
+def _even_targets(first: int, last: int, count: int) -> list[int]:
+    """``count`` равномерных целевых времён на отрезке ``[first, last]``."""
+    if count <= 1:
+        return [int(first)]
+    span = int(last) - int(first)
+    return [int(first) + span * index // (count - 1) for index in range(count)]
+
+
+def _fill_dayparts(
+    ordered: Sequence[int], picked: Sequence[int], limit: int, gap: int
+) -> list[int]:
+    """Добор времён до ``limit`` равномерно по дню с шагом не меньше ``gap``.
+
+    Сначала сохраняется самое позднее допустимое время, затем берутся
+    ближайшие к равномерным целевым временам из оставшихся: цель, уже
+    покрытая показанным временем, пропускается; время, которое стоит ближе
+    ``gap`` к показанному, не добавляется.
+    """
+    chosen = sorted(set(picked))
+    if len(chosen) >= limit:
+        return chosen
+    latest = int(ordered[-1])
+    if latest not in chosen and all(abs(latest - value) >= gap for value in chosen):
+        chosen = sorted([*chosen, latest])
+    for target in _even_targets(ordered[0], ordered[-1], limit):
+        if len(chosen) >= limit:
+            break
+        if any(abs(target - value) < gap for value in chosen):
+            continue
+        free = [
+            value
+            for value in ordered
+            if value not in chosen
+            and all(abs(value - other) >= gap for other in chosen)
+        ]
+        if not free:
+            continue
+        chosen = sorted([*chosen, _nearest_clock(free, target, later=True)])
+    return chosen
+
+
+def _spread(values: Sequence[int], limit: int) -> tuple[int, ...]:
+    """Не больше ``limit`` времён мастера: по одному из каждой части дня.
+
+    Сначала берётся по одному времени из каждой непустой части дня: самое
+    раннее утреннее (до 12:00), ближайшее к середине дневное (12:00–17:00) и
+    ближайшее к 19:00 вечернее (с 17:00). Остаток до ``limit`` добирается
+    равномерно по дню, соседние показанные времена стараемся разносить не
+    меньше чем на 90 минут (если иначе лимит не набрать — на 60). Если времён
+    у мастера не больше ``limit``, показываются все; меньше двух не бывает,
+    когда свободных времён два и больше. Порядок результата — по возрастанию.
     """
     ordered = tuple(sorted(values))
     if limit <= 0:
@@ -277,20 +353,57 @@ def _spread(values: Sequence[int], limit: int) -> tuple[int, ...]:
         return ordered
     if limit == 1:
         return (ordered[0],)
+    morning = [value for value in ordered if value < MORNING_END_MINUTES]
+    day = [
+        value for value in ordered if MORNING_END_MINUTES <= value < DAY_END_MINUTES
+    ]
+    evening = [value for value in ordered if value >= DAY_END_MINUTES]
     picked: list[int] = []
-    total = len(ordered) - 1
-    for index in range(limit):
-        position = round(index * total / (limit - 1))
-        while position in picked and position + 1 < len(ordered):
-            position += 1
-        while position in picked:
-            position -= 1
-        picked.append(position)
-    return tuple(ordered[index] for index in sorted(picked))
+    if morning:
+        picked.append(morning[0])
+    if day:
+        picked.append(_nearest_clock(day, DAY_MIDDLE_MINUTES))
+    if evening:
+        picked.append(_nearest_clock(evening, EVENING_MIDDLE_MINUTES))
+    picked = sorted(set(picked))
+    if len(picked) > limit:
+        # Частей дня больше лимита: остаются самые разнесённые — первое и
+        # последнее (утро и вечер), середину добрать уже нечем.
+        picked = [picked[0], picked[-1]]
+    picked = _fill_dayparts(ordered, picked, limit, PICK_GAP_MINUTES)
+    picked = _fill_dayparts(ordered, picked, limit, PICK_GAP_RELAXED_MINUTES)
+    # Последний добор: равномерные цели уже покрыты показанными временами, но
+    # лимит не выбран — берём самое удалённое от показанных время с шагом не
+    # меньше 60 минут (близкие времена по-прежнему не дублируются).
+    while len(picked) < limit:
+        free = [
+            value
+            for value in ordered
+            if value not in picked
+            and all(
+                abs(value - other) >= PICK_GAP_RELAXED_MINUTES for other in picked
+            )
+        ]
+        if not free:
+            break
+        far = max(
+            free,
+            key=lambda value: (min(abs(value - other) for other in picked), value),
+        )
+        picked = sorted([*picked, far])
+    if len(picked) < min(MIN_SHOWN_WINDOWS, len(ordered)):
+        free = [value for value in ordered if value not in picked]
+        if free:
+            far = max(
+                free,
+                key=lambda value: (min(abs(value - other) for other in picked), value),
+            )
+            picked = sorted([*picked, far])
+    return tuple(sorted(picked))
 
 
 def _limit_masters(group: SlotGroup, limit: int) -> SlotGroup:
-    """Не больше ``limit`` времён у каждого мастера (равномерно по дню)."""
+    """Не больше ``limit`` времён у каждого мастера (по частям дня)."""
     return replace(
         group,
         masters=tuple(
@@ -311,10 +424,11 @@ def _apply_total_limit(
     """Лимит вариантов на весь пост без «и ещё N».
 
     Сначала сокращаются слоты у мастеров, у которых их больше
-    ``MIN_MASTER_WINDOWS`` (равномерно по дню), затем по кругу между группами
-    уменьшается число мастеров — у группы удаляется последний по порядку
-    таблицы мастер. Если у мастеров уже по одному слоту, убираются целые
-    группы (последние по порядку); группа без мастеров исчезает из публикации.
+    ``MIN_MASTER_WINDOWS`` (выбор по частям дня: 4 → 3 → 2), затем по кругу
+    между группами уменьшается число мастеров — у группы удаляется последний по
+    порядку таблицы мастер. Если у мастеров уже по одному слоту, убираются
+    целые группы (последние по порядку); группа без мастеров исчезает из
+    публикации.
     """
     if limit <= 0:
         return ()

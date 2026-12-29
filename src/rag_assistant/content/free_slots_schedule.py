@@ -414,6 +414,7 @@ def windows_block(
     today: date | None = None,
     days_slots: Sequence[ScheduleSlots] | None = None,
     close_minutes: int | None = None,
+    limit_total: int | None = None,
 ) -> str:
     """Блок окон публикации: только времена НАЧАЛА записи.
 
@@ -424,12 +425,15 @@ def windows_block(
     (``SLOTS_POST_SHOW_MASTERS=false``) — общий список времён с префиксом
     «Свободные окна: ». ``days_slots`` — явные даты поста (своя секция на
     каждую, день без окон — с текстом «Свободных окон нет.»).
+    ``limit_total`` — лимит времён на секцию: None — ``MAX_WINDOWS_TOTAL``
+    (лимит карточки), текст поста передаёт ``MAX_TEXT_WINDOWS_TOTAL`` (16).
     """
     sections = _sections_for(
         slots,
         tomorrow_slots=tomorrow_slots,
         today=today,
         days_slots=days_slots,
+        limit_total=limit_total,
         close_minutes=close_minutes,
     )
     if not sections or not any(section.has_windows for section in sections):
@@ -601,6 +605,8 @@ def build_schedule_slots_text(
         today=section_today,
         days_slots=days_slots,
         close_minutes=close_minutes,
+        # Текст поста несёт больше времён, чем карточка (запуск 12Б-5).
+        limit_total=display.MAX_TEXT_WINDOWS_TOTAL,
     )
     if block:
         blocks.append(block)
@@ -722,6 +728,8 @@ def build_schedule_slots_plan_row(
             today=section_today,
             days_slots=days_slots,
             close_minutes=close_minutes,
+            # Основание CQG совпадает с текстом поста (лимит текста, 12Б-5).
+            limit_total=display.MAX_TEXT_WINDOWS_TOTAL,
         ),
         source_label=label,
         source_key=source_key if source_key in SOURCE_TITLES else "",
